@@ -359,6 +359,16 @@ impl<'a> ScriptHost<'a> {
         host
     }
 
+    /// Read-only view of the in-memory IDE ledger engine (contracts, events, key lookups) (`S-DIAG-001`).
+    pub fn ledger(&self) -> &Engine<'a> {
+        &self.ledger
+    }
+
+    /// Read-only view of parties allocated on the IDE ledger during execution (`S-DIAG-001`).
+    pub fn known_parties(&self) -> &[String] {
+        &self.known
+    }
+
     /// A question to a remote ledger, or `None` when this host runs on the IDE ledger (or the question is not a ledger one).
     fn answer_remote(
         &mut self,
@@ -450,29 +460,32 @@ impl<'a> ScriptHost<'a> {
             Outcome::Thrown(exception) => {
                 // [CANTON-NOTE: SEMANTICS] The library throws its own errors (`InvalidUserId`, `UserNotFound`, ...) as a `toAny` of the
                 // exception record, not as an `AnyException`: it is the same exception, named by the record's type.
-                let exception = match exception {
+                let mut exception = exception;
+                let exception = match &mut exception {
                     Value::Any { key, payload } => {
                         let tycon = match payload.as_ref() {
                             Value::Record { tycon: Some(t), .. } => t.clone(),
                             _ => key
                                 .split_once(':')
-                                .map_or(key.clone(), |(_, t)| t.to_string()),
+                                .map_or_else(|| key.clone(), |(_, t)| t.to_string()),
                         };
+                        let payload = Box::new(std::mem::replace(payload.as_mut(), Value::Unit));
                         Value::AnyException { tycon, payload }
                     }
-                    other => other,
+                    _ => exception,
                 };
                 let (tycon, _) = crate::exception_parts(&exception);
                 // the exception's own `message` definition, as the machine evaluates it
-                let message = match self.world.apply_off_ledger(
+                let mut message_val = self.world.apply_off_ledger(
                     &Value::Partial {
                         builtin: crate::ANY_EXCEPTION_MESSAGE,
                         types: Vec::new(),
                         args: Vec::new(),
                     },
                     vec![exception],
-                )? {
-                    Value::Text(message) => message,
+                )?;
+                let message = match &mut message_val {
+                    Value::Text(message) => std::mem::take(message),
                     other => return Err(ScriptError::Shape(format!("{other:?}"))),
                 };
                 Err(EvalError::UnhandledException {
@@ -487,17 +500,17 @@ impl<'a> ScriptHost<'a> {
     /// Unwrap the free monad from `step` until the script ends or throws.
     fn drive(&mut self, mut step: Value) -> Result<Outcome, ScriptError> {
         loop {
-            match step {
+            step = match &step {
                 Value::Variant {
                     constructor, value, ..
                 } if constructor == "Pure" => {
                     // the result is the pair (a, ())
-                    return Ok(Outcome::Done(field(&value, "_1")?.clone()));
+                    return Ok(Outcome::Done(field(value, "_1")?.clone()));
                 }
                 Value::Variant {
                     constructor, value, ..
                 } if constructor == "Free" => {
-                    let question = field(&value, "unpack")?;
+                    let question = field(value, "unpack")?;
                     let command = text(field(question, "commandName")?)?.to_string();
                     let payload = field(question, "payload")?;
                     let answer = match command.as_str() {
@@ -519,12 +532,11 @@ impl<'a> ScriptHost<'a> {
                         }
                         _ => self.answer(&command, payload)?,
                     };
-                    step = self
-                        .world
-                        .apply_off_ledger(field(question, "continue")?, vec![answer])?;
+                    self.world
+                        .apply_off_ledger(field(question, "continue")?, vec![answer])?
                 }
                 other => return Err(ScriptError::Shape(format!("{other:?}"))),
-            }
+            };
         }
     }
 
@@ -1028,9 +1040,10 @@ impl<'a> ScriptHost<'a> {
     }
 
     fn query_contract_id_remote(&mut self, payload: &Value) -> Result<Value, ScriptError> {
-        let Value::ContractId(cid) = field(payload, "cid")?.clone() else {
+        let Value::ContractId(cid) = field(payload, "cid")? else {
             return Err(ScriptError::Shape("cid".into()));
         };
+        let cid = cid.clone();
         let rep = field(payload, "tplId").cloned().unwrap_or(Value::Unit);
         let (key, found) = self.remote_contracts(payload)?;
         Ok(Value::Optional(

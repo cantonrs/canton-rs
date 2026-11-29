@@ -50,7 +50,9 @@ fn participant(url: &str, name: &str) -> Arc<ExecutionService> {
         "sample-contract",
         Duration::from_secs(30),
     ));
-    committer.show_remote_transactions_in(Arc::clone(&service));
+    committer
+        .show_remote_transactions_in(Arc::clone(&service))
+        .expect("show remote transactions");
     service.set_committer(committer);
     service
 }
@@ -151,7 +153,9 @@ fn a_restarted_participant_shows_its_contracts_through_a_fresh_service() {
         "sample-contract",
         Duration::from_secs(30),
     ));
-    committer.show_remote_transactions_in(Arc::clone(&beta_service));
+    committer
+        .show_remote_transactions_in(Arc::clone(&beta_service))
+        .expect("show remote transactions");
     beta_service.set_committer(Arc::clone(&committer) as Arc<_>);
     let alice = alpha.protocol_party("alice").unwrap().unwrap();
     let bob = beta_service.protocol_party("bob").unwrap().unwrap();
@@ -238,7 +242,9 @@ fn remote_approved_transactions_and_non_creating_exercises_record_scan_history_a
             Duration::from_secs(30),
         ));
         committer.record_salts_in(recorder);
-        committer.show_remote_transactions_in(Arc::clone(&service));
+        committer
+            .show_remote_transactions_in(Arc::clone(&service))
+            .expect("show remote transactions");
         service.set_committer(committer);
         service
     };
@@ -380,7 +386,9 @@ fn participant_with_committer(
         "sample-contract",
         Duration::from_secs(30),
     ));
-    committer.show_remote_transactions_in(Arc::clone(&service));
+    committer
+        .show_remote_transactions_in(Arc::clone(&service))
+        .expect("show remote transactions");
     service.set_committer(Arc::clone(&committer) as _);
     (service, committer)
 }
@@ -1043,7 +1051,9 @@ fn r13a_remote_update_journal_failure_preserves_unshown_across_restart() {
             Duration::from_secs(30),
         ));
         committer.keep_updates_in(&beta);
-        committer.show_remote_transactions_in(Arc::clone(&beta));
+        committer
+            .show_remote_transactions_in(Arc::clone(&beta))
+            .expect("show remote transactions");
         beta.set_committer(committer);
 
         let bob = beta.protocol_party("bob").unwrap().unwrap();
@@ -1128,7 +1138,9 @@ fn r13a_remote_update_journal_failure_preserves_unshown_across_restart() {
         Duration::from_secs(30),
     ));
     committer2.keep_updates_in(&beta2);
-    committer2.show_remote_transactions_in(Arc::clone(&beta2));
+    committer2
+        .show_remote_transactions_in(Arc::clone(&beta2))
+        .expect("show remote transactions");
     beta2.set_committer(committer2);
 
     let mut headers = std::collections::HashMap::new();

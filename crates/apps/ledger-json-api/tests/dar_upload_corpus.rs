@@ -38,11 +38,12 @@ fn the_upload_endpoint_answers_like_the_node_for_every_dar_input_case() {
             ));
         }
     }
-    // Four DARs the node accepts are refused here on purpose: the loader's defenses (path traversal in an entry name, an
-    // entry above the size ceiling) are stricter than the node's. Nothing else may differ, and these must still differ (so the
-    // list cannot silently go stale).
-    const STRICTER: [&str; 4] = [
+    // Five DARs the node accepts are refused here on purpose: the loader's defenses (path traversal in an entry name, an
+    // entry above the size ceiling, or ZIP entry count above MAX_ZIP_ENTRIES per RT-003) are stricter than the node's.
+    // Nothing else may differ, and these must still differ (so the list cannot silently go stale).
+    const STRICTER: [&str; 5] = [
         "a01-big-entry",
+        "a01-many-entries",
         "a02-absolute",
         "a02-dotdot-extra",
         "a02-dotdot-inner",

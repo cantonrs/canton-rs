@@ -124,6 +124,34 @@ pub(super) fn command_tag() -> String {
         .unwrap_or_default()
 }
 
+/// Extracts official Canton 3.7.2 sequencer submission-limit rejections (`SEQUENCER_SUBMISSION_REQUEST_MALFORMED`
+/// and `SEQUENCER_NOT_ENOUGH_TRAFFIC_CREDIT`) from a send-side or sequencer `SendAsync` error string so the JSON API
+/// surfaces the exact official error code, category, and gRPC status instead of `COMMAND_PREPROCESSING_FAILED`.
+fn sequencer_submit_error(err: &str) -> Option<ApiError> {
+    if let Some(idx) = err.find("SEQUENCER_SUBMISSION_REQUEST_MALFORMED(") {
+        if let Some(parsed) = status_error(&format!("3:{}", &err[idx..]), None) {
+            return Some(parsed);
+        }
+    }
+    if let Some(idx) = err.find("SEQUENCER_NOT_ENOUGH_TRAFFIC_CREDIT(") {
+        if let Some(parsed) = status_error(&format!("9:{}", &err[idx..]), None) {
+            return Some(parsed);
+        }
+    }
+    if let Some(idx) = err.find("SEQUENCER_NOT_ENOUGH_TRAFFIC_CREDIT: ") {
+        let cause = err[idx + "SEQUENCER_NOT_ENOUGH_TRAFFIC_CREDIT: ".len()..].to_string();
+        return Some(ApiError::SynchronizerRejected {
+            code: "SEQUENCER_NOT_ENOUGH_TRAFFIC_CREDIT".into(),
+            cause,
+            grpc_code: 9,
+            http_status: 400,
+            category: 9,
+            details: None,
+        });
+    }
+    None
+}
+
 pub(super) fn map_submit_err(err: String) -> ApiError {
     // [CANTON-NOTE: SEMANTICS] The wait for the verdict ended first: the command service's `REQUEST_TIME_OUT` (504), not a rejection. The
     // command stays in flight and its completion is recorded when its fate is known (`protocol_late`).
@@ -147,6 +175,9 @@ pub(super) fn map_submit_err(err: String) -> ApiError {
         .strip_prefix(canton_participant::routing::ROUTING_REFUSAL)
         .and_then(|status| status_error(status, None))
     {
+        return error;
+    }
+    if let Some(error) = sequencer_submit_error(&err) {
         return error;
     }
     let lower = err.to_ascii_lowercase();
@@ -217,6 +248,76 @@ mod routing_refusal {
                 assert_eq!(details, None);
             }
             other => panic!("not the routing error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sequencer_size_and_traffic_limit_errors_map_to_official_synchronizer_rejected() {
+        let malformed_seq = "the sequencer answered with an error: Client specified an invalid argument: SEQUENCER_SUBMISSION_REQUEST_MALFORMED(5,0): Send request [m1] from sender [PAR::a] is malformed. Discarding request. Batch contains envelope with max bytes exceeded. The limit is 512 bytes.";
+        match map_submit_err(malformed_seq.to_string()) {
+            ApiError::SynchronizerRejected {
+                code,
+                cause,
+                grpc_code,
+                http_status,
+                category,
+                ..
+            } => {
+                assert_eq!(code, "SEQUENCER_SUBMISSION_REQUEST_MALFORMED");
+                assert!(cause.contains("The limit is 512 bytes."), "{cause}");
+                assert_eq!((grpc_code, http_status, category), (3, 400, 5));
+            }
+            other => panic!("expected SynchronizerRejected, got {other:?}"),
+        }
+
+        let malformed_local = "InvalidArgument: SEQUENCER_SUBMISSION_REQUEST_MALFORMED(5,0): Send request [m2] from sender [PAR::a] is malformed. Discarding request. Batch contains envelope with max bytes exceeded. The limit is 4096 bytes.";
+        match map_submit_err(malformed_local.to_string()) {
+            ApiError::SynchronizerRejected {
+                code,
+                grpc_code,
+                http_status,
+                category,
+                ..
+            } => {
+                assert_eq!(code, "SEQUENCER_SUBMISSION_REQUEST_MALFORMED");
+                assert_eq!((grpc_code, http_status, category), (3, 400, 5));
+            }
+            other => panic!("expected SynchronizerRejected, got {other:?}"),
+        }
+
+        let traffic_seq = "the sequencer answered with an error: The system is not in a state required for the operation's execution: SEQUENCER_NOT_ENOUGH_TRAFFIC_CREDIT(9,0): Submission was rejected because no traffic is available: AboveTrafficLimit(member = PAR::a)";
+        match map_submit_err(traffic_seq.to_string()) {
+            ApiError::SynchronizerRejected {
+                code,
+                cause,
+                grpc_code,
+                http_status,
+                category,
+                ..
+            } => {
+                assert_eq!(code, "SEQUENCER_NOT_ENOUGH_TRAFFIC_CREDIT");
+                assert!(cause.contains("AboveTrafficLimit"), "{cause}");
+                assert_eq!((grpc_code, http_status, category), (9, 400, 9));
+            }
+            other => panic!("expected SynchronizerRejected, got {other:?}"),
+        }
+
+        let traffic_bare =
+            "SEQUENCER_NOT_ENOUGH_TRAFFIC_CREDIT: AboveTrafficLimit(member = PAR::a)";
+        match map_submit_err(traffic_bare.to_string()) {
+            ApiError::SynchronizerRejected {
+                code,
+                cause,
+                grpc_code,
+                http_status,
+                category,
+                ..
+            } => {
+                assert_eq!(code, "SEQUENCER_NOT_ENOUGH_TRAFFIC_CREDIT");
+                assert!(cause.contains("AboveTrafficLimit"), "{cause}");
+                assert_eq!((grpc_code, http_status, category), (9, 400, 9));
+            }
+            other => panic!("expected SynchronizerRejected, got {other:?}"),
         }
     }
 }

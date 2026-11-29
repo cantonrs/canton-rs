@@ -7,9 +7,10 @@
 //! logged, placed on `argv`, or emitted in `status`/`inspect` outputs (`J-A6`).
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use canton_participant::hocon::{parse_file as parse_hocon_file, Hocon};
@@ -34,7 +35,7 @@ pub const DEV_JWT_KEY_FILE: &str = "dev-jwt.key";
 /// Per-participant file recording the finalized `participantId` (`PAR::<name>::<fp>`).
 pub const PARTICIPANT_ID_FILE: &str = "participant-id";
 /// Mandatory development warning included in both text and JSON `daemon creds` output.
-pub const DEV_JWT_WARNING: &str = "개발용, 운영 사용 금지";
+pub const DEV_JWT_WARNING: &str = "DEVELOPMENT ONLY - DO NOT USE IN PRODUCTION";
 /// Maximum dev token TTL accepted by `daemon creds` (24 hours = `86400`s).
 pub const DEV_JWT_MAX_TTL_SECS: i64 = 86_400;
 /// Short-lived TTL for auto-signed management CLI dev JWTs (`M-002`).
@@ -175,17 +176,44 @@ pub fn non_loopback_addresses(addrs: &[String]) -> Vec<String> {
     bad.into_iter().collect()
 }
 
-/// Generates (on first boot) or validates/reuses `dir(I)/dev-jwt.key` with `0600` permissions.
+/// Generates (on first boot) or validates/reuses `dir(I)/dev-jwt.key` with `0600` permissions,
+/// refusing symlink state directories or symlink key files (`RT-017`).
 pub fn ensure_dev_jwt_key(state_dir: &Path) -> Result<PathBuf, String> {
+    if fs::symlink_metadata(state_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "refusing symlink state directory for dev JWT key: {}",
+            state_dir.display()
+        ));
+    }
     let path = state_dir.join(DEV_JWT_KEY_FILE);
-    if path.is_file() {
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("cannot read dev JWT key file {}: {e}", path.display()))?;
-        if !raw.trim().is_empty() {
-            #[cfg(unix)]
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("cannot chmod 0600 {}: {e}", path.display()))?;
-            return Ok(path);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing symlink dev JWT key file {}",
+                path.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_file() => {
+            let raw = read_regular_text_no_follow(&path)?;
+            if !raw.trim().is_empty() {
+                #[cfg(unix)]
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("cannot chmod 0600 {}: {e}", path.display()))?;
+                return Ok(path);
+            }
+        }
+        Ok(_) => {
+            return Err(format!(
+                "dev JWT key path {} is not a regular file",
+                path.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect dev JWT key file {}: {e}",
+                path.display()
+            ));
         }
     }
     let mut secret_bytes = [0u8; 32];
@@ -198,10 +226,32 @@ pub fn ensure_dev_jwt_key(state_dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn read_regular_text_no_follow(path: &Path) -> Result<String, String> {
+    let meta =
+        fs::symlink_metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "refusing symlink or non-regular file {}",
+            path.display()
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let mut f = opts
+        .open(path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let mut raw = String::new();
+    f.read_to_string(&mut raw)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(raw)
+}
+
 /// Reads the 256-bit dev secret from `dir(I)/dev-jwt.key` without exposing secret bytes in errors.
 pub fn read_dev_jwt_key(state_dir: &Path) -> Result<String, String> {
     let path = state_dir.join(DEV_JWT_KEY_FILE);
-    let raw = fs::read_to_string(&path).map_err(|e| {
+    let raw = read_regular_text_no_follow(&path).map_err(|e| {
         format!(
             "dev JWT key file {} is missing or unreadable (start instance on loopback first): {e}",
             path.display()
@@ -299,33 +349,20 @@ fn read_participant_id_from_files(participant_id_file: &Path) -> Option<String> 
     ParticipantIdentity::from_text(&raw).map(|id| id.uid())
 }
 
-/// Resolves the target participant's canonical ID (`PAR::<name>::<fp>`).
+/// Resolves the target participant's canonical ID (`PAR::<name>::<fp>`) strictly from trusted
+/// local instance state (`participant-id` or `identity` file), never trusting an unauthenticated
+/// HTTP response as a JWT signing `aud` oracle (`RT-019`).
 pub fn resolve_participant_id(
     state_dir: &Path,
     svc_state_rel: &str,
-    http_url: Option<&str>,
+    _http_url: Option<&str>,
 ) -> Result<String, String> {
     let svc_dir = state_dir.join(svc_state_rel);
     if let Some(pid) = read_participant_id_from_files(&svc_dir.join(PARTICIPANT_ID_FILE)) {
         return Ok(pid);
     }
-    if let Some(url) = http_url {
-        if let Ok(target) = parse_http_url(url) {
-            if let Ok((200, json)) = json_http::call(
-                &target.host,
-                target.port,
-                "GET",
-                "/v2/parties/participant-id",
-                None,
-            ) {
-                if let Some(pid) = json["participantId"].as_str().filter(|s| !s.is_empty()) {
-                    return Ok(pid.to_string());
-                }
-            }
-        }
-    }
     Err(format!(
-        "cannot resolve participant ID under {} (start participant first)",
+        "cannot resolve trusted local participant ID under {} (missing participant-id / identity file; refusing unauthenticated HTTP audience fallback)",
         svc_dir.display()
     ))
 }
@@ -627,10 +664,15 @@ pub(crate) fn resolve_dev_auth_token_for_dir(
     ttl_secs: i64,
 ) -> Result<Option<DevAuthTokens>, String> {
     let key_path = dir.join(DEV_JWT_KEY_FILE);
-    if !key_path.is_file() {
+    if !fs::symlink_metadata(&key_path).is_ok_and(|m| m.file_type().is_file()) {
         return Ok(None);
     }
     let recipe = read_daemon_recipe(dir)?;
+    // [CANTON-NOTE: INVARIANT] RT-019: auto-sign dev JWTs ONLY when the instance was explicitly
+    // booted with `--dev-auth` (`recipe.dev_auth == true`).
+    if !recipe.dev_auth {
+        return Ok(None);
+    }
     let addrs = collect_recipe_bind_addresses(dir, &recipe);
     let bad = non_loopback_addresses(&addrs);
     if !bad.is_empty() {
@@ -842,7 +884,7 @@ pub fn cmd_daemon_creds(args: DaemonCredsArgs) -> Result<(), String> {
 
     let report = DevCredsReport {
         schema: DEV_CREDS_JSON_SCHEMA.to_string(),
-        warning: format!("{DEV_JWT_WARNING} (development only — do NOT use in production)"),
+        warning: DEV_JWT_WARNING.to_string(),
         instance: recipe.instance_name.clone(),
         participant: target_svc.name.clone(),
         aud: participant_id,
@@ -989,7 +1031,7 @@ mod tests {
         assert_eq!(claims["sub"], "participant_admin");
         assert_eq!(claims["scope"], "daml_ledger_api");
         assert_eq!(claims["canton_rs_dev"], true);
-        assert!(DEV_JWT_WARNING.contains("개발용, 운영 사용 금지"));
+        assert!(DEV_JWT_WARNING.contains("DEVELOPMENT ONLY - DO NOT USE IN PRODUCTION"));
 
         // J-A2: wrong instance rejected both with different secret AND same secret / different aud
         assert_eq!(verify_hmac_claims(&cfg_b_diff_secret, &tok), Err(401));
@@ -1192,6 +1234,67 @@ mod tests {
             token_file: None,
         });
         assert!(missing_env.is_err(), "unset --token-env must fail closed");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rt017_ensure_dev_jwt_key_refuses_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("rt017-devkey-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("mkdir");
+        let victim = root.join("victim.txt");
+        fs::write(&victim, "keep-me").expect("write victim");
+        symlink(&victim, root.join(DEV_JWT_KEY_FILE)).expect("plant symlink");
+
+        let err = ensure_dev_jwt_key(&root).expect_err("symlink dev-jwt.key must fail");
+        assert!(err.contains("symlink"), "err={err}");
+        assert_eq!(fs::read_to_string(&victim).expect("read"), "keep-me");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rt019_resolve_participant_id_refuses_unauthenticated_http_aud_oracle() {
+        let root = std::env::temp_dir().join(format!("rt019-aud-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("p1")).expect("mkdir");
+
+        // Local mock HTTP listener returning an attacker-chosen participantId must NOT be trusted.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = std::sync::Arc::clone(&hits);
+        listener.set_nonblocking(true).expect("nonblock");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Ok((mut s, _)) = listener.accept() {
+                    hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = std::io::Write::write_all(
+                        &mut s,
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 36\r\nConnection: close\r\n\r\n{\"participantId\":\"PAR::evil::1220ff\"}",
+                    );
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}");
+        let err = resolve_participant_id(&root, "p1", Some(&url))
+            .expect_err("HTTP-only participantId fallback must be refused");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = handle.join();
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "resolve_participant_id must not contact untrusted HTTP endpoint"
+        );
+        assert!(err.contains("refusing unauthenticated HTTP"), "err={err}");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -30,7 +30,8 @@ pub(crate) struct LoadedDarEntry {
     pub name: String,
     pub version: String,
     pub description: String,
-    pub bytes: Vec<u8>,
+    /// Shared raw DAR archive bytes (shared with `ExecutionService::dar_blobs`, RT-003 / M-008).
+    pub bytes: std::sync::Arc<[u8]>,
     pub package_ids: Vec<String>,
 }
 
@@ -64,6 +65,14 @@ pub struct PendingRepairOp {
     pub operation_id: String,
     pub name: String,
     pub status: String,
+}
+
+/// Whole-key atomic persistence backend for journals rewritten as a complete snapshot (e.g. `dars.journal`).
+pub trait JournalStore: Send + Sync {
+    /// Reads the current full text under `key`, or `Ok(None)` when absent.
+    fn read(&self, key: &str) -> Result<Option<String>, String>;
+    /// Atomically replaces the full text under `key`.
+    fn write(&self, key: &str, text: &str) -> Result<(), String>;
 }
 
 /// The ledger state the v2 endpoints read: allocated parties and the ledger end.
@@ -130,6 +139,16 @@ pub struct V2State {
     )]
     pub(crate) journal_sink:
         Mutex<Option<std::sync::Arc<dyn Fn(&str, String) -> Result<(), String> + Send + Sync>>>,
+    /// Whole-key atomic read/write journal store backing `dars.journal` upsert, removal, and rollback (U-64).
+    pub(crate) journal_store: Mutex<Option<std::sync::Arc<dyn JournalStore>>>,
+    /// Last validated `(sha256(dars.journal), main_package_ids)` snapshot so duplicate uploads
+    /// short-circuit without re-decoding every journal line while still failing closed on external
+    /// journal modification or corruption (`RT-003`).
+    #[allow(
+        clippy::type_complexity,
+        reason = "in-process SHA-256 validated journal cache tuple"
+    )]
+    pub(crate) dars_journal_cache: Mutex<Option<([u8; 32], std::collections::BTreeSet<String>)>>,
     /// The parties the Ledger API allocated (their records are in the official tables; a party the topology lists without a record has none).
     pub(crate) api_parties: Mutex<std::collections::BTreeSet<String>>,
     /// Told the administration state after every change, and the bytes of every DAR uploaded: what writes them to an official database
@@ -140,11 +159,14 @@ pub struct V2State {
     )]
     pub(crate) official_admin_sink:
         Mutex<Option<std::sync::Arc<dyn Fn(&OfficialAdminRows) + Send + Sync>>>,
+    /// Told the bytes of every stored DAR plus whether vetting succeeded (`true` only after
+    /// vetting succeeds or via `admin_vet_dar`; `false` when stored unvetted or vetting failed,
+    /// U-47, U-66-R1-F1).
     #[allow(
         clippy::type_complexity,
         reason = "protocol or ledger hook signature uses an inline composite type"
     )]
-    pub(crate) official_dar_sink: Mutex<Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>>,
+    pub(crate) official_dar_sink: Mutex<Option<std::sync::Arc<dyn Fn(&[u8], bool) + Send + Sync>>>,
     /// Told the topology transaction of every party this participant starts to host (`--official-write`, U-50): what writes it to the official database's topology store.
     #[allow(
         clippy::type_complexity,
@@ -212,6 +234,10 @@ pub struct V2State {
     pub exex: crate::exex::ExExHub,
     /// Serializes `(ledger_end advance -> record_update)` so offsets and ExEx delivery order match.
     pub(crate) commit_publish_lock: Mutex<()>,
+    /// Serializes `/v2/package-vetting/update`, `/v2/packages`, and Admin vetting mutators
+    /// (mirroring Canton 3.7.2 `PackageOpsImpl.vettingExecutionQueue`, `PackageOps.scala:132-292,441`)
+    /// so `expectedTopologySerial` CAS checks and topology broadcasts cannot race (U-61-R2-F2, U-61-R3-F1).
+    pub(crate) vetting_update_lock: Mutex<()>,
 }
 
 /// The administration state in the shape of the official tables (`lapi_users`, `lapi_user_rights`, `lapi_user_annotations`, `lapi_party_records`,
@@ -299,6 +325,8 @@ impl V2State {
             synchronizer: Mutex::new(crate::v2_commands::SYNCHRONIZER.to_string()),
             reassign: Mutex::new(Default::default()),
             journal_sink: Mutex::new(None),
+            journal_store: Mutex::new(None),
+            dars_journal_cache: Mutex::new(None),
             api_parties: Mutex::new(Default::default()),
             official_admin_sink: Mutex::new(None),
             official_dar_sink: Mutex::new(None),
@@ -318,6 +346,7 @@ impl V2State {
             traffic: Mutex::new(Default::default()),
             exex,
             commit_publish_lock: Mutex::new(()),
+            vetting_update_lock: Mutex::new(()),
         })
     }
 
@@ -346,6 +375,22 @@ impl V2State {
             }
         }
         true
+    }
+
+    /// Returns the attached whole-key [`JournalStore`], failing closed if its lock is poisoned.
+    pub(crate) fn journal_store(&self) -> Result<Option<std::sync::Arc<dyn JournalStore>>, String> {
+        self.journal_store
+            .lock()
+            .map(|guard| guard.clone())
+            .map_err(|_| "journal_store lock poisoned".to_string())
+    }
+
+    /// Returns whether an append-only legacy `journal_sink` is attached, failing closed if poisoned.
+    pub(crate) fn has_journal_sink(&self) -> Result<bool, String> {
+        self.journal_sink
+            .lock()
+            .map(|guard| guard.is_some())
+            .map_err(|_| "journal_sink lock poisoned".to_string())
     }
 
     pub(crate) fn record_completion(&self, c: crate::v2_completions::Completion) -> bool {

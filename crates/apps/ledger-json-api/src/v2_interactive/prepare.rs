@@ -48,8 +48,15 @@ fn global_key_with_maintainers(
     gc: &GenericContract,
 ) -> Option<GlobalKeyWithMaintainers> {
     let key_val = gc.key_value.as_ref()?;
-    let pkg_name = service.v2_package_name(&gc.package_id).unwrap_or_default();
     let pkg = service.v2_lf_package(&gc.package_id);
+    let mut pkg_name = service.v2_package_name(&gc.package_id).unwrap_or_default();
+    if pkg_name.is_empty() {
+        if let Some(ref p) = pkg {
+            if let Ok(name) = Types::new(&p.world).package_name(&gc.package_id) {
+                pkg_name = name;
+            }
+        }
+    }
     let local_tpl = format!(
         "{}:{}",
         gc.template_id.module_name, gc.template_id.entity_name
@@ -219,6 +226,11 @@ impl<'a> BuildPreparedCtx<'a> {
                 (Some(m), Some(e)) => (m.to_string(), e.to_string()),
                 _ => (String::new(), hc.template_id.clone()),
             };
+            let contract_key_hash = self.service.compute_contract_key_hash_b64(
+                &hc.package_id,
+                &hc.template_id,
+                hc.key.as_ref(),
+            );
             return Some(GenericContract {
                 contract_id: hc.contract_id.clone(),
                 package_id: hc.package_id.clone(),
@@ -233,10 +245,10 @@ impl<'a> BuildPreparedCtx<'a> {
                 observers: hc.observers.clone(),
                 witness_parties: hc.signatories.clone(),
                 active: hc.active,
-                key_value: None,
+                key_value: hc.key.clone(),
                 created_at_micros: 0,
                 created_event_blob: String::new(),
-                contract_key_hash: String::new(),
+                contract_key_hash,
                 key_maintainers: Vec::new(),
                 creation_seq: 0,
             });
@@ -564,7 +576,7 @@ impl<'a> BuildPreparedCtx<'a> {
     }
 }
 
-fn prepare_tree_from_commits(
+pub(crate) fn prepare_tree_from_commits(
     service: &ExecutionService,
     commits: &[TransactionCommit],
     disclosed: &[GenericContract],

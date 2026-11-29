@@ -1,9 +1,97 @@
 use super::errors::{map_submit_err, refuse, sync_rejected};
 use super::{command_tag, transaction, NodeCommitter, Recorded, Recording, Replay};
-use crate::service::{ApiError, ProtocolCommitter, TransactionCommit};
-use canton_participant::node::{ExerciseCommand, Verdict};
+use crate::service::{
+    ApiError, ProtocolCommitter, ProtocolRoutingView, ProtocolVettedPackage, ProtocolVettedState,
+    TransactionCommit,
+};
+use canton_participant::node::{ExerciseCommand, SharedNode, Verdict};
 use lf_eval::engine::NewContract;
 use lf_eval::tx_model::Node as TxNode;
+
+fn not_connected_to_synchronizer(sync_id: &str) -> ApiError {
+    ApiError::SynchronizerRejected {
+        code: "PACKAGE_SERVICE_NOT_CONNECTED_TO_SYNCHRONIZER".into(),
+        cause: format!(
+            "Cannot upload a dar because the participant is not connected to synchronizer '{sync_id}'."
+        ),
+        grpc_code: 9,
+        http_status: 400,
+        category: 9,
+        details: None,
+    }
+}
+
+fn cannot_autodetect_synchronizer(connected: &[String]) -> ApiError {
+    let detail = if connected.is_empty() {
+        "no synchronizers currently connected".to_string()
+    } else {
+        format!("currently connected synchronizers {}", connected.join(", "))
+    };
+    ApiError::SynchronizerRejected {
+        code: "PACKAGE_SERVICE_CANNOT_AUTODETECT_SYNCHRONIZER".into(),
+        cause: format!("Cannot autodetect synchronizer: {detail}"),
+        grpc_code: 9,
+        http_status: 400,
+        category: 9,
+        details: None,
+    }
+}
+
+fn node_vetted_state(node: &SharedNode) -> Result<ProtocolVettedState, ApiError> {
+    node.with(|n| {
+        let synchronizer_id = canton_participant::multi_node::logical(n.physical_synchronizer_id());
+        let (entries, serial) = n.topology_vetted_state().unwrap_or_default();
+        ProtocolVettedState {
+            synchronizer_id,
+            serial: u64::from(serial),
+            packages: entries
+                .into_iter()
+                .map(|e| ProtocolVettedPackage {
+                    package_id: e.package_id,
+                    valid_from_micros: e.valid_from_inclusive,
+                    valid_until_micros: e.valid_until_exclusive,
+                })
+                .collect(),
+        }
+    })
+    .map_err(refuse)
+}
+
+impl NodeCommitter {
+    /// Resolves the target synchronizer node per Canton 3.7.2 `CantonSyncService.autoDetectSynchronizer`
+    /// (`CantonSyncService.scala:843-882`): explicit unknown/disconnected IDs fail closed with
+    /// `PACKAGE_SERVICE_NOT_CONNECTED_TO_SYNCHRONIZER`, and omitting the ID when 0 or 2+ synchronizers
+    /// are connected fails closed with `PACKAGE_SERVICE_CANNOT_AUTODETECT_SYNCHRONIZER` (U-61-R2-F1).
+    fn resolve_vetting_node(
+        &self,
+        synchronizer_id: Option<&str>,
+    ) -> Result<(&std::sync::Arc<SharedNode>, String), ApiError> {
+        let mut connected = Vec::new();
+        for node in self.all_nodes() {
+            let phys = node
+                .with(|n| n.physical_synchronizer_id().to_string())
+                .map_err(refuse)?;
+            let logical = canton_participant::multi_node::logical(&phys);
+            connected.push((node, phys, logical));
+        }
+        if let Some(target) = synchronizer_id.filter(|s| !s.is_empty()) {
+            let target_logical = canton_participant::multi_node::logical(target);
+            for (node, phys, logical) in connected {
+                if phys == target || logical == target_logical {
+                    return Ok((node, logical));
+                }
+            }
+            return Err(not_connected_to_synchronizer(target));
+        }
+        match connected.as_slice() {
+            [(node, _, logical)] => Ok((*node, logical.clone())),
+            _ => {
+                let ids: Vec<String> = connected.into_iter().map(|(_, _, l)| l).collect();
+                Err(cannot_autodetect_synchronizer(&ids))
+            }
+        }
+    }
+}
 
 impl ProtocolCommitter for NodeCommitter {
     fn vetting_transaction(
@@ -333,6 +421,120 @@ impl ProtocolCommitter for NodeCommitter {
         }
     }
 
+    fn detailed_confirmation_request(
+        &self,
+        commits: &[TransactionCommit],
+        command_id: &str,
+        external: Option<
+            &canton_proto::com::digitalasset::canton::protocol::v32::ExternalAuthorization,
+        >,
+    ) -> Option<Result<Vec<crate::cost_estimation::DetailedPricedEnvelope>, ApiError>> {
+        let [commit] = commits else {
+            return None;
+        };
+        let (roots, nodes, _) = commit.lf_tree.parts();
+        let [root] = roots else {
+            return None;
+        };
+        let submission = canton_participant::submit::Submission {
+            external_authorization: external.cloned(),
+        };
+        let priced = match nodes.get(root)? {
+            TxNode::Create { .. } => {
+                let [created] = commit.created_contracts.as_slice() else {
+                    return None;
+                };
+                let template = transaction::qualified_template(created);
+                self.node
+                    .with(|node| {
+                        node.priced_create_request_detailed(
+                            &self.package_name,
+                            &template,
+                            &created.payload_value,
+                            command_id,
+                            &submission,
+                        )
+                    })
+                    .map_err(refuse)
+                    .and_then(|r| r.map_err(map_submit_err))
+            }
+            TxNode::Exercise {
+                contract_id,
+                choice,
+                acting_parties,
+                consuming,
+                ..
+            } => {
+                let parts = match transaction::exercise_parts(
+                    commit,
+                    &contract_id.0,
+                    *consuming,
+                    acting_parties.iter().cloned().collect(),
+                ) {
+                    Ok(parts) => parts,
+                    Err(e) => return Some(Err(e)),
+                };
+                let entries = transaction::tree_entries(&parts, &commit.created_contracts);
+                let root = canton_participant::node::ExerciseRoot {
+                    contract_id_hex: &contract_id.0,
+                    choice,
+                    argument: &parts.argument,
+                    actors: &parts.actors,
+                    observers: &parts.observers,
+                    entries: &entries,
+                    root_interface_id: transaction::root_interface_id(commit),
+                    root_by_key: commit.root_by_key,
+                    root_package_id: commit.root_package_id.as_deref(),
+                };
+                self.node_holding(&contract_id.0)
+                    .with(|node| {
+                        node.priced_exercise_request_detailed(
+                            &self.package_name,
+                            &root,
+                            command_id,
+                            &commit.disclosed_contracts,
+                            &submission,
+                        )
+                    })
+                    .map_err(refuse)
+                    .and_then(|r| r.map_err(map_submit_err))
+            }
+            _ => return None,
+        };
+        match priced {
+            Ok(Some(envelopes)) => Some(Ok(envelopes
+                .into_iter()
+                .map(|e| crate::cost_estimation::DetailedPricedEnvelope {
+                    kind: e.kind,
+                    size: e.size,
+                    recipients: e.recipients,
+                    participant_recipients: e.participant_recipients,
+                })
+                .collect())),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn estimate_participant_response_envelope(
+        &self,
+        participant_member: &str,
+        confirming_parties: &[String],
+        at_micros: i64,
+    ) -> Option<(usize, usize)> {
+        self.node
+            .with(|n| {
+                n.estimated_confirmation_response_for(
+                    participant_member,
+                    confirming_parties,
+                    at_micros,
+                )
+                .map(|e| (e.size, e.recipients))
+            })
+            .ok()
+            .flatten()
+    }
+
     fn synchronizers(&self) -> Vec<(String, String)> {
         // [CANTON-NOTE: SEMANTICS] one synchronizer with a configured alias (the daemon names it from its bootstrap script) is listed under
         // that alias; one without an alias keeps the default answer of the single-synchronizer API
@@ -464,28 +666,41 @@ impl ProtocolCommitter for NodeCommitter {
                 // [CANTON-NOTE: SEMANTICS] an interactive submission's request carries its external parties' authorization (U-56); the
                 // replayed draws make it the request its prepared transaction was read from
                 let external = crate::service::current_external_authorization();
-                let prepared = self
+                let (prepared, xray_envelopes) = self
                     .node
-                    .with(|node| match external {
-                        Some(authorization) => node.prepare_create_as(
-                            &self.package_name,
-                            &template,
-                            &created.payload_value,
-                            &command_id,
-                            recorded.now,
-                            &mut replay,
-                            canton_participant::submit::Submission {
-                                external_authorization: Some(authorization),
-                            },
-                        ),
-                        None => node.prepare_create(
-                            &self.package_name,
-                            &template,
-                            &created.payload_value,
-                            &command_id,
-                            Some(recorded.now),
-                            &mut replay,
-                        ),
+                    .with(|node| {
+                        let prepared = match external {
+                            Some(authorization) => node.prepare_create_as(
+                                &self.package_name,
+                                &template,
+                                &created.payload_value,
+                                &command_id,
+                                recorded.now,
+                                &mut replay,
+                                canton_participant::submit::Submission {
+                                    external_authorization: Some(authorization),
+                                },
+                            ),
+                            None => node.prepare_create(
+                                &self.package_name,
+                                &template,
+                                &created.payload_value,
+                                &command_id,
+                                Some(recorded.now),
+                                &mut replay,
+                            ),
+                        }?;
+                        // [CANTON-NOTE: INVARIANT] S-SIM-002 (X-A2, X-A3): Capture the exact
+                        // plain envelope sizes of the transmitted batch only while X-Ray is enabled.
+                        let xray_envelopes = crate::observability::wants_submitted_envelopes()
+                            .then(|| node.runtime.priced_envelopes(&prepared.built.envelopes))
+                            .flatten()
+                            .map(|envs| {
+                                envs.into_iter()
+                                    .map(|e| (e.size, e.recipients))
+                                    .collect::<Vec<_>>()
+                            });
+                        Ok::<_, String>((prepared, xray_envelopes))
                     })
                     .map_err(refuse)?
                     .map_err(map_submit_err)?;
@@ -493,6 +708,9 @@ impl ProtocolCommitter for NodeCommitter {
                     return Err(refuse(
                         "the replayed request names another contract id than the one promised",
                     ));
+                }
+                if let Some(envelopes) = xray_envelopes {
+                    crate::observability::set_last_submitted_envelopes(envelopes);
                 }
                 match self
                     .node
@@ -578,30 +796,45 @@ impl ProtocolCommitter for NodeCommitter {
                 let entries = transaction::tree_entries(&parts, created);
                 let tag = command_tag();
                 let scope_command_id = self.recording_command_id();
-                match self
-                    .node_holding(&contract_id.0)
-                    .submit_exercise_command(ExerciseCommand {
-                        package_name: &self.package_name,
-                        contract_id_hex: &contract_id.0,
-                        choice,
-                        argument: &parts.argument,
-                        actors: &parts.actors,
-                        observers: &parts.observers,
-                        command_id: &scope_command_id,
-                        plan,
-                        entries: &entries,
-                        root_interface_id,
-                        root_by_key: commit.root_by_key,
-                        root_package_id: commit.root_package_id.as_deref(),
-                        disclosed_instances: &commit.disclosed_contracts,
-                        timeout: self.tracking_timeout,
-                        tag: &tag,
-                        submission: canton_participant::submit::Submission {
-                            external_authorization: external,
-                        },
+                let exercise_cmd = ExerciseCommand {
+                    package_name: &self.package_name,
+                    contract_id_hex: &contract_id.0,
+                    choice,
+                    argument: &parts.argument,
+                    actors: &parts.actors,
+                    observers: &parts.observers,
+                    command_id: &scope_command_id,
+                    plan,
+                    entries: &entries,
+                    root_interface_id,
+                    root_by_key: commit.root_by_key,
+                    root_package_id: commit.root_package_id.as_deref(),
+                    disclosed_instances: &commit.disclosed_contracts,
+                    timeout: self.tracking_timeout,
+                    tag: &tag,
+                    submission: canton_participant::submit::Submission {
+                        external_authorization: external,
+                    },
+                };
+                let submit_res = if crate::observability::wants_submitted_envelopes() {
+                    canton_participant::node::SharedNode::with_submitted_envelope_capture(|| {
+                        let res = self
+                            .node_holding(&contract_id.0)
+                            .submit_exercise_command(exercise_cmd)
+                            .map_err(map_submit_err);
+                        if let Some(envelopes) =
+                            canton_participant::node::SharedNode::take_last_submitted_envelopes()
+                        {
+                            crate::observability::set_last_submitted_envelopes(envelopes);
+                        }
+                        res
                     })
-                    .map_err(map_submit_err)?
-                {
+                } else {
+                    self.node_holding(&contract_id.0)
+                        .submit_exercise_command(exercise_cmd)
+                        .map_err(map_submit_err)
+                };
+                match submit_res? {
                     (Verdict::Approved, _) => {
                         if let Some(hash) =
                             canton_participant::node::SharedNode::take_last_approved_root_hash()
@@ -669,30 +902,115 @@ impl ProtocolCommitter for NodeCommitter {
         self.abort(transaction);
     }
 
-    fn vet_dar(&self, dar_bytes: &[u8]) -> Result<(), ApiError> {
-        static VET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let path = std::env::temp_dir().join(format!(
-            "v2-vet-{}-{}.dar",
-            std::process::id(),
-            VET_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        ));
-        std::fs::write(&path, dar_bytes).map_err(refuse)?;
-        let mut res = Ok(());
+    fn load_loaded_dar(&self, loaded: &lf_archive::LoadedDar) -> Result<(), ApiError> {
+        // [CANTON-NOTE: SEMANTICS] Mirror Canton 3.7.2 `PackageService.scala:561-588`: load a DAR's
+        // packages into every connected node's local engine during the storage phase (rolling back
+        // earlier nodes ONLY if loading into a node fails, U-64-R1-F4) so subsequent vetting or
+        // `/v2/package-vetting/update (Vet)` can execute immediately without restart (U-61-R4-F2).
+        let mut undos = Vec::new();
         for node in self.all_nodes() {
-            if let Err(e) = node.upload_and_vet_dar(&path, self.timeout).map_err(refuse) {
-                res = Err(e);
-                break;
+            match node.load_loaded_dar_with_undo(loaded) {
+                Ok(undo) => undos.push((std::sync::Arc::clone(node), undo)),
+                Err(err) => {
+                    for (n, u) in undos.into_iter().rev() {
+                        n.rollback_loaded_dar(u);
+                    }
+                    return Err(refuse(err));
+                }
             }
         }
-        let _ = std::fs::remove_file(&path);
-        res
+        Ok(())
+    }
+
+    fn load_shared_dar(&self, loaded: &lf_archive::SharedLoadedDar) -> Result<(), ApiError> {
+        let mut undos = Vec::new();
+        for node in self.all_nodes() {
+            match node.load_shared_dar_with_undo(loaded) {
+                Ok(undo) => undos.push((std::sync::Arc::clone(node), undo)),
+                Err(err) => {
+                    for (n, u) in undos.into_iter().rev() {
+                        n.rollback_loaded_dar(u);
+                    }
+                    return Err(refuse(err));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn unload_packages(&self, exclusive_ids: &[String], fallback_main: Option<&str>) {
+        for node in self.all_nodes() {
+            let _ = node.with(|n| n.unload_packages(exclusive_ids, fallback_main));
+        }
+    }
+
+    fn load_and_optionally_vet_dars(
+        &self,
+        dars: &[&lf_archive::LoadedDar],
+        vet_target: Option<(&str, &[ProtocolVettedPackage])>,
+    ) -> Result<(), ApiError> {
+        if let Some((synchronizer_id, _)) = vet_target {
+            let _ = self.resolve_vetting_node(Some(synchronizer_id))?;
+        }
+        // [CANTON-NOTE: SEMANTICS] Mirror Canton 3.7.2 `PackageService.upload`
+        // (`PackageService.scala:561-588`): store each DAR sequentially across connected nodes
+        // (rolling back only a failed DAR's storage), then issue ONE vetting broadcast. If vetting
+        // fails, DO NOT roll back already-loaded DARs (U-66).
+        for loaded in dars {
+            self.load_loaded_dar(loaded)?;
+        }
+        if let Some((synchronizer_id, entries)) = vet_target {
+            self.sync_vetted_entries(Some(synchronizer_id), entries)?;
+        }
+        Ok(())
+    }
+
+    fn vet_dar(&self, dar_bytes: &[u8]) -> Result<(), ApiError> {
+        self.vet_dar_on(None, dar_bytes)
+    }
+
+    fn vet_dar_on(&self, synchronizer_id: Option<&str>, dar_bytes: &[u8]) -> Result<(), ApiError> {
+        // [CANTON-NOTE: SEMANTICS] Fail closed on unknown or ambiguous synchronizer before
+        // parsing DAR bytes or mutating any local node engine (`GrpcPackageService.scala:170-225`).
+        let _ = self.resolve_vetting_node(synchronizer_id)?;
+        let loaded =
+            lf_archive::parse_shared_dar(std::io::Cursor::new(dar_bytes)).map_err(refuse)?;
+        self.vet_shared_dar_on(synchronizer_id, &loaded)
     }
 
     fn vet_loaded_dar(&self, loaded: &lf_archive::LoadedDar) -> Result<(), ApiError> {
-        for node in self.all_nodes() {
-            node.upload_and_vet_loaded_dar(loaded, self.timeout)
-                .map_err(refuse)?;
-        }
+        self.vet_loaded_dar_on(None, loaded)
+    }
+
+    fn vet_loaded_dar_on(
+        &self,
+        synchronizer_id: Option<&str>,
+        loaded: &lf_archive::LoadedDar,
+    ) -> Result<(), ApiError> {
+        // [CANTON-NOTE: SEMANTICS] Mirror Canton 3.7.2 `PackageService.upload`
+        // (`PackageService.scala:561-588`), `GrpcPackageService.findSynchronizerId`, and
+        // `CantonSyncService.autoDetectSynchronizer`: resolve a single target synchronizer
+        // fail-closed, ensure the DAR is loaded across all connected nodes' local engines (rolling
+        // back only on storage-stage load errors), and broadcast `VettedPackages` ONLY on
+        // `target_node`. If vetting fails or times out, keep the loaded DAR in all nodes (U-66).
+        let (target_node, _) = self.resolve_vetting_node(synchronizer_id)?;
+        self.load_loaded_dar(loaded)?;
+        target_node
+            .upload_and_vet_loaded_dar(loaded, self.timeout)
+            .map_err(refuse)?;
+        Ok(())
+    }
+
+    fn vet_shared_dar_on(
+        &self,
+        synchronizer_id: Option<&str>,
+        loaded: &lf_archive::SharedLoadedDar,
+    ) -> Result<(), ApiError> {
+        let (target_node, _) = self.resolve_vetting_node(synchronizer_id)?;
+        self.load_shared_dar(loaded)?;
+        target_node
+            .upload_and_vet_shared_dar(loaded, self.timeout)
+            .map_err(refuse)?;
         Ok(())
     }
 
@@ -705,27 +1023,53 @@ impl ProtocolCommitter for NodeCommitter {
         synchronizer_id: Option<&str>,
         vetted_pkg_ids: &[String],
     ) -> Result<(), ApiError> {
-        let nodes = self.all_nodes();
-        if let Some(target) = synchronizer_id.filter(|s| !s.is_empty()) {
-            let target_logical = canton_participant::multi_node::logical(target);
-            for node in nodes {
-                let phys = node
-                    .with(|n| n.physical_synchronizer_id().to_string())
-                    .map_err(refuse)?;
-                if phys == target
-                    || canton_participant::multi_node::logical(&phys) == target_logical
-                {
-                    node.sync_vetted_packages(vetted_pkg_ids, self.timeout)
-                        .map_err(refuse)?;
-                }
-            }
-            return Ok(());
-        }
-        for node in nodes {
-            node.sync_vetted_packages(vetted_pkg_ids, self.timeout)
-                .map_err(refuse)?;
-        }
+        let entries: Vec<ProtocolVettedPackage> = vetted_pkg_ids
+            .iter()
+            .map(|id| ProtocolVettedPackage {
+                package_id: id.clone(),
+                valid_from_micros: None,
+                valid_until_micros: None,
+            })
+            .collect();
+        self.sync_vetted_entries(synchronizer_id, &entries)?;
         Ok(())
+    }
+
+    fn sync_vetted_entries(
+        &self,
+        synchronizer_id: Option<&str>,
+        entries: &[ProtocolVettedPackage],
+    ) -> Result<Option<String>, ApiError> {
+        let (node, resolved_logical) = self.resolve_vetting_node(synchronizer_id)?;
+        let topo_entries: Vec<canton_participant::topology_state::VettedPackageEntry> = entries
+            .iter()
+            .map(|e| canton_participant::topology_state::VettedPackageEntry {
+                package_id: e.package_id.clone(),
+                valid_from_inclusive: e.valid_from_micros,
+                valid_until_exclusive: e.valid_until_micros,
+            })
+            .collect();
+        node.with(|n| n.sync_vetted_package_entries(&topo_entries, self.timeout))
+            .map_err(refuse)?
+            .map_err(refuse)?;
+        Ok(Some(resolved_logical))
+    }
+
+    fn vetted_state_for(
+        &self,
+        synchronizer_id: Option<&str>,
+    ) -> Option<Result<ProtocolVettedState, ApiError>> {
+        Some(
+            self.resolve_vetting_node(synchronizer_id)
+                .and_then(|(node, _)| node_vetted_state(node)),
+        )
+    }
+
+    fn all_vetted_states(&self) -> Vec<ProtocolVettedState> {
+        self.all_nodes()
+            .into_iter()
+            .filter_map(|node| node_vetted_state(node).ok())
+            .collect()
     }
 
     fn repair_add(&self, contracts: &[(String, Vec<u8>)]) -> Option<Result<Vec<String>, String>> {
@@ -779,5 +1123,124 @@ impl ProtocolCommitter for NodeCommitter {
             node.sequencer_status()?;
         }
         Ok(())
+    }
+
+    fn routing_views(&self) -> Option<Vec<ProtocolRoutingView>> {
+        let mut views = Vec::new();
+        for node in self.all_nodes() {
+            let Ok(view) = node.with(|n| {
+                let synchronizer_id = n.physical_synchronizer_id().to_string();
+                if let Some(tracker) = n.runtime.topology() {
+                    let hosting = tracker
+                        .all_party_hosting_snapshots()
+                        .into_iter()
+                        .map(|(party, snap)| (party, (snap.threshold, snap.hosts)))
+                        .collect();
+                    let pending_serials = tracker
+                        .all_pending_party_proposals()
+                        .into_iter()
+                        .filter_map(|(party, proposals)| {
+                            proposals
+                                .into_iter()
+                                .map(|p| p.serial)
+                                .max()
+                                .map(|s| (party, s))
+                        })
+                        .collect();
+                    ProtocolRoutingView {
+                        synchronizer_id,
+                        hosting,
+                        pending_serials,
+                    }
+                } else {
+                    let uid = n.identity.uid();
+                    let mut hosting = std::collections::BTreeMap::new();
+                    for party in &n.runtime.config.hosted_parties {
+                        hosting.insert(
+                            party.clone(),
+                            (
+                                1,
+                                vec![(uid.clone(), canton_participant::routing::SUBMISSION)],
+                            ),
+                        );
+                    }
+                    ProtocolRoutingView {
+                        synchronizer_id,
+                        hosting,
+                        pending_serials: std::collections::BTreeMap::new(),
+                    }
+                }
+            }) else {
+                continue;
+            };
+            views.push(view);
+        }
+        Some(views)
+    }
+
+    fn simulation_limit_context(
+        &self,
+        at_micros: i64,
+    ) -> Option<crate::service::SimulationLimitContext> {
+        self.node
+            .with(|n| {
+                let max_request_size = n
+                    .runtime
+                    .topology()
+                    .and_then(|t| t.max_request_size())
+                    .map(u64::from);
+                let traffic_params = n.runtime.traffic_control().cloned();
+                let (enforce_rate_limiting, traffic_balance) = match traffic_params {
+                    Some(params) if params.enforce_rate_limiting => {
+                        let accum_micros =
+                            params
+                                .max_base_traffic_accumulation_duration
+                                .map_or(0i64, |d| {
+                                    d.seconds
+                                        .saturating_mul(1_000_000)
+                                        .saturating_add(i64::from(d.nanos) / 1_000)
+                                });
+                        let balance = match n.member_traffic_state(at_micros) {
+                            Ok((
+                                extra_purchased,
+                                extra_consumed,
+                                base_remainder,
+                                _last_consumed_cost,
+                                state_at_micros,
+                                _serial,
+                            )) => crate::sim_limits::TrafficBalanceSnapshot::from_traffic_state_at(
+                                base_remainder,
+                                extra_purchased,
+                                extra_consumed,
+                                state_at_micros,
+                                at_micros,
+                                params.max_base_traffic_amount,
+                                accum_micros,
+                            ),
+                            Err(_) => crate::sim_limits::TrafficBalanceSnapshot {
+                                base_available: params.max_base_traffic_amount,
+                                extra_purchased: 0,
+                                extra_consumed: 0,
+                            },
+                        };
+                        (true, balance)
+                    }
+                    Some(params) => (
+                        false,
+                        crate::sim_limits::TrafficBalanceSnapshot {
+                            base_available: params.max_base_traffic_amount,
+                            extra_purchased: 0,
+                            extra_consumed: 0,
+                        },
+                    ),
+                    None => (false, crate::sim_limits::TrafficBalanceSnapshot::default()),
+                };
+                crate::service::SimulationLimitContext {
+                    max_request_size,
+                    enforce_rate_limiting,
+                    traffic_balance,
+                }
+            })
+            .ok()
     }
 }

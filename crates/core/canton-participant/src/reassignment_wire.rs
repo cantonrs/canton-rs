@@ -401,13 +401,28 @@ pub fn read_tree(kind: Kind, tree: &ReassignmentViewTree) -> Result<ReadCommon, 
         }
         Kind::Assignment => {
             let c = AssignmentCommonData::decode(data.as_slice()).map_err(|e| e.to_string())?;
+            // [CANTON-NOTE: SEMANTICS] `AssignmentViewTree.scala:268-274,307-311`, `ReassignmentProcessingSteps.scala:443-453`:
+            // `source_physical_synchronizer_id` (valid PSID) and `unassignment_ts` are mandatory at proto deserialization;
+            // missing or invalid values fail `read_tree` so every participant (reassigning or not) responds `Malformed`
+            // with empty confirming parties (fail-closed audit A2 / FO-F4).
+            if c.source_physical_synchronizer_id.is_empty()
+                || crate::topology_state::Psid::parse(&c.source_physical_synchronizer_id).is_err()
+            {
+                return Err(format!(
+                    "LOCAL_VERDICT_MALFORMED_PAYLOAD: invalid or missing source_physical_synchronizer_id: {:?}",
+                    c.source_physical_synchronizer_id
+                ));
+            }
+            let ts = c.unassignment_ts.as_ref().ok_or_else(|| {
+                "LOCAL_VERDICT_MALFORMED_PAYLOAD: missing unassignment_ts in AssignmentCommonData"
+                    .to_string()
+            })?;
+            let unassignment_ts = ts
+                .seconds
+                .saturating_mul(1_000_000)
+                .saturating_add(i64::from(ts.nanos) / 1_000);
             let s = c.stakeholders.unwrap_or_default();
             let m = c.submitter_metadata.unwrap_or_default();
-            let unassignment_ts = c.unassignment_ts.as_ref().map(|ts| {
-                ts.seconds
-                    .saturating_mul(1_000_000)
-                    .saturating_add(i64::from(ts.nanos) / 1_000)
-            });
             (
                 salt_of(&c.salt),
                 ReadCommon {
@@ -421,7 +436,7 @@ pub fn read_tree(kind: Kind, tree: &ReassignmentViewTree) -> Result<ReadCommon, 
                     mediator_group: c.target_mediator_group,
                     synchronizer: c.target_physical_synchronizer_id,
                     source_synchronizer: Some(c.source_physical_synchronizer_id),
-                    unassignment_ts,
+                    unassignment_ts: Some(unassignment_ts),
                 },
             )
         }

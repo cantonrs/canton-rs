@@ -1,11 +1,99 @@
 //! DAR loading, package registry lookup, and LF schema/template introspection.
 
-use super::context::version_key;
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::context::{current_package_selection_preference, version_key};
 use super::{
     map_codec_error, ApiError, Arc, ContractId, DarPackageInfo, ExecutionService, GenericContract,
     HashSet, LfPackage, Ordering, PackagesResponse, Path, PayloadSchema, TemplateId,
     TemplateResolution, PACKAGE_ID,
 };
+
+/// How a `#package-name:Module:Entity` or explicit package ID template reference was resolved (`S-DIAG-002`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageResolutionReason {
+    ExplicitPackageId,
+    SelectionPreference,
+    HighestVettedVersionAuto,
+}
+
+impl PackageResolutionReason {
+    /// Canonical JSON wire label matching `S-DIAG-002` §2.5.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExplicitPackageId => "explicit_package_id",
+            Self::SelectionPreference => "selection_preference",
+            Self::HighestVettedVersionAuto => "highest_vetted_version_auto",
+        }
+    }
+}
+
+/// Captured pre-upload in-memory DAR registry state and exact per-upload deltas for atomic rollback
+/// on load or vetting failure without disturbing concurrent ACS transactions (U-64-R1-F1, U-64-R1-F3).
+struct DarLoadSnapshot {
+    dar_info: Option<DarPackageInfo>,
+    package_names: Vec<(String, String, String)>,
+    lf_packages: Vec<Arc<LfPackage>>,
+    loaded_dars: Vec<crate::v2::LoadedDarEntry>,
+    dar_blobs: Vec<Arc<[u8]>>,
+    /// Exact contract IDs newly inserted into `generic_contracts` by legacy promotion during THIS upload.
+    promoted_generic_ids: Vec<String>,
+    /// Exact `(ContractId, previous ActiveContract)` entries mutated in `active_state` during THIS upload.
+    promoted_active_entries: Vec<(ContractId, Option<lf_eval::tx_model::ActiveContract>)>,
+    /// Package IDs already present in `v2.packages` before the upload began (for F3 leak cleanup).
+    pre_existing_package_ids: BTreeSet<String>,
+    /// Package IDs belonging to DARs loaded during this upload (removed from `v2.packages` on rollback
+    /// if absent from `pre_existing_package_ids`).
+    uploaded_package_ids: BTreeSet<String>,
+    dar_ever_loaded: bool,
+}
+
+/// RAII rollback guard for in-memory [`ExecutionService`] DAR state during single- or multi-DAR upload.
+///
+/// If dropped without [`Self::commit`], restores `ExecutionService` to the exact pre-call DAR state
+/// while undoing ONLY legacy contracts promoted by this upload and cleaning up any leaked package
+/// entries in `v2.packages` (U-64-R1-F1, U-64-R1-F3).
+pub(crate) struct DarLoadRollbackGuard<'a> {
+    service: &'a ExecutionService,
+    snapshot: Option<DarLoadSnapshot>,
+}
+
+impl DarLoadRollbackGuard<'_> {
+    fn record_promoted_generic(&mut self, contract_id: String) {
+        if let Some(snap) = self.snapshot.as_mut() {
+            snap.promoted_generic_ids.push(contract_id);
+        }
+    }
+
+    fn record_promoted_active(
+        &mut self,
+        contract_id: ContractId,
+        previous: Option<lf_eval::tx_model::ActiveContract>,
+    ) {
+        if let Some(snap) = self.snapshot.as_mut() {
+            snap.promoted_active_entries.push((contract_id, previous));
+        }
+    }
+
+    fn record_uploaded_packages(&mut self, package_ids: impl IntoIterator<Item = String>) {
+        if let Some(snap) = self.snapshot.as_mut() {
+            snap.uploaded_package_ids.extend(package_ids);
+        }
+    }
+
+    /// Commits the loaded DAR state and disables rollback on drop.
+    pub(crate) fn commit(mut self) {
+        self.snapshot = None;
+    }
+}
+
+impl Drop for DarLoadRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            self.service.restore_dar_state(snapshot);
+        }
+    }
+}
 
 impl ExecutionService {
     /// The main package id of the loaded DAR whose package name is `name` (the `#name:Module:Entity` template form).
@@ -61,17 +149,120 @@ impl ExecutionService {
         computed
     }
 
-    /// Every contract (active or consumed) of `template` that carries a contract key, for `ExerciseByKeyCommand`.
+    /// Every contract (active or consumed) of `template` (including same-package-name upgrades)
+    /// that carries a contract key, for `ExerciseByKeyCommand` (`#9420`, `S-DIAG-002`).
     pub fn contracts_with_key(&self, template: &TemplateId) -> Vec<GenericContract> {
+        let cmd_pkg_name = self.v2_package_name(&template.package_id);
         self.generic_contracts
             .read()
             .map(|m| {
                 m.values()
-                    .filter(|c| c.key_value.is_some() && &c.template_id == template)
+                    .filter(|c| {
+                        c.key_value.is_some()
+                            && c.template_id.module_name == template.module_name
+                            && c.template_id.entity_name == template.entity_name
+                            && (c.template_id.package_id == template.package_id
+                                || (cmd_pkg_name.is_some()
+                                    && self.v2_package_name(&c.package_id) == cmd_pkg_name))
+                    })
                     .cloned()
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Computes a base64-encoded contract key hash using the loaded `LfPackage` for `package_id`.
+    pub(crate) fn compute_contract_key_hash_b64(
+        &self,
+        package_id: &str,
+        local_template: &str,
+        key: Option<&lf_eval::Value>,
+    ) -> String {
+        let Some(pkg) = self.v2_lf_package(package_id) else {
+            return String::new();
+        };
+        super::context::compute_key_hash_b64(&pkg.world, package_id, local_template, key)
+    }
+
+    /// Returns `true` if `package_id` is currently vetted on this participant (checking live
+    /// protocol topology vetting when attached, otherwise `v2.packages` with direct `load_dar`
+    /// in-memory fallback when no `v2.packages` entry exists).
+    pub fn is_package_vetted(&self, package_id: &str) -> bool {
+        let proto_states = self.protocol_all_vetted_states();
+        if proto_states
+            .iter()
+            .any(|s| s.serial > 0 || !s.packages.is_empty())
+        {
+            return proto_states
+                .iter()
+                .any(|s| s.packages.iter().any(|p| p.package_id == package_id));
+        }
+        if let Ok(known) = self.v2.packages.lock() {
+            if let Some(rec) = known.get(package_id) {
+                return rec.vetted;
+            }
+        }
+        true
+    }
+
+    /// Returns all loaded AND vetted `(package_id, version)` pairs for `name`, sorted ascending by
+    /// semantic [`version_key`] (tie-broken by `package_id`) for deterministic SCU resolution.
+    pub fn v2_vetted_packages_for_name(&self, name: &str) -> Vec<(String, String)> {
+        let Ok(names) = self.package_names.read() else {
+            return Vec::new();
+        };
+        let mut by_id: BTreeMap<String, String> = BTreeMap::new();
+        for (n, id, ver) in names.iter() {
+            if n == name && self.is_package_vetted(id) {
+                by_id.insert(id.clone(), ver.clone());
+            }
+        }
+        let mut out: Vec<(String, String)> = by_id.into_iter().collect();
+        out.sort_by(|a, b| {
+            version_key(&a.1)
+                .cmp(&version_key(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        out
+    }
+
+    /// Resolves `#<name>:Module:Entity` according to Canton `3.7.2` priority (`S-DIAG-002`):
+    /// 1. First `package_id` in `prefs` that belongs to `name` AND is currently vetted/loaded.
+    /// 2. Otherwise the highest semantic version (`version_key`) among vetted packages of `name`.
+    ///
+    /// Returns `(resolved_package_id, resolved_version, reason, coexisting_vetted_versions)`.
+    pub fn v2_resolve_package_for_name(
+        &self,
+        name: &str,
+        prefs: &[String],
+    ) -> Option<(String, String, PackageResolutionReason, Vec<String>)> {
+        let vetted = self.v2_vetted_packages_for_name(name);
+        if vetted.is_empty() {
+            return None;
+        }
+        let mut coexisting_versions: Vec<String> = Vec::with_capacity(vetted.len());
+        for (_, ver) in &vetted {
+            if !coexisting_versions.contains(ver) {
+                coexisting_versions.push(ver.clone());
+            }
+        }
+        for pref_id in prefs {
+            if let Some((id, ver)) = vetted.iter().find(|(id, _)| id == pref_id) {
+                return Some((
+                    id.clone(),
+                    ver.clone(),
+                    PackageResolutionReason::SelectionPreference,
+                    coexisting_versions,
+                ));
+            }
+        }
+        let (id, ver) = vetted.last()?;
+        Some((
+            id.clone(),
+            ver.clone(),
+            PackageResolutionReason::HighestVettedVersionAuto,
+            coexisting_versions,
+        ))
     }
 
     /// The next stamp of the logical clock (the arrival of a request, the completion of a commit).
@@ -94,14 +285,13 @@ impl ExecutionService {
     }
 
     pub fn v2_package_id_for_name(&self, name: &str) -> Option<String> {
-        let names = self.package_names.read().ok()?;
-        // [CANTON-NOTE: SEMANTICS] A package-name reference resolves to the HIGHEST version of that name, whatever the order
-        // the DARs were uploaded in (measured on the node, AT-L08: version 2.0.0 uploaded first still wins over 1.0.0).
-        names
-            .iter()
-            .filter(|(n, _, _)| n == name)
-            .max_by(|a, b| version_key(&a.2).cmp(&version_key(&b.2)))
-            .map(|(_, id, _)| id.clone())
+        // [CANTON-NOTE: SEMANTICS] Canton 3.7.2 package-name resolution (`S-DIAG-002`):
+        // 1. Honor the first vetted package in thread-local `packageIdSelectionPreference` matching `name`.
+        // 2. When preference is absent/empty or contains no vetted package for `name`, fall back
+        //    identically to the highest vetted semantic version (`version_key`, AT-L08).
+        let prefs = current_package_selection_preference();
+        self.v2_resolve_package_for_name(name, &prefs)
+            .map(|(id, _, _, _)| id)
     }
 
     /// The main package of every DAR loaded (in load order): `(main package id, name, version)`; a DAR whose main package has no name has empty ones.
@@ -449,11 +639,45 @@ impl ExecutionService {
     /// initialize the Daml-LF evaluation bytecode engine (`World`), and store package
     /// metadata and module surfaces.
     pub fn load_dar(&self, path: &Path) -> Result<DarPackageInfo, ApiError> {
-        let dar_bytes = std::fs::read(path)
-            .map_err(|e| ApiError::Dar(format!("failed to read DAR file: {e}")))?;
-        let loaded = lf_archive::load_dar_file(path)
+        let dar_bytes: Arc<[u8]> = std::fs::read(path)
+            .map_err(|e| ApiError::Dar(format!("failed to read DAR file: {e}")))?
+            .into();
+        let loaded = lf_archive::parse_shared_dar(std::io::Cursor::new(dar_bytes.as_ref()))
             .map_err(|e| ApiError::Dar(format!("failed to parse DAR file: {e}")))?;
-        self.load_loaded_dar(dar_bytes, &loaded)
+        self.load_shared_dar(dar_bytes, &loaded)
+    }
+
+    /// Loads a [`lf_archive::SharedLoadedDar`] sharing decoded [`Arc`] ASTs and raw DAR bytes (`M-008`, `RT-003`).
+    pub fn load_shared_dar(
+        &self,
+        dar_bytes: Arc<[u8]>,
+        loaded: &lf_archive::SharedLoadedDar,
+    ) -> Result<DarPackageInfo, ApiError> {
+        self.load_shared_dar_inner(dar_bytes, loaded, None, None)
+    }
+
+    /// Loads a pre-parsed [`lf_archive::SharedLoadedDar`] with an optional description
+    /// (`dars.journal` restart restoration), preserving first-wins semantics (`M-008`).
+    #[cfg(feature = "protocol")]
+    pub(crate) fn load_shared_dar_with_description(
+        &self,
+        dar_bytes: Arc<[u8]>,
+        loaded: &lf_archive::SharedLoadedDar,
+        description: Option<&str>,
+    ) -> Result<DarPackageInfo, ApiError> {
+        self.load_shared_dar_inner(dar_bytes, loaded, description, None)
+    }
+
+    /// Loads a pre-parsed [`lf_archive::SharedLoadedDar`] while recording rollback deltas without
+    /// mutating the global `constructor_order` registry until storage commits (`RT-003`, `M-008`).
+    pub(crate) fn load_shared_dar_tracked(
+        &self,
+        dar_bytes: Arc<[u8]>,
+        loaded: &lf_archive::SharedLoadedDar,
+        description: Option<&str>,
+        rollback: &mut DarLoadRollbackGuard<'_>,
+    ) -> Result<DarPackageInfo, ApiError> {
+        self.load_shared_dar_inner(dar_bytes, loaded, description, Some(rollback))
     }
 
     /// Loads a DAR directly from raw bytes and a pre-parsed [`lf_archive::LoadedDar`],
@@ -463,7 +687,94 @@ impl ExecutionService {
         dar_bytes: Vec<u8>,
         loaded: &lf_archive::LoadedDar,
     ) -> Result<DarPackageInfo, ApiError> {
-        let archive = loaded.archive.clone();
+        self.load_loaded_dar_inner(Arc::from(dar_bytes), loaded, None, None)
+    }
+
+    /// Returns the shared [`Arc<lf_archive::proto::daml_lf_2::Package>`] held for `package_id` in
+    /// any loaded `LfPackage` world (used for `M-008` AST deduplication verification).
+    pub fn lf_package_ast_arc(
+        &self,
+        main_package_id: &str,
+        package_id: &str,
+    ) -> Option<Arc<lf_archive::proto::daml_lf_2::Package>> {
+        let pkgs = self.lf_packages.read().ok()?;
+        pkgs.iter()
+            .find(|p| p.main_package_id == main_package_id)
+            .and_then(|p| p.world.package_arc(package_id))
+            .map(Arc::clone)
+    }
+
+    /// Returns the shared [`Arc<[u8]>`] pointers currently stored in `dar_blobs` and `v2.loaded_dars`
+    /// for `main_package_id` (used for `RT-003` byte-sharing verification).
+    pub fn dar_blob_ptr_eq(&self, main_package_id: &str) -> Option<bool> {
+        let loaded_bytes = {
+            let dars = self.v2.loaded_dars.lock().ok()?;
+            dars.iter()
+                .find(|d| d.main_package_id == main_package_id)
+                .map(|d| Arc::clone(&d.bytes))?
+        };
+        let blobs = self.dar_blobs.read().ok()?;
+        Some(blobs.iter().any(|b| Arc::ptr_eq(b, &loaded_bytes)))
+    }
+
+    fn load_shared_dar_inner(
+        &self,
+        dar_bytes: Arc<[u8]>,
+        loaded: &lf_archive::SharedLoadedDar,
+        description: Option<&str>,
+        rollback: Option<&mut DarLoadRollbackGuard<'_>>,
+    ) -> Result<DarPackageInfo, ApiError> {
+        let world = if rollback.is_some() {
+            lf_eval::World::from_shared_dar_unregistered(loaded)
+        } else {
+            lf_eval::World::from_shared_dar(loaded)
+        }
+        .map_err(|e| ApiError::Dar(format!("failed to open DAR for evaluation: {e}")))?;
+        let extra_pkg_ids: Vec<String> = loaded.packages.keys().cloned().collect();
+        self.install_dar_world(
+            dar_bytes,
+            &loaded.archive,
+            world,
+            &extra_pkg_ids,
+            description,
+            rollback,
+        )
+    }
+
+    fn load_loaded_dar_inner(
+        &self,
+        dar_bytes: Arc<[u8]>,
+        loaded: &lf_archive::LoadedDar,
+        description: Option<&str>,
+        rollback: Option<&mut DarLoadRollbackGuard<'_>>,
+    ) -> Result<DarPackageInfo, ApiError> {
+        let world = if rollback.is_some() {
+            lf_eval::World::from_loaded_ref_unregistered(loaded)
+        } else {
+            lf_eval::World::from_loaded_ref(loaded)
+        }
+        .map_err(|e| ApiError::Dar(format!("failed to open DAR for evaluation: {e}")))?;
+        let extra_pkg_ids: Vec<String> = loaded.packages.keys().cloned().collect();
+        self.install_dar_world(
+            dar_bytes,
+            &loaded.archive,
+            world,
+            &extra_pkg_ids,
+            description,
+            rollback,
+        )
+    }
+
+    fn install_dar_world(
+        &self,
+        dar_bytes: Arc<[u8]>,
+        archive_ref: &lf_archive::DarArchive,
+        world: lf_eval::World,
+        extra_pkg_ids: &[String],
+        description: Option<&str>,
+        mut rollback: Option<&mut DarLoadRollbackGuard<'_>>,
+    ) -> Result<DarPackageInfo, ApiError> {
+        let archive = archive_ref.clone();
 
         if archive.main_package_id.len() != 64 {
             return Err(ApiError::Dar(format!(
@@ -473,9 +784,29 @@ impl ExecutionService {
             )));
         }
 
-        // [CANTON-NOTE: INVARIANT] Initialize World to parse and load all DALF packages for Daml-LF bytecode evaluation.
-        let world = lf_eval::World::from_loaded_ref(loaded)
-            .map_err(|e| ApiError::Dar(format!("failed to open DAR for evaluation: {e}")))?;
+        // [CANTON-NOTE: SEMANTICS] Mirror Canton 3.7.2 `DbDamlPackageStore.insertOrUpdateDar`
+        // (`DbDamlPackageStore.scala:313-314`, `on conflict (main_package_id) do nothing`): if a
+        // DAR with this `main_package_id` is already loaded, keep the FIRST uploaded bytes,
+        // package list, description, and evaluation World untouched (Medium #2).
+        let already_loaded = self
+            .v2
+            .loaded_dars
+            .lock()
+            .map_err(|_| ApiError::Internal("loaded_dars lock poisoned".into()))?
+            .iter()
+            .any(|d| d.main_package_id == archive.main_package_id);
+        if already_loaded {
+            let info = DarPackageInfo {
+                main_package_id: archive.main_package_id,
+                package_name: archive.package_name,
+                package_version: archive.package_version,
+                lf_version: archive.lf_version,
+                modules: archive.modules,
+                dalfs: archive.dalfs,
+                module_surfaces: archive.module_surfaces,
+            };
+            return Ok(info);
+        }
 
         let info = DarPackageInfo {
             main_package_id: archive.main_package_id.clone(),
@@ -508,7 +839,7 @@ impl ExecutionService {
             let ledger = self
                 .ledger
                 .read()
-                .map_err(|e| ApiError::Ledger(format!("failed to acquire lock: {e}")))?;
+                .map_err(|_| ApiError::Internal("ledger lock poisoned".into()))?;
             self.sync_contract_counter_from_ledger(&ledger);
 
             for (idx, maybe_holding) in ledger.contracts.iter().enumerate() {
@@ -581,14 +912,14 @@ impl ExecutionService {
             let mut lock = self
                 .dar_info
                 .write()
-                .map_err(|e| ApiError::Ledger(format!("failed to acquire lock: {e}")))?;
+                .map_err(|_| ApiError::Internal("dar_info lock poisoned".into()))?;
             *lock = Some(info.clone());
         }
         if let Some(name) = info.package_name.clone() {
             let mut names = self
                 .package_names
                 .write()
-                .map_err(|e| ApiError::Ledger(format!("failed to acquire lock: {e}")))?;
+                .map_err(|_| ApiError::Internal("package_names lock poisoned".into()))?;
             names.retain(|(_, id, _)| id != &info.main_package_id);
             names.push((
                 name,
@@ -603,7 +934,7 @@ impl ExecutionService {
             let mut names = self
                 .package_names
                 .write()
-                .map_err(|e| ApiError::Ledger(format!("failed to acquire lock: {e}")))?;
+                .map_err(|_| ApiError::Internal("package_names lock poisoned".into()))?;
             let types = lf_eval::typed_json::Types::new(&lf_pkg.world);
             for id in lf_pkg.world.package_ids() {
                 if names.iter().any(|(_, known, _)| known == &id) {
@@ -621,13 +952,11 @@ impl ExecutionService {
             let mut pkgs = self
                 .lf_packages
                 .write()
-                .map_err(|e| ApiError::Ledger(format!("failed to acquire lock: {e}")))?;
-            if let Some(pos) = pkgs
+                .map_err(|_| ApiError::Internal("lf_packages lock poisoned".into()))?;
+            if !pkgs
                 .iter()
-                .position(|p| p.main_package_id == lf_pkg.main_package_id)
+                .any(|p| p.main_package_id == lf_pkg.main_package_id)
             {
-                pkgs[pos] = lf_pkg;
-            } else {
                 pkgs.push(lf_pkg);
             }
         }
@@ -636,11 +965,17 @@ impl ExecutionService {
             let mut g_lock = self
                 .generic_contracts
                 .write()
-                .map_err(|e| ApiError::Ledger(format!("failed to acquire lock: {e}")))?;
+                .map_err(|_| ApiError::Internal("generic_contracts lock poisoned".into()))?;
             for g_contract in promoted_generic {
-                g_lock
-                    .entry(g_contract.contract_id.clone())
-                    .or_insert(g_contract);
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    g_lock.entry(g_contract.contract_id.clone())
+                {
+                    let inserted_id = g_contract.contract_id.clone();
+                    slot.insert(g_contract);
+                    if let Some(guard) = rollback.as_mut() {
+                        guard.record_promoted_generic(inserted_id);
+                    }
+                }
             }
         }
 
@@ -648,46 +983,202 @@ impl ExecutionService {
             let mut state_lock = self
                 .active_state
                 .write()
-                .map_err(|e| ApiError::Ledger(format!("failed to acquire lock: {e}")))?;
+                .map_err(|_| ApiError::Internal("active_state lock poisoned".into()))?;
             for (cid, ac) in promoted_active {
-                state_lock.active_contracts.insert(cid, ac);
+                let prev = state_lock.active_contracts.insert(cid.clone(), ac);
+                if let Some(guard) = rollback.as_mut() {
+                    guard.record_promoted_active(cid, prev);
+                }
             }
         }
 
-        if let Ok(mut dars) = self.v2.loaded_dars.lock() {
+        {
+            let mut dars = self
+                .v2
+                .loaded_dars
+                .lock()
+                .map_err(|_| ApiError::Internal("loaded_dars lock poisoned".into()))?;
             let mut pkg_ids = vec![info.main_package_id.clone()];
             for dalf in &info.dalfs {
                 if !pkg_ids.contains(&dalf.package_id) {
                     pkg_ids.push(dalf.package_id.clone());
                 }
             }
+            if let Some(guard) = rollback {
+                guard.record_uploaded_packages(
+                    pkg_ids.iter().cloned().chain(extra_pkg_ids.iter().cloned()),
+                );
+            }
             let entry = crate::v2::LoadedDarEntry {
                 main_package_id: info.main_package_id.clone(),
                 name: info.package_name.clone().unwrap_or_default(),
                 version: info.package_version.clone().unwrap_or_default(),
-                description: String::new(),
-                bytes: dar_bytes,
+                description: description.unwrap_or_default().to_string(),
+                bytes: Arc::clone(&dar_bytes),
                 package_ids: pkg_ids,
             };
-            if let Some(existing) = dars
-                .iter_mut()
-                .find(|d| d.main_package_id == entry.main_package_id)
-            {
-                let prev_desc = std::mem::take(&mut existing.description);
-                *existing = entry;
-                existing.description = prev_desc;
-            } else {
+            let inserted = !dars
+                .iter()
+                .any(|d| d.main_package_id == entry.main_package_id);
+            if inserted {
                 dars.push(entry);
+                let mut blobs = self
+                    .dar_blobs
+                    .write()
+                    .map_err(|_| ApiError::Internal("dar_blobs lock poisoned".into()))?;
+                blobs.push(dar_bytes);
             }
-            if let Ok(mut blobs) = self.dar_blobs.write() {
-                *blobs = dars.iter().map(|d| d.bytes.clone()).collect();
-            }
-        } else if let Ok(mut blobs) = self.dar_blobs.write() {
-            blobs.push(dar_bytes);
         }
         self.v2.dar_ever_loaded.store(true, Ordering::SeqCst);
 
         Ok(info)
+    }
+
+    /// Unloads exclusive package IDs of a removed DAR from all connected protocol nodes' local
+    /// `World` / `Engine` / package-name registries (Small #2).
+    pub(crate) fn unload_protocol_packages(
+        &self,
+        exclusive_ids: &[String],
+        fallback_main: Option<&str>,
+    ) {
+        if exclusive_ids.is_empty() {
+            return;
+        }
+        if let Ok(guard) = self.committer.read() {
+            if let Some(committer) = guard.as_ref() {
+                committer.unload_packages(exclusive_ids, fallback_main);
+            }
+        }
+    }
+
+    /// Captures all in-memory DAR and package-registry state mutated by [`Self::load_loaded_dar`]
+    /// into an RAII [`DarLoadRollbackGuard`] so any subsequent storage-phase failure (in-memory
+    /// registration or protocol-node DAR load) rolls back in-memory DAR state automatically on drop
+    /// without touching concurrent ACS transactions (U-64-R1-F1, U-64-R1-F3). Once storage
+    /// succeeds, callers commit the guard before vetting (U-66).
+    pub(crate) fn begin_dar_load_rollback(&self) -> Result<DarLoadRollbackGuard<'_>, ApiError> {
+        let snapshot = self.snapshot_dar_state()?;
+        Ok(DarLoadRollbackGuard {
+            service: self,
+            snapshot: Some(snapshot),
+        })
+    }
+
+    fn snapshot_dar_state(&self) -> Result<DarLoadSnapshot, ApiError> {
+        let dar_info = self
+            .dar_info
+            .read()
+            .map_err(|_| ApiError::Internal("dar_info lock poisoned".into()))?
+            .clone();
+        let package_names = self
+            .package_names
+            .read()
+            .map_err(|_| ApiError::Internal("package_names lock poisoned".into()))?
+            .clone();
+        let lf_packages = self
+            .lf_packages
+            .read()
+            .map_err(|_| ApiError::Internal("lf_packages lock poisoned".into()))?
+            .clone();
+        let loaded_dars = self
+            .v2
+            .loaded_dars
+            .lock()
+            .map_err(|_| ApiError::Internal("loaded_dars lock poisoned".into()))?
+            .clone();
+        let dar_blobs = self
+            .dar_blobs
+            .read()
+            .map_err(|_| ApiError::Internal("dar_blobs lock poisoned".into()))?
+            .clone();
+        let pre_existing_package_ids = self
+            .v2
+            .packages
+            .lock()
+            .map_err(|_| ApiError::Internal("packages lock poisoned".into()))?
+            .keys()
+            .cloned()
+            .collect();
+        let dar_ever_loaded = self.v2.dar_ever_loaded.load(Ordering::SeqCst);
+        Ok(DarLoadSnapshot {
+            dar_info,
+            package_names,
+            lf_packages,
+            loaded_dars,
+            dar_blobs,
+            promoted_generic_ids: Vec::new(),
+            promoted_active_entries: Vec::new(),
+            pre_existing_package_ids,
+            uploaded_package_ids: BTreeSet::new(),
+            dar_ever_loaded,
+        })
+    }
+
+    fn restore_dar_state(&self, snapshot: DarLoadSnapshot) {
+        *self.dar_info.write().unwrap_or_else(|e| e.into_inner()) = snapshot.dar_info;
+        *self
+            .package_names
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = snapshot.package_names;
+        *self.lf_packages.write().unwrap_or_else(|e| e.into_inner()) = snapshot.lf_packages;
+        *self
+            .v2
+            .loaded_dars
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = snapshot.loaded_dars;
+        *self.dar_blobs.write().unwrap_or_else(|e| e.into_inner()) = snapshot.dar_blobs;
+        self.v2
+            .dar_ever_loaded
+            .store(snapshot.dar_ever_loaded, Ordering::SeqCst);
+        // [CANTON-NOTE: INVARIANT] Undo ONLY the exact legacy contracts promoted by this upload;
+        // never `.retain(...)` the whole ACS map because concurrent transactions commit outside
+        // `vetting_update_lock` (U-64-R1-F1).
+        if !snapshot.promoted_generic_ids.is_empty() {
+            let mut g_lock = self
+                .generic_contracts
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for cid in snapshot.promoted_generic_ids {
+                g_lock.remove(&cid);
+            }
+        }
+        if !snapshot.promoted_active_entries.is_empty() {
+            let mut state_lock = self.active_state.write().unwrap_or_else(|e| e.into_inner());
+            for (cid, prev) in snapshot.promoted_active_entries.into_iter().rev() {
+                match prev {
+                    Some(old) => {
+                        state_lock.active_contracts.insert(cid, old);
+                    }
+                    None => {
+                        state_lock.active_contracts.remove(&cid);
+                    }
+                }
+            }
+        }
+        // [CANTON-NOTE: INVARIANT] Remove any package IDs from the rolled-back DAR that might have
+        // been hydrated into `v2.packages` before rollback completed (defense in depth, U-64-R1-F3).
+        if !snapshot.uploaded_package_ids.is_empty() {
+            let mut pkgs = self.v2.packages.lock().unwrap_or_else(|e| e.into_inner());
+            for pkg_id in &snapshot.uploaded_package_ids {
+                if !snapshot.pre_existing_package_ids.contains(pkg_id) {
+                    pkgs.remove(pkg_id);
+                }
+            }
+        }
+        self.v2
+            .implemented_interfaces_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Attaches a whole-key [`crate::v2::JournalStore`] for testing atomic `dars.journal`
+    /// persistence, deduplication, removal, and rollback without spinning up a full protocol node.
+    #[doc(hidden)]
+    pub fn set_journal_store_for_test(&self, store: Arc<dyn crate::v2::JournalStore>) {
+        if let Ok(mut guard) = self.v2.journal_store.lock() {
+            *guard = Some(store);
+        }
     }
 
     /// Retrieve the currently loaded DAR information if any.

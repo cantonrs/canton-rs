@@ -839,7 +839,9 @@ fn ping_service_pings_remote_protocol_participant_and_receives_nanobot_response(
             "sample-contract",
             Duration::from_secs(30),
         ));
-        committer.show_remote_transactions_in(Arc::clone(&service));
+        committer
+            .show_remote_transactions_in(Arc::clone(&service))
+            .expect("show remote transactions");
         service.set_committer(committer);
         service
     };

@@ -299,7 +299,9 @@ fn another_participant_confirms_and_shows_every_root_of_one_transaction() {
             "sample-contract",
             Duration::from_secs(30),
         ));
-        committer.show_remote_transactions_in(Arc::clone(&svc));
+        committer
+            .show_remote_transactions_in(Arc::clone(&svc))
+            .expect("show remote transactions");
         svc.set_committer(Arc::clone(&committer) as Arc<_>);
         (svc, committer)
     };
@@ -383,7 +385,9 @@ fn two_participants() -> (ParticipantHandle, ParticipantHandle) {
             "sample-contract",
             Duration::from_secs(30),
         ));
-        committer.show_remote_transactions_in(Arc::clone(&svc));
+        committer
+            .show_remote_transactions_in(Arc::clone(&svc))
+            .expect("show remote transactions");
         svc.set_committer(Arc::clone(&committer) as Arc<_>);
         (svc, committer)
     };

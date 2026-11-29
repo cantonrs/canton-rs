@@ -179,17 +179,29 @@ fn with_color_enum(p: &mut lf_archive::proto::daml_lf_2::Package) {
     });
 }
 
-/// Canton vets a package only when every lineage it touches stays upgrade-compatible (`PackageUpgradeValidator`):
-/// after a v1 of `upg` with an extra enum, the fixture v2 (without it) is `NOT_VALID_UPGRADE_PACKAGE` on both upload
-/// paths, the fixture v1 is then a second `upg 1.0.0` (`KNOWN_PACKAGE_VERSION`), and the fixture v2 upgrades the
-/// fixture v1 whichever comes first.
+/// Canton vets a package only when every lineage it touches stays upgrade-compatible (`PackageUpgradeValidator`),
+/// which runs inside topology vetting AFTER storing the DAR (`PackageService.scala:561-588`,
+/// `ParticipantTopologyValidation.scala:82`, U-66): after a v1 of `upg` with an extra enum, the fixture v2
+/// (without it) is stored unvetted and rejected with `NOT_VALID_UPGRADE_PACKAGE` on both upload paths, the
+/// fixture v1 is then a second `upg 1.0.0` (`KNOWN_PACKAGE_VERSION`), and the fixture v2 upgrades the fixture v1
+/// whichever comes first.
 #[test]
 fn an_upload_that_breaks_a_vetted_lineage_is_refused() {
+    use ledger_json_api::v2_packages::admin_get_dar;
+
     let svc = ExecutionService::new();
     let v1_with_color = edited_dar("tests/oracle/upgrade/upg-1.0.0.dar", with_color_enum);
     let (status, body) = call(&svc, "POST", "/v2/dars", v1_with_color);
     assert_eq!(status, 200, "{body}");
-    let before = call(&svc, "GET", "/v2/packages", vec![]).1;
+    let vetted_before = call(&svc, "POST", "/v2/package-vetting/list", b"{}".to_vec()).1;
+    let v2 = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/oracle/upgrade/upg-2.0.0.dar"),
+    )
+    .expect("dar");
+    let v2_id = lf_archive::parse_dar_bytes(&v2)
+        .expect("v2")
+        .main_package_id;
+
     let (status, body) = upload(&svc, "tests/oracle/upgrade/upg-2.0.0.dar");
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["code"], "NOT_VALID_UPGRADE_PACKAGE", "{body}");
@@ -200,13 +212,28 @@ fn an_upload_that_breaks_a_vetted_lineage_is_refused() {
             && cause.ends_with(" (upg v1.0.0). Reason: Data type Color appears in package that is being upgraded, but does not appear in the upgrading package."),
         "{body}"
     );
-    assert_eq!(call(&svc, "GET", "/v2/packages", vec![]).1, before);
+    // U-66 (Canton 3.7.2): upgrade validation runs in vetting AFTER storage, so the DAR stays
+    // stored (`GET /v2/packages` & `GetDar`) while remaining UNVETTED (`/v2/package-vetting/list`).
+    assert!(
+        admin_get_dar(&svc, &v2_id).is_ok(),
+        "U-66: DAR rejected during vetting upgrade check must remain stored"
+    );
+    let pkgs_after = call(&svc, "GET", "/v2/packages", vec![]).1;
+    assert!(
+        pkgs_after["packageIds"]
+            .as_array()
+            .expect("packageIds")
+            .iter()
+            .any(|id| id.as_str() == Some(v2_id.as_str())),
+        "U-66: stored unvetted package must appear in GET /v2/packages: {pkgs_after}"
+    );
+    assert_eq!(
+        call(&svc, "POST", "/v2/package-vetting/list", b"{}".to_vec()).1,
+        vetted_before,
+        "U-66: rejected upgrade must NOT be vetted"
+    );
 
     // the admin (gRPC) upload refuses it the same way when it vets
-    let v2 = std::fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/oracle/upgrade/upg-2.0.0.dar"),
-    )
-    .expect("dar");
     let item = ledger_json_api::v2_packages::UploadDarItem {
         bytes: &v2,
         description: None,
@@ -217,10 +244,18 @@ fn an_upload_that_breaks_a_vetted_lineage_is_refused() {
         matches!(&refused, Err((3, m)) if m.starts_with("NOT_VALID_UPGRADE_PACKAGE(8,00000000): Upgrade checks")),
         "{refused:?}"
     );
+    assert_eq!(
+        call(&svc, "POST", "/v2/package-vetting/list", b"{}".to_vec()).1,
+        vetted_before
+    );
 
     let (status, body) = upload(&svc, "tests/oracle/upgrade/upg-1.0.0.dar");
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["code"], "KNOWN_PACKAGE_VERSION", "{body}");
+    assert_eq!(
+        call(&svc, "POST", "/v2/package-vetting/list", b"{}".to_vec()).1,
+        vetted_before
+    );
 
     let svc = ExecutionService::new();
     assert_eq!(upload(&svc, "tests/oracle/upgrade/upg-2.0.0.dar").0, 200);
@@ -281,4 +316,138 @@ fn r5_validate_dar_rejects_incompatible_upgrade_and_accepts_compatible() {
     assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
     assert!(ok.body.is_empty(), "validate must return empty body");
     assert!(ledger_json_api::v2_packages::admin_validate_dar(&ok_svc, &v2, None).is_ok());
+}
+
+/// U-66 (Canton 3.7.2 `PackageService.scala:561-588` + `ParticipantTopologyValidation.scala:82`):
+/// Multi-DAR `admin_upload_dars` stores all valid DARs sequentially, then validates upgrades ACROSS
+/// all DARs in the vetting phase: incompatible or duplicate-version pairs are rejected without
+/// vetting any package (while keeping the stored DARs unvetted), and compatible pairs succeed in a
+/// single vetting serial bump.
+#[test]
+fn u64_multi_dar_admin_upload_validates_cross_dar_upgrades_atomically() {
+    use ledger_json_api::v2_packages::{admin_get_dar, admin_upload_dars, UploadDarItem};
+
+    let v1_with_color = edited_dar("tests/oracle/upgrade/upg-1.0.0.dar", with_color_enum);
+    let v1_color_id = lf_archive::parse_dar_bytes(&v1_with_color)
+        .expect("v1_with_color")
+        .main_package_id;
+    let v1_plain = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/oracle/upgrade/upg-1.0.0.dar"),
+    )
+    .expect("upg-1.0.0.dar");
+    let v1_plain_id = lf_archive::parse_dar_bytes(&v1_plain)
+        .expect("v1_plain")
+        .main_package_id;
+    let v2_plain = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/oracle/upgrade/upg-2.0.0.dar"),
+    )
+    .expect("upg-2.0.0.dar");
+    let v2_plain_id = lf_archive::parse_dar_bytes(&v2_plain)
+        .expect("v2_plain")
+        .main_package_id;
+
+    // Negative control 1: incompatible [v1_with_color, v2_plain] in ONE batch on a fresh service
+    // MUST be rejected with NOT_VALID_UPGRADE_PACKAGE with NEITHER DAR vetted (while BOTH remain
+    // stored unvetted per Canton 3.7.2 PackageService.upload).
+    let svc = ExecutionService::new();
+    let vetted_before = call(&svc, "POST", "/v2/package-vetting/list", b"{}".to_vec()).1;
+    let bad_upgrade = admin_upload_dars(
+        &svc,
+        &[
+            UploadDarItem {
+                bytes: &v1_with_color,
+                description: Some("v1-color"),
+                expected_main_package_id: Some(&v1_color_id),
+            },
+            UploadDarItem {
+                bytes: &v2_plain,
+                description: Some("v2-plain"),
+                expected_main_package_id: Some(&v2_plain_id),
+            },
+        ],
+        true,
+        None,
+        false,
+    );
+    assert!(
+        matches!(&bad_upgrade, Err((3, m)) if m.starts_with("NOT_VALID_UPGRADE_PACKAGE(8,00000000):")),
+        "U-66: cross-DAR incompatible upgrade in one batch must be rejected: {bad_upgrade:?}"
+    );
+    assert_eq!(
+        call(&svc, "POST", "/v2/package-vetting/list", b"{}".to_vec()).1,
+        vetted_before,
+        "U-66: incompatible batch must leave zero packages vetted"
+    );
+    assert!(
+        admin_get_dar(&svc, &v1_color_id).is_ok(),
+        "U-66: stored DAR #1 remains stored after vetting upgrade refusal"
+    );
+    assert!(
+        admin_get_dar(&svc, &v2_plain_id).is_ok(),
+        "U-66: stored DAR #2 remains stored after vetting upgrade refusal"
+    );
+
+    // Negative control 2: two distinct DARs with same (name, version) in ONE batch -> KNOWN_PACKAGE_VERSION,
+    // both stored unvetted.
+    let svc_dup = ExecutionService::new();
+    let vetted_before_dup = call(&svc_dup, "POST", "/v2/package-vetting/list", b"{}".to_vec()).1;
+    let bad_dup_ver = admin_upload_dars(
+        &svc_dup,
+        &[
+            UploadDarItem {
+                bytes: &v1_with_color,
+                description: Some("v1-color"),
+                expected_main_package_id: Some(&v1_color_id),
+            },
+            UploadDarItem {
+                bytes: &v1_plain,
+                description: Some("v1-plain"),
+                expected_main_package_id: Some(&v1_plain_id),
+            },
+        ],
+        true,
+        None,
+        false,
+    );
+    assert!(
+        matches!(&bad_dup_ver, Err((3, m)) if m.starts_with("KNOWN_PACKAGE_VERSION(8,00000000):")),
+        "U-66: duplicate package version across batch must be rejected: {bad_dup_ver:?}"
+    );
+    assert_eq!(
+        call(&svc_dup, "POST", "/v2/package-vetting/list", b"{}".to_vec()).1,
+        vetted_before_dup
+    );
+    assert!(admin_get_dar(&svc_dup, &v1_color_id).is_ok());
+    assert!(admin_get_dar(&svc_dup, &v1_plain_id).is_ok());
+
+    // Positive control: compatible [v1_plain, v2_plain] in ONE batch succeeds with ONE serial bump.
+    let ok_svc = ExecutionService::new();
+    let uploaded = admin_upload_dars(
+        &ok_svc,
+        &[
+            UploadDarItem {
+                bytes: &v1_plain,
+                description: Some("v1-plain"),
+                expected_main_package_id: Some(&v1_plain_id),
+            },
+            UploadDarItem {
+                bytes: &v2_plain,
+                description: Some("v2-plain"),
+                expected_main_package_id: Some(&v2_plain_id),
+            },
+        ],
+        true,
+        None,
+        false,
+    )
+    .expect("compatible upgrade pair in one batch must succeed");
+    assert_eq!(uploaded, vec![v1_plain_id.clone(), v2_plain_id.clone()]);
+    assert!(admin_get_dar(&ok_svc, &v1_plain_id).is_ok());
+    assert!(admin_get_dar(&ok_svc, &v2_plain_id).is_ok());
+    let (st_list, list_json) = call(&ok_svc, "POST", "/v2/package-vetting/list", b"{}".to_vec());
+    assert_eq!(st_list, 200, "{list_json}");
+    assert_eq!(
+        list_json["vettedPackages"][0]["topologySerial"], 2,
+        "compatible multi-DAR batch must bump mock vetting_serial once (1 -> 2): {list_json}"
+    );
 }

@@ -8,6 +8,10 @@ use crate::consensus::pre_prepare_message;
 
 use super::{ConsensusNode, Event};
 
+/// Maximum view number ahead of a segment's current view accepted into `view_changes` to prevent
+/// unbounded future-view map DoS (`RT-033`).
+pub const MAX_FUTURE_VIEWS: i64 = 16;
+
 impl ConsensusNode {
     pub(super) fn segment_index_of_block(&self, block: i64) -> Option<usize> {
         self.epoch
@@ -90,7 +94,7 @@ impl ConsensusNode {
         if self.segments[segment].view >= view {
             return;
         }
-        self.events.push(Event::ViewChangeStarted {
+        self.push_event(Event::ViewChangeStarted {
             epoch: self.epoch.info.number,
             first_block: self.epoch.segments[segment].slots[0],
             view,
@@ -303,8 +307,47 @@ impl ConsensusNode {
         {
             return;
         }
+        // [CANTON-NOTE: DEFENSIVE] Reject view-change messages far ahead of the segment's active
+        // view so a single Byzantine node cannot bloat `SegmentView.view_changes` unboundedly (`RT-033`).
+        if view > self.segments[segment].view.saturating_add(MAX_FUTURE_VIEWS) {
+            self.push_event(Event::Dropped(format!(
+                "a view-change message of {} for distant future view {view} (current {})",
+                message.from, self.segments[segment].view
+            )));
+            return;
+        }
         match message.message {
-            Some(bft::consensus_message::Message::ViewChange(_)) => {
+            Some(bft::consensus_message::Message::ViewChange(ref vc)) => {
+                // [CANTON-NOTE: INVARIANT] Validate every certificate embedded in a `ViewChange`
+                // before storing it so a Byzantine peer cannot poison an honest leader's `make_new_view` (`RT-033`).
+                let epoch = self.epoch.info.number;
+                let slots = &self.epoch.segments[segment].slots;
+                for cert in &vc.consensus_certs {
+                    if let Err(why) = self.verify_certificate(cert, view) {
+                        self.push_event(Event::Dropped(format!(
+                            "a view change of {} for view {view} carries an invalid certificate: {why}",
+                            message.from
+                        )));
+                        return;
+                    }
+                    let Some(pp) =
+                        Self::pre_prepare_of(cert).and_then(|s| Self::decode_consensus(&s))
+                    else {
+                        self.push_event(Event::Dropped(format!(
+                            "a view change of {} for view {view} carries an undecodable certificate proposal",
+                            message.from
+                        )));
+                        return;
+                    };
+                    let cmeta = pp.block_metadata.unwrap_or_default();
+                    if cmeta.epoch_number != epoch || !slots.contains(&cmeta.block_number) {
+                        self.push_event(Event::Dropped(format!(
+                            "a view change of {} for view {view} carries a certificate for block {} of epoch {} outside segment",
+                            message.from, cmeta.block_number, cmeta.epoch_number
+                        )));
+                        return;
+                    }
+                }
                 self.segments[segment]
                     .view_changes
                     .entry(view)
@@ -315,14 +358,14 @@ impl ConsensusNode {
             }
             Some(bft::consensus_message::Message::NewView(_)) => {
                 if self.leader_in_view(segment, view).as_deref() != Some(message.from.as_str()) {
-                    self.events.push(Event::Dropped(format!(
+                    self.push_event(Event::Dropped(format!(
                         "a new view of {} for view {view}, which it does not lead",
                         message.from
                     )));
                     return;
                 }
                 if let Err(why) = self.validate_new_view(segment, view, &message) {
-                    self.events.push(Event::Dropped(format!(
+                    self.push_event(Event::Dropped(format!(
                         "a new view that does not hold: {why}"
                     )));
                     return;
@@ -360,16 +403,23 @@ impl ConsensusNode {
             let Some(vc) = Self::decode_consensus(m) else {
                 return Err("an undecodable view change".into());
             };
+            // [CANTON-NOTE: INVARIANT] The verified signature binds `m.from`; inner `vc.from` must
+            // agree with `m.from` so a single Byzantine node cannot forge a strong quorum of
+            // `ViewChange` messages under other nodes' identities (`RT-033`).
+            if vc.from != m.from {
+                return Err(format!("a view change of {} signed as {}", vc.from, m.from));
+            }
             let meta = vc.block_metadata.unwrap_or_default();
             if meta.epoch_number != epoch || meta.block_number != first || vc.view_number != view {
                 return Err("a view change of another epoch, segment or view".into());
             }
+            let Some(bft::consensus_message::Message::ViewChange(v)) = vc.message else {
+                return Err("a new view contains a message that is not a view change".into());
+            };
             if !senders.insert(vc.from.clone()) || !self.nodes.contains(&vc.from) {
                 return Err("a view change from a repeated or unknown sender".into());
             }
-            if let Some(bft::consensus_message::Message::ViewChange(v)) = vc.message {
-                decoded.push(v);
-            }
+            decoded.push(v);
         }
         if senders.len() < self.strong() {
             return Err(format!(
@@ -381,6 +431,17 @@ impl ConsensusNode {
         for vc in &decoded {
             for cert in &vc.consensus_certs {
                 self.verify_certificate(cert, view)?;
+                let Some(pp) = Self::pre_prepare_of(cert).and_then(|s| Self::decode_consensus(&s))
+                else {
+                    return Err("a view change certificate with an undecodable pre-prepare".into());
+                };
+                let cmeta = pp.block_metadata.unwrap_or_default();
+                if cmeta.epoch_number != epoch || !slots.contains(&cmeta.block_number) {
+                    return Err(format!(
+                        "a view change certificate for block {} of epoch {} outside segment",
+                        cmeta.block_number, cmeta.epoch_number
+                    ));
+                }
             }
         }
         let certs = Self::certificate_per_block(&decoded);
@@ -388,15 +449,23 @@ impl ConsensusNode {
             return Err("not a pre-prepare for every block of the segment".into());
         }
         for (block, signed) in slots.iter().zip(&nv.pre_prepares) {
+            self.verify_embedded(signed)?;
             let Some(pp) = Self::decode_consensus(signed) else {
                 return Err("an undecodable pre-prepare".into());
             };
-            if pp.block_metadata.as_ref().map(|m| m.block_number) != Some(*block) {
+            if pp.from != signed.from {
+                return Err(format!(
+                    "the pre-prepare for block {block} is from {} but signed as {}",
+                    pp.from, signed.from
+                ));
+            }
+            let pmeta = pp.block_metadata.unwrap_or_default();
+            if pmeta.epoch_number != epoch || pmeta.block_number != *block {
                 return Err("pre-prepares out of order".into());
             }
             match certs.get(block).and_then(Self::pre_prepare_of) {
                 Some(expected) => {
-                    if expected.message != signed.message {
+                    if expected.message != signed.message || expected.from != signed.from {
                         return Err(format!(
                             "the pre-prepare for block {block} is not the certified one"
                         ));
@@ -482,7 +551,8 @@ impl ConsensusNode {
         seg.in_view_change = false;
         seg.strong_quorum_seen = false;
         seg.timer_deadline_ms = Some(now_ms + timeout);
-        self.events.push(Event::ViewChangeCompleted {
+        seg.view_changes.retain(|v, _| *v >= view);
+        self.push_event(Event::ViewChangeCompleted {
             epoch: self.epoch.info.number,
             first_block: slots[0],
             view,

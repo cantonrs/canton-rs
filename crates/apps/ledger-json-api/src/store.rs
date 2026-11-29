@@ -351,7 +351,9 @@ pub fn is_logged(req: &HttpRequest) -> bool {
     }
     let path = req.path.trim_end_matches('/');
     // `prepare` is logged with `execute`: it keeps the prepared transaction `execute` takes and draws a submission number
-    const READ_ONLY_PREFIXES: [&str; 12] = [
+    const READ_ONLY_PREFIXES: [&str; 14] = [
+        "/_diagnose/",
+        "/_simulate",
         "/v2/state/",
         "/v2/updates",
         "/v2/commands/completions",

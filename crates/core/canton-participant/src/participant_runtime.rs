@@ -31,7 +31,7 @@ use crate::sequencing_wire::{
 use crate::topology_wire::Ed25519Key;
 use crate::view_acs::{decode_verdict, Ledger, Timeouts};
 use crate::view_conformance::Engine;
-use crate::view_decision::{decide_all_envelopes, Decision, Participant};
+use crate::view_decision::{Decision, Participant};
 use crate::view_validation::{
     check_verdict, HostsOf, MediatorTrust, ReceivedVerdict, RequestFacts, TimeTolerances,
 };
@@ -44,6 +44,7 @@ use std::time::Duration;
 mod commitments;
 mod cost_estimate;
 mod outbox;
+mod reassignment;
 mod repair;
 mod submissions;
 mod topology_journal;
@@ -175,6 +176,9 @@ pub struct Runtime {
         std::collections::BTreeMap<String, crate::reassignment_receive::StoredUnassignment>,
     /// In-flight assignments awaiting mediator verdict on this target synchronizer, keyed by request time (U-60 C3).
     pending_assignments: std::collections::BTreeMap<i64, String>,
+    /// Decision times of pending reassignments currently in-flight (`BX`/`FX`) in `self.ledger`, keyed by request time.
+    /// [CANTON-NOTE: INVARIANT] Synchronizes write-ahead resolution (`CA`/`RA`/`A`/`R`) ahead of `ledger.resolve`/`ledger.expire` (U-60-R2-F1).
+    pending_reassignment_deadlines: std::collections::BTreeMap<i64, i64>,
     /// Reassignment ids whose assignment completed on this target synchronizer (U-60 C3).
     completed_assignments: std::collections::BTreeSet<String>,
     /// The approved unassignments and completed assignments of the participant's runtimes on all its synchronizers, partitioned by target
@@ -232,10 +236,17 @@ impl Runtime {
         store: Option<std::sync::Arc<dyn crate::state_store::StateStore>>,
         start_cursor: i64,
     ) -> Result<Self, String> {
-        let (ledger, (cursor, last_event), requests, restored_reassignments) = match &store {
+        let (
+            ledger,
+            (cursor, last_event),
+            requests,
+            restored_reassignments,
+            pending_reassignment_deadlines,
+        ) = match &store {
             None => (
                 Ledger::new(),
                 (start_cursor, None),
+                Default::default(),
                 Default::default(),
                 Default::default(),
             ),
@@ -246,8 +257,12 @@ impl Runtime {
                     .and_then(|t| validation::parse_cursor(&t))
                     .unwrap_or((start_cursor, None));
                 let requests = open_requests(store.as_ref(), kept.0)?;
-                let unassignments = unassignments::open_stored_unassignments(store.as_ref())?;
-                (ledger, kept, requests, unassignments)
+                let mut unassignments = unassignments::open_stored_unassignments(store.as_ref())?;
+                let deadlines = unassignments::reconcile_with_ledger_journal(
+                    store.as_ref(),
+                    &mut unassignments,
+                )?;
+                (ledger, kept, requests, unassignments, deadlines)
             }
         };
         Ok(Runtime {
@@ -269,6 +284,7 @@ impl Runtime {
             pending_unassignments: restored_reassignments.pending_unassignments,
             stored_unassignments: restored_reassignments.stored_unassignments,
             pending_assignments: restored_reassignments.pending_assignments,
+            pending_reassignment_deadlines,
             completed_assignments: restored_reassignments.completed_assignments,
             shared_unassignments: None,
             store,
@@ -377,13 +393,63 @@ impl Runtime {
         Ok(())
     }
 
+    /// Dynamic `max_request_size` in force from the followed topology tracker, or [`crate::sequencing_wire::MAX_DECOMPRESSED_BYTES`]
+    /// (10 MiB) when no dynamic parameters have been observed yet.
+    pub fn max_request_size(&self) -> usize {
+        self.tracker
+            .as_ref()
+            .and_then(|t| t.max_request_size())
+            .map_or(crate::sequencing_wire::MAX_DECOMPRESSED_BYTES, |s| {
+                s as usize
+            })
+    }
+
+    /// Resolves the `max_request_size` that will be in force at `at_micros`, including any pending due topology
+    /// parameter updates without mutating tracker state prior to event admission.
+    fn effective_max_request_size_for(&self, at_micros: i64) -> usize {
+        if !self.config.follow_topology
+            || !self.pending_topology.iter().any(|(at, _)| *at < at_micros)
+        {
+            return self.max_request_size();
+        }
+        let Some(tracker) = &self.tracker else {
+            return self.max_request_size();
+        };
+        let mut preview = tracker.clone();
+        let mut batch_at = None;
+        for (at, stored) in self
+            .pending_topology
+            .iter()
+            .filter(|(at, _)| *at < at_micros)
+        {
+            if batch_at != Some(*at) {
+                preview.end_batch();
+                preview.begin_batch();
+                batch_at = Some(*at);
+            }
+            let _ = preview.apply_stored(stored);
+        }
+        preview.end_batch();
+        preview
+            .max_request_size()
+            .map_or(crate::sequencing_wire::MAX_DECOMPRESSED_BYTES, |s| {
+                s as usize
+            })
+    }
+
     /// Checks one event the subscription delivered (`signed_sequenced_event` bytes) as the sequencer client does, then handles it unless it is
     /// the last one handled, delivered again (`None`: the event a resubscription starts with, checked and not handled again). A refused
     /// event is not handled, the cursor stays, and every later event is refused the same way.
     pub fn receive(&mut self, raw: &[u8]) -> Result<Option<Step>, NotHandled> {
         self.ensure_topology_ready().map_err(NotHandled::Failed)?;
         let psid = self.config.physical_synchronizer_id.clone();
-        let (event, replay) = self.subscription.admit(raw, self.cursor, &psid)?;
+        let limit = crate::sequencing_wire::peek_delivered_timestamp(raw).map_or_else(
+            || self.max_request_size(),
+            |ts| self.effective_max_request_size_for(ts),
+        );
+        let (event, replay) = self
+            .subscription
+            .admit_within(raw, self.cursor, &psid, limit)?;
         // the sequencer's keys are the topology's at the event's timestamp: what took effect before it
         let mut step = Step::default();
         self.apply_due_topology(event.timestamp_micros, &mut step);
@@ -392,8 +458,14 @@ impl Runtime {
                 .and_then(|(tracker, sequencer)| tracker.signing_keys_of(sequencer))
                 .unwrap_or_default()
         });
-        self.subscription
-            .authenticate(&event, replay, &psid, keys.as_deref())?;
+        let post_limit = self.max_request_size();
+        self.subscription.authenticate_within(
+            &event,
+            replay,
+            &psid,
+            keys.as_deref(),
+            post_limit,
+        )?;
         if replay {
             return Ok(None);
         }
@@ -409,7 +481,6 @@ impl Runtime {
     }
 
     fn handle(&mut self, event: &Delivered, mut step: Step) -> Result<Step, String> {
-        self.ensure_topology_ready()?;
         let previous = self.cursor;
         match event.receipt() {
             Some(Receipt::Sequenced(id)) => step
@@ -486,22 +557,12 @@ impl Runtime {
             )?,
             Request::Dropped(_) | Request::None => {}
         }
+        self.expire_pending_reassignments_before_ledger(event.timestamp_micros)?;
         step.expired = self
             .ledger
             .expire(event.timestamp_micros)
             .map_err(|c| format!("{c:?}"))?;
-        for expired_id in &step.expired {
-            if self.pending_unassignments.remove(expired_id).is_some() {
-                if let Some(store) = &self.store {
-                    store.append(STORED_UNASSIGNMENTS_JOURNAL, &format!("R\t{expired_id}"))?;
-                }
-            }
-            if self.pending_assignments.remove(expired_id).is_some() {
-                if let Some(store) = &self.store {
-                    store.append(STORED_UNASSIGNMENTS_JOURNAL, &format!("RA\t{expired_id}"))?;
-                }
-            }
-        }
+        self.cleanup_expired_pending_reassignments(&step.expired)?;
         self.forget_requests(event.timestamp_micros);
         self.submissions.forget(event.timestamp_micros);
         self.track_commitments(previous, event.timestamp_micros, &mut step)?;
@@ -510,7 +571,11 @@ impl Runtime {
             self.in_flight
                 .observe(&step, event.timestamp_micros, &self.config.timeouts)?;
         self.outbox.keep(&step.applied)?;
-        self.set_cursor(event.timestamp_micros, Some(LastEvent::of(event)))?;
+        let limit = self.max_request_size();
+        self.set_cursor(
+            event.timestamp_micros,
+            Some(LastEvent::of_within(event, limit)),
+        )?;
         Ok(step)
     }
 
@@ -591,35 +656,12 @@ impl Runtime {
         };
         let effective_approved = verdict.approved && mediator_active;
         let overruled = effective_approved && self.ledger.refused_here(verdict.request_id);
+        self.resolve_pending_reassignment_before_ledger(verdict.request_id, effective_approved)?;
         if self
             .ledger
             .resolve(verdict.request_id, effective_approved)
             .map_err(|c| format!("{c:?}"))?
         {
-            if let Some((reassignment_id, stored)) =
-                self.pending_unassignments.remove(&verdict.request_id)
-            {
-                if let Some(store) = &self.store {
-                    let tag = if effective_approved { "A" } else { "R" };
-                    store.append(
-                        STORED_UNASSIGNMENTS_JOURNAL,
-                        &format!("{tag}\t{}", verdict.request_id),
-                    )?;
-                }
-                if effective_approved {
-                    self.hold_unassignment(reassignment_id, stored);
-                }
-            }
-            if let Some(reassignment_id) = self.pending_assignments.remove(&verdict.request_id) {
-                if effective_approved {
-                    self.complete_assignment(verdict.request_id, reassignment_id)?;
-                } else if let Some(store) = &self.store {
-                    store.append(
-                        STORED_UNASSIGNMENTS_JOURNAL,
-                        &format!("RA\t{}", verdict.request_id),
-                    )?;
-                }
-            }
             if overruled {
                 step.notes.push(format!(
                     "Mediator approved a request that has been locally rejected: {}",
@@ -650,13 +692,15 @@ impl Runtime {
         request: &crate::root_hash_messages::Good,
         step: &mut Step,
     ) -> Result<(), String> {
+        let max_request_size = self.max_request_size();
         if request.view_type != ViewType::Transaction {
             // an unassignment or assignment request: its own view type, its own tree (G7 B1)
             let received = request.views.iter().find_map(|view| {
-                crate::reassignment_receive::decrypt(
+                crate::reassignment_receive::decrypt_within(
                     view,
                     &self.config.encryption_fingerprint,
                     &self.config.encryption_secret,
+                    max_request_size,
                 )
             });
             if let Some(received) = received {
@@ -669,10 +713,11 @@ impl Runtime {
             .iter()
             .copied()
             .filter(|view| {
-                crate::view_receive::decrypt_views(
+                crate::view_receive::decrypt_views_within(
                     view,
                     &self.config.encryption_fingerprint,
                     &self.config.encryption_secret,
+                    max_request_size,
                 )
                 .is_ok()
                     || self.is_view_for_this_participant(view)
@@ -722,7 +767,7 @@ impl Runtime {
                 tracker.vetted_packages_of_participant_at(participant_uid, at)
             }
         });
-        let decided = decide_all_envelopes(
+        let decided = crate::view_decision::decide_all_envelopes_within(
             &Participant {
                 encryption_fingerprint: &self.config.encryption_fingerprint,
                 encryption_secret: &self.config.encryption_secret,
@@ -740,11 +785,14 @@ impl Runtime {
                     .map(|f| f as &crate::view_vetting::VettedAt),
             },
             &mut self.ledger,
-            request_time,
-            Some(self.config.timeouts.decision_time(request_time)),
-            &request.root_hash,
-            Some(request.mediator_group),
-            &view_envelopes,
+            &crate::view_decision::EnvelopeBatchRequest {
+                request_time,
+                decision_time: Some(self.config.timeouts.decision_time(request_time)),
+                announced_root_hash: &request.root_hash,
+                mediator_group: Some(request.mediator_group),
+                view_envelopes: &view_envelopes,
+                max_request_size,
+            },
         );
         let mut decisions = match decided {
             Ok(decisions) => decisions,
@@ -830,227 +878,6 @@ impl Runtime {
             });
         }
         Ok(())
-    }
-
-    /// Answers an unassignment or assignment request (see `reassignment_receive`): decides, locks what an approval changes, and records the
-    /// request as answered before the answer is sent.
-    fn reassignment_request(
-        &mut self,
-        request_time: i64,
-        request: &crate::root_hash_messages::Good,
-        received: &Result<crate::reassignment_receive::Received, String>,
-        step: &mut Step,
-    ) -> Result<(), String> {
-        use crate::confirmation_wire::Outcome;
-        if self.ledger.knows_request(request_time) {
-            step.notes
-                .push(format!("the request {request_time} is already answered"));
-            return Ok(());
-        }
-        if let Some(why) =
-            crate::reassignment_receive::other_mediator(received, request.mediator_group)
-        {
-            step.notes.push(format!(
-                "the request {request_time} is not processed: {why}"
-            ));
-            let (root_hash, group) = (&request.root_hash, request.mediator_group);
-            return self.record_answer(request_time, root_hash, group, Vec::new(), step);
-        }
-        let uid = self.config.member.trim_start_matches("PAR::").to_string();
-        let keys = submitter_keys(
-            self.tracker.as_ref(),
-            &self.config.submitter_keys,
-            self.own_signing_key.as_ref().map(|key| (uid.as_str(), key)),
-            received
-                .as_ref()
-                .ok()
-                .map(|r| r.common.submitting_participant_uid.as_str()),
-        );
-        let physical = self.config.physical_synchronizer_id.clone();
-        let verify =
-            move |s: &Signature, root: &[u8]| verifies_at(&keys, s, root, &physical, request_time);
-        let tracker_ref = self.tracker.as_ref();
-        let hosts_of = tracker_ref.map(|tracker| move |party: &str| tracker.hosts_of(party));
-        let vetted_of = tracker_ref.map(|tracker| {
-            move |participant_uid: &str| {
-                tracker.vetted_packages_of_participant_at(participant_uid, request_time)
-            }
-        });
-        let lookup_entry = received
-            .as_ref()
-            .ok()
-            .filter(|r| r.common.kind == crate::reassignment_wire::Kind::Assignment)
-            .and_then(|r| r.reassignment_id.as_deref())
-            .and_then(|id| self.lookup_reassignment_entry(id));
-        let reassignment_lookup = match &lookup_entry {
-            Some(unassignments::ReassignmentEntry::Unassigned(u)) => {
-                crate::reassignment_receive::ReassignmentLookup::Stored(u)
-            }
-            Some(unassignments::ReassignmentEntry::Completed) => {
-                crate::reassignment_receive::ReassignmentLookup::Completed
-            }
-            None => crate::reassignment_receive::ReassignmentLookup::Missing,
-        };
-        let ctx = crate::reassignment_receive::ReassignmentContext {
-            own_uid: Some(&uid),
-            engine: Some(&self.engine),
-            hosts_of: hosts_of.as_ref().map(|f| f as &HostsOf),
-            vetted_of: vetted_of
-                .as_ref()
-                .map(|f| f as &dyn Fn(&str) -> Option<std::collections::BTreeSet<String>>),
-            reassignment_lookup,
-        };
-        let decide_outcome = crate::reassignment_receive::decide_with_phase7(
-            received,
-            &request.root_hash,
-            &self.config.physical_synchronizer_id,
-            &self.config.hosted_parties,
-            &verify,
-            &self.ledger,
-            &ctx,
-        );
-        let mut decision = decide_outcome.decision;
-        let decision_time = self.config.timeouts.decision_time(request_time);
-        // [CANTON-NOTE: SEMANTICS] `ReassignmentProcessingSteps.scala:530-564`: run Phase 3 locking whenever Phase 7 preconditions
-        // hold (`phase7_valid`), keeping `LocalAbstain` for non-reassigning participants even on activeness conflicts and applying the
-        // commit set on an approving mediator verdict.
-        if decide_outcome.phase7_valid {
-            if let Ok(r) = received {
-                let (leaving, arriving, counters) =
-                    crate::reassignment_receive::effects(r, &self.ledger);
-                match &decision.outcome {
-                    Outcome::Approve | Outcome::Abstain(_) => {
-                        if let Err(conflict) = self.ledger.begin_reassignment(
-                            request_time,
-                            r.common.kind,
-                            leaving.clone(),
-                            arriving.clone(),
-                            counters.clone(),
-                            decision_time,
-                        ) {
-                            if matches!(conflict, crate::view_acs::Conflict::Journal(_)) {
-                                return Err(format!(
-                                    "the reassignment cannot be begun: {conflict:?}"
-                                ));
-                            }
-                            if decide_outcome.is_reassigning {
-                                decision.outcome = Outcome::Reject(format!("{conflict:?}"));
-                            }
-                            step.notes.push(format!(
-                                "reassignment request {request_time} activeness conflict: {conflict:?}"
-                            ));
-                            self.ledger
-                                .keep_refused_reassignment(
-                                    request_time,
-                                    r.common.kind,
-                                    leaving,
-                                    arriving,
-                                    counters,
-                                    decision_time,
-                                )
-                                .map_err(|c| format!("the reassignment cannot be kept: {c:?}"))?;
-                        } else if decide_outcome.is_reassigning
-                            && r.common.kind == crate::reassignment_wire::Kind::Unassignment
-                            && matches!(decision.outcome, Outcome::Approve)
-                        {
-                            if let Some(target) = &r.target {
-                                let source_logical =
-                                    crate::multi_node::logical(&r.common.synchronizer);
-                                let target_logical = crate::multi_node::logical(target);
-                                let pairs: Vec<(&str, i64)> = r
-                                    .contracts
-                                    .iter()
-                                    .map(|c| (c.contract_id.as_str(), c.counter))
-                                    .collect();
-                                let rid = crate::reassignment_wire::reassignment_id(
-                                    &source_logical,
-                                    &target_logical,
-                                    request_time,
-                                    &pairs,
-                                );
-                                let stored = crate::reassignment_receive::StoredUnassignment {
-                                    target_synchronizer: target_logical,
-                                    contracts: r
-                                        .contracts
-                                        .iter()
-                                        .map(|c| {
-                                            crate::reassignment_receive::StoredReassignedContract {
-                                                contract_id: c.contract_id.clone(),
-                                                counter: c.counter,
-                                                source_validation_package_id: c
-                                                    .source_validation_package_id
-                                                    .clone(),
-                                                target_validation_package_id: c
-                                                    .target_validation_package_id
-                                                    .clone(),
-                                                instance: c.instance.clone(),
-                                            }
-                                        })
-                                        .collect(),
-                                    stakeholders: r.common.stakeholders.iter().cloned().collect(),
-                                    reassigning_participants: r
-                                        .common
-                                        .reassigning_participant_uids
-                                        .iter()
-                                        .cloned()
-                                        .collect(),
-                                    unassignment_ts: request_time,
-                                };
-                                if let Some(store) = &self.store {
-                                    let json = serde_json::to_string(&stored).map_err(|e| {
-                                        format!("encode pending stored unassignment: {e}")
-                                    })?;
-                                    store.append(
-                                        STORED_UNASSIGNMENTS_JOURNAL,
-                                        &format!("P\t{request_time}\t{rid}\t{json}"),
-                                    )?;
-                                }
-                                self.pending_unassignments
-                                    .insert(request_time, (rid, stored));
-                            }
-                        }
-                    }
-                    Outcome::Reject(_) => {
-                        self.ledger
-                            .keep_refused_reassignment(
-                                request_time,
-                                r.common.kind,
-                                leaving,
-                                arriving,
-                                counters,
-                                decision_time,
-                            )
-                            .map_err(|c| format!("the reassignment cannot be kept: {c:?}"))?;
-                    }
-                    Outcome::Malformed(_) => {}
-                }
-                if r.common.kind == crate::reassignment_wire::Kind::Assignment
-                    && !matches!(decision.outcome, Outcome::Malformed(_))
-                {
-                    if let Some(rid) = &r.reassignment_id {
-                        self.record_pending_assignment(request_time, rid.clone())?;
-                    }
-                }
-            }
-        }
-        step.notes.push(format!(
-            "reassignment request {request_time}: {:?} for {:?}",
-            decision.outcome, decision.confirming_parties
-        ));
-        let decisions = if decision.confirming_parties.is_empty()
-            && !matches!(decision.outcome, Outcome::Malformed(_))
-        {
-            Vec::new()
-        } else {
-            vec![decision]
-        };
-        self.record_answer(
-            request_time,
-            &request.root_hash,
-            request.mediator_group,
-            decisions,
-            step,
-        )
     }
 
     /// Puts into force the changes that took effect **before** `now` (a request sequenced at `now` is judged by what was in force before it),
@@ -1157,10 +984,11 @@ impl Runtime {
     /// such a request must be answered as malformed, not ignored.
     fn is_view_for_this_participant(&self, envelope: &[u8]) -> bool {
         matches!(
-            crate::view_receive::decrypt_views(
+            crate::view_receive::decrypt_views_within(
                 envelope,
                 &self.config.encryption_fingerprint,
                 &self.config.encryption_secret,
+                self.max_request_size(),
             ),
             Err(e) if e != crate::view_receive::ReceiveError::NotAnEncryptedViewMessage
                 && e != crate::view_receive::ReceiveError::NoSessionKeyForThisParticipant
@@ -1428,12 +1256,22 @@ impl Runtime {
             ),
             signing_key,
         );
+        let signed = self.pay(signed, signing_key);
+        let max_request_size = self.max_request_size();
+        if let Err(err) =
+            crate::sequencing_wire::check_submission_request_size(&signed, max_request_size)
+        {
+            return Err(format!(
+                "InvalidArgument: {}",
+                err.format_canton_malformed()
+            ));
+        }
         connection
             .send_async(
                 &self.config.member,
                 &self.config.physical_synchronizer_id,
                 token,
-                self.pay(signed, signing_key),
+                signed,
             )
             .map_err(|e| e.to_string())
     }

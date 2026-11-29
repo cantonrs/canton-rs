@@ -9,8 +9,9 @@ use commands::console::{execute_console, ConsoleArgs};
 use commands::dar::{execute_dar, DarArgs};
 use commands::db::{execute_db, DbArgs};
 use commands::dpm::{execute_dpm, DpmArgs};
-use commands::localnet::{execute_localnet, LocalnetArgs};
+use commands::localnet::{execute_localnet, LocalnetAction, LocalnetArgs};
 use commands::mediator::{execute_mediator, MediatorArgs};
+use commands::node::{execute_json_api, execute_ledger_api, execute_node, NodeArgs};
 use commands::participant::{execute_participant, ParticipantArgs};
 use commands::pqs::{execute_pqs, PqsArgs};
 use commands::scan::{execute_scan, ScanArgs};
@@ -18,13 +19,42 @@ use commands::script::{execute_script, ScriptArgs};
 use commands::sequencer::{execute_sequencer, SequencerArgs};
 use commands::splice::{execute_splice, SpliceArgs};
 
+/// Custom top-level `--help` layout grouping the 13 canonical commands into 3 sections while
+/// keeping every subcommand's own `--help` generated normally by `clap`.
+const TOP_LEVEL_HELP_TEMPLATE: &str = "\
+{about-with-newline}
+{usage-heading} {usage}
+
+Develop & Verify:
+  test      Run Daml Script test suites in parallel isolated ledgers
+  simulate  Dry-run transaction simulation, cost estimation, and limit pre-check
+  deploy    Declarative idempotent project deployment
+  ui        Embedded local Participant web viewer
+  mcp       Read-only Model Context Protocol (MCP) server over stdio or HTTP
+  trace     Multi-hop transaction and view graph tracer
+  console   Interactive Canton administration console REPL and DSL evaluator
+
+Cluster & Token:
+  daemon    Manage multi-node Canton clusters from canton.conf or manifest
+  token     CIP-0112 Token Standard V2 CLI (faucet, mint, transfer, DvP, presets)
+
+Domain Namespaces:
+  node      Standalone node services (participant, sequencer, mediator, json-api, ledger-api)
+  dar       DAR inspection, diff, upgrade checks, validation, codegen, fuzzing, and scripts
+  splice    Native Splice services (SV, Validator, Wallet, Scan)
+  db        PostgreSQL storage migrations, takeover, cold archive, replay, and PQS
+
+Options:
+{options}";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "canton-rs",
     author = "Canton Rust Team",
     version,
     about = "Unified Pure Rust Canton & Daml Ecosystem CLI",
-    long_about = "Single binary release for Canton distributed ledger, protocol sequencers, mediators, participant nodes, Splice native host, PostgreSQL Flyway DB takeover, DPM, Daml Script, and LocalNet."
+    long_about = "Single binary release for Canton distributed ledger, node services, DAR tooling, Splice services, PostgreSQL storage, and CIP-0112 Token Standard.",
+    help_template = TOP_LEVEL_HELP_TEMPLATE
 )]
 struct Cli {
     #[command(subcommand)]
@@ -33,105 +63,171 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Canton Sequencer node service and protocol transport (Stage 09).
-    Sequencer(SequencerArgs),
+    // ── Develop & Verify ──────────────────────────────────────────────────────
+    /// Parallel isolated Daml Script test runner.
+    Test(Box<commands::test_runner::TestArgs>),
 
-    /// Canton Participant node service, topology, ACS commitment, and cross-domain reassignment (Stage 08/11/15).
-    Participant(ParticipantArgs),
+    /// Dry-run transaction simulation, cost estimation, and synchronizer limit pre-check.
+    Simulate(Box<commands::simulate::SimulateArgs>),
 
-    /// Canton Mediator node service, view quorums, and BFT consensus (Stage 10/15).
-    Mediator(MediatorArgs),
+    /// One-command declarative idempotent project deployment.
+    Deploy(Box<commands::deploy::DeployArgs>),
 
-    /// Native Splice Service Host (SV, Validator, Wallet, Scan) & DAR execution (Stage 12).
-    Splice(SpliceArgs),
+    /// Zero-Docker, zero-NPM embedded local Participant web viewer.
+    Ui(Box<commands::ui::UiArgs>),
 
-    /// The Splice scan app's update history API over a history file (G8).
-    Scan(ScanArgs),
+    /// Read-only Model Context Protocol (MCP) server over stdio or Streamable HTTP.
+    Mcp(Box<commands::mcp::McpArgs>),
 
-    /// Pure Rust Participant Query Store (PQS) PostgreSQL projection and query commands.
-    Pqs(PqsArgs),
+    /// Multi-hop transaction and view graph tracer.
+    Trace(Box<commands::trace::TraceArgs>),
 
-    /// PostgreSQL Storage Engine, Flyway checksum/history compatibility, and DB Takeover (Stage 13).
-    Db(DbArgs),
-
-    /// Daml Package Manager (DPM), DAR inspector/validator, and language codegen (Stage 14).
-    Dpm(DpmArgs),
-
-    /// Checks on DAR files: `check-upgrade`, `inspect`, and `diff`.
-    Dar(DarArgs),
-
-    /// Starts the nodes of a canton.conf (the file a Canton JVM node starts from) as Rust processes, bootstrapped as the script says (U-47).
-    Daemon(Box<commands::daemon::DaemonArgs>),
-
-    /// Pure Rust Daml Script runner over compiled DAR archives (Stage 14).
-    Script(ScriptArgs),
-
-    /// In-process multi-node cluster supervisor & Zero-JVM runtime auditor (Stage 15).
-    Localnet(LocalnetArgs),
-
-    /// Interactive Canton administration console REPL and DSL evaluator (Stage 14/15).
+    /// Interactive Canton administration console REPL and DSL evaluator.
     Console(ConsoleArgs),
 
-    /// The JSON API (and the Ledger API v2 over HTTP) server, until stopped (G11).
+    // ── Cluster & Token ───────────────────────────────────────────────────────
+    /// Manage multi-node Canton clusters from canton.conf or declarative manifests.
+    Daemon(Box<commands::daemon::DaemonArgs>),
+
+    /// CIP-0112 Token Standard V2 CLI.
+    Token(Box<commands::token::TokenArgs>),
+
+    // ── Domain Namespaces ─────────────────────────────────────────────────────
+    /// Standalone Canton node and Ledger API services (`participant`, `sequencer`, `mediator`, `json-api`, `ledger-api`).
+    Node(NodeArgs),
+
+    /// DAR inspection, diff, upgrade checks, validation, codegen, fuzzing, audit-pack, and Daml scripts.
+    Dar(DarArgs),
+
+    /// Native Splice Service Host (SV, Validator, Wallet, Scan) & DAR execution.
+    Splice(SpliceArgs),
+
+    /// PostgreSQL Storage Engine, Flyway checksum/history compatibility, DB takeover, cold archive, replay, and PQS.
+    Db(DbArgs),
+
+    // ── Hidden Deprecated Aliases (100% backward compatible until v1.0.0) ────
+    /// Deprecated alias for `canton-rs node participant`.
+    #[command(hide = true)]
+    Participant(ParticipantArgs),
+
+    /// Deprecated alias for `canton-rs node sequencer`.
+    #[command(hide = true)]
+    Sequencer(SequencerArgs),
+
+    /// Deprecated alias for `canton-rs node mediator`.
+    #[command(hide = true)]
+    Mediator(MediatorArgs),
+
+    /// Deprecated alias for `canton-rs node json-api`.
+    #[command(hide = true)]
     JsonApi(Box<ledger_json_api::cli::ServeArgs>),
 
-    /// The Ledger API v2 gRPC server, until stopped (G11).
+    /// Deprecated alias for `canton-rs node ledger-api`.
+    #[command(hide = true)]
     LedgerApi(ledger_grpc_api::cli::ServeArgs),
 
-    /// CIP-0112 Token Standard V2 CLI (`S-DX-008`).
-    Token(Box<commands::token::TokenArgs>),
+    /// Deprecated alias for `canton-rs dar <subcommand>`.
+    #[command(hide = true)]
+    Dpm(DpmArgs),
+
+    /// Deprecated alias for `canton-rs dar script`.
+    #[command(hide = true)]
+    Script(ScriptArgs),
+
+    /// Deprecated alias for `canton-rs splice scan`.
+    #[command(hide = true)]
+    Scan(ScanArgs),
+
+    /// Deprecated alias for `canton-rs db pqs`.
+    #[command(hide = true)]
+    Pqs(PqsArgs),
+
+    /// Deprecated alias for `canton-rs daemon` (or `canton-rs daemon audit`).
+    #[command(hide = true)]
+    Localnet(LocalnetArgs),
 }
 
-/// A sink that writes each line to stderr: how this binary shows what its library crates report (they print nothing themselves).
-fn stderr_sink() -> ledger_json_api::cli::BannerSink {
-    ledger_json_api::cli::BannerSink(std::sync::Arc::new(|line| eprintln!("{line}")))
+fn deprecation_warnings_suppressed() -> bool {
+    std::env::var("CANTON_RS_NO_DEPRECATION_WARNINGS")
+        .ok()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+}
+
+/// Emits a single deprecation notice to `stderr` (never `stdout`) unless suppressed via
+/// `CANTON_RS_NO_DEPRECATION_WARNINGS=1|true`.
+fn emit_deprecation_warning(legacy_cmd: &str, canonical_cmd: &str) {
+    if !deprecation_warnings_suppressed() {
+        eprintln!(
+            "warning: 'canton-rs {legacy_cmd}' is deprecated; use '{canonical_cmd}' instead."
+        );
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     let result = match cli.command {
-        Commands::Sequencer(args) => execute_sequencer(args),
-        Commands::Participant(args) => execute_participant(args),
-        Commands::Mediator(args) => execute_mediator(args),
-        Commands::Splice(args) => execute_splice(args),
-        Commands::Scan(args) => execute_scan(args),
-        Commands::Pqs(args) => execute_pqs(args),
-        Commands::Db(args) => execute_db(args),
-        Commands::Dpm(args) => execute_dpm(args),
-        Commands::Dar(args) => execute_dar(args),
-        Commands::Daemon(args) => commands::daemon::run(&args),
-        Commands::Script(args) => execute_script(args),
-        Commands::Localnet(args) => execute_localnet(args),
+        Commands::Test(args) => commands::test_runner::execute_test(*args),
+        Commands::Simulate(args) => commands::simulate::execute_simulate(*args),
+        Commands::Deploy(args) => commands::deploy::execute_deploy(*args),
+        Commands::Ui(args) => commands::ui::execute_ui(*args),
+        Commands::Mcp(args) => commands::mcp::execute_mcp(*args),
+        Commands::Trace(args) => commands::trace::execute_trace(*args),
         Commands::Console(args) => execute_console(args),
-        Commands::JsonApi(mut args) => {
-            // `--with-grpc` / `--grpc-port` / `--with-admin-api` / `--admin-port`: this program links the gRPC Ledger and Admin API servers
-            args.grpc_server = Some(ledger_json_api::cli::GrpcServer(std::sync::Arc::new(
-                |service, host, port| {
-                    ledger_grpc_api::cli::serve_in_background(service, host, port, stderr_sink())
-                },
-            )));
-            args.admin_server = Some(ledger_json_api::cli::AdminServer(std::sync::Arc::new(
-                |service, host, port, auth| {
-                    ledger_grpc_api::cli::serve_admin_in_background(
-                        service,
-                        host,
-                        port,
-                        auth,
-                        stderr_sink(),
-                    )
-                },
-            )));
-            args.on_banner = Some(ledger_json_api::cli::BannerSink(std::sync::Arc::new(
-                |line| println!("{line}"),
-            )));
-            args.on_warning = Some(ledger_json_api::cli::BannerSink(std::sync::Arc::new(
-                |line| eprintln!("{line}"),
-            )));
-            ledger_json_api::cli::serve(*args)
-        }
-        Commands::LedgerApi(args) => ledger_grpc_api::cli::serve(args, &|line| println!("{line}")),
+        Commands::Daemon(args) => commands::daemon::run(&args),
         Commands::Token(args) => commands::token::execute_token(*args),
+        Commands::Node(args) => execute_node(args),
+        Commands::Dar(args) => execute_dar(args),
+        Commands::Splice(args) => execute_splice(args),
+        Commands::Db(args) => execute_db(args),
+        Commands::Participant(args) => {
+            emit_deprecation_warning("participant", "canton-rs node participant");
+            execute_participant(args)
+        }
+        Commands::Sequencer(args) => {
+            emit_deprecation_warning("sequencer", "canton-rs node sequencer");
+            execute_sequencer(args)
+        }
+        Commands::Mediator(args) => {
+            emit_deprecation_warning("mediator", "canton-rs node mediator");
+            execute_mediator(args)
+        }
+        Commands::JsonApi(args) => {
+            emit_deprecation_warning("json-api", "canton-rs node json-api");
+            execute_json_api(*args)
+        }
+        Commands::LedgerApi(args) => {
+            emit_deprecation_warning("ledger-api", "canton-rs node ledger-api");
+            execute_ledger_api(args)
+        }
+        Commands::Dpm(args) => {
+            emit_deprecation_warning("dpm", args.action.deprecation_replacement());
+            execute_dpm(args)
+        }
+        Commands::Script(args) => {
+            emit_deprecation_warning("script", "canton-rs dar script");
+            execute_script(args)
+        }
+        Commands::Scan(args) => {
+            emit_deprecation_warning("scan", "canton-rs splice scan");
+            execute_scan(args)
+        }
+        Commands::Pqs(args) => {
+            emit_deprecation_warning("pqs", "canton-rs db pqs");
+            execute_pqs(args)
+        }
+        Commands::Localnet(args) => {
+            let replacement = if matches!(args.action, Some(LocalnetAction::Audit(_))) {
+                "canton-rs daemon audit"
+            } else {
+                "canton-rs daemon"
+            };
+            emit_deprecation_warning("localnet", replacement);
+            execute_localnet(args)
+        }
     };
 
     if let Err(e) = result {
@@ -143,4 +239,133 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    const CANONICAL_COMMANDS: [&str; 13] = [
+        "test", "simulate", "deploy", "ui", "mcp", "trace", "console", "daemon", "token", "node",
+        "dar", "splice", "db",
+    ];
+
+    const HIDDEN_ALIASES: [&str; 10] = [
+        "participant",
+        "sequencer",
+        "mediator",
+        "json-api",
+        "ledger-api",
+        "dpm",
+        "script",
+        "scan",
+        "pqs",
+        "localnet",
+    ];
+
+    #[test]
+    fn clap_command_tree_passes_debug_assert() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn top_level_help_lists_13_canonical_commands_in_3_groups_without_internal_tags_or_aliases() {
+        let mut cmd = Cli::command();
+
+        let visible: Vec<String> = cmd
+            .get_subcommands()
+            .filter(|sub| !sub.is_hide_set())
+            .map(|sub| sub.get_name().to_string())
+            .collect();
+        let expected_visible: Vec<String> = CANONICAL_COMMANDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(visible, expected_visible);
+
+        for alias in HIDDEN_ALIASES {
+            let sub = cmd
+                .find_subcommand(alias)
+                .unwrap_or_else(|| panic!("hidden alias '{alias}' must exist on Commands"));
+            assert!(
+                sub.is_hide_set(),
+                "deprecated alias '{alias}' must have hide = true"
+            );
+        }
+
+        for help in [
+            cmd.render_help().to_string(),
+            cmd.render_long_help().to_string(),
+        ] {
+            for heading in [
+                "Develop & Verify:",
+                "Cluster & Token:",
+                "Domain Namespaces:",
+            ] {
+                assert!(
+                    help.contains(heading),
+                    "missing group heading {heading}:\n{help}"
+                );
+            }
+
+            let command_entries: Vec<&str> = help
+                .lines()
+                .take_while(|line| *line != "Options:")
+                .filter_map(|line| {
+                    let rest = line.strip_prefix("  ")?;
+                    if rest.starts_with(' ') {
+                        return None;
+                    }
+                    let first = rest.split_whitespace().next()?;
+                    if first.starts_with('-') {
+                        None
+                    } else {
+                        Some(first)
+                    }
+                })
+                .collect();
+            assert_eq!(
+                command_entries,
+                CANONICAL_COMMANDS.to_vec(),
+                "rendered --help must list exact 13 canonical commands in 3 groups:\n{help}"
+            );
+
+            for alias in HIDDEN_ALIASES {
+                assert!(
+                    !command_entries.contains(&alias),
+                    "hidden alias '{alias}' must not appear as a top-level command in --help:\n{help}"
+                );
+            }
+
+            for forbidden in [
+                "Stage ", "G8", "G11", "U-47", "S-DX-", "S-ECO-", "S-SIM-", "S-OPS-", "S-DAR-",
+                "S-DIAG-",
+            ] {
+                assert!(
+                    !help.contains(forbidden),
+                    "internal tracking tag '{forbidden}' leaked into --help:\n{help}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn subcommand_help_renders_normally_for_every_canonical_command() {
+        let mut cmd = Cli::command();
+        for name in CANONICAL_COMMANDS {
+            let sub = cmd
+                .find_subcommand_mut(name)
+                .unwrap_or_else(|| panic!("missing canonical subcommand '{name}'"));
+            let rendered = sub.render_help().to_string();
+            assert!(
+                !rendered.contains("Develop & Verify:"),
+                "subcommand '{name}' --help must not inherit top-level help template:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("Usage:"),
+                "subcommand '{name}' --help missing Usage:\n{rendered}"
+            );
+        }
+    }
 }

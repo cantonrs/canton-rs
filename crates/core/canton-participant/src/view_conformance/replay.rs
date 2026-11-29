@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 
 use canton_proto::com::digitalasset::daml::lf::transaction::FatContractInstance;
 use lf_eval::Value;
-use prost::Message;
 
 use crate::contract_id::{lf_contract_key_hash, HashValue};
 
@@ -28,6 +27,8 @@ pub(super) struct Replayed {
     pub(super) stakeholders: BTreeSet<String>,
     /// The key the engine derives from the arguments (with its maintainers), if the template has one.
     pub(super) key: Option<(Value, Vec<String>)>,
+    /// Recomputed 32-byte `GlobalKey` hash derived from `key` (`RT-034`).
+    pub(super) key_hash: Option<[u8; 32]>,
 }
 
 /// Decodes a contract instance and has the engine reproduce what it states: the template (in `validation_package_id` if given, else the
@@ -48,7 +49,7 @@ pub(super) fn replay_contract_in(
     validation_package_id: Option<&str>,
 ) -> Result<Replayed, Nonconformance> {
     let (data, _) = unversioned_fat(contract_bytes)?;
-    let fci = FatContractInstance::decode(data.as_slice())
+    let fci = canton_proto::depth::decode::<FatContractInstance>(data.as_slice())
         .map_err(|e| Nonconformance::Malformed(e.to_string()))?;
     let template = fci
         .template_id
@@ -60,6 +61,25 @@ pub(super) fn replay_contract_in(
     let types = lf_eval::typed_json::Types::new(&engine.world);
     if !types.knows_package(eval_pkg) {
         return Err(Nonconformance::UnknownPackage(eval_pkg.to_string()));
+    }
+    let expected_pkg_name = types.package_name(eval_pkg).map_err(|_| {
+        Nonconformance::Malformed(format!("package {eval_pkg} has no package_name metadata"))
+    })?;
+    if expected_pkg_name.is_empty() {
+        return Err(Nonconformance::Malformed(format!(
+            "package {eval_pkg} has empty package_name metadata"
+        )));
+    }
+    // [CANTON-NOTE: SEMANTICS] `FatContractInstance.package_name` must match the authoritative
+    // `PackageMetadata.name` of the validated package (`lf-eval/src/fat_contract.rs:774-775`,
+    // `U-65-R1-F2`): accepting a spoofed wire `fci.package_name` would let a Create/Fetch view
+    // record `KeyAction` under `hash("spoofed")` while `resolved_keys` hashes `"real-pkg"`,
+    // splitting cross-view `KeyStateMachine` consistency.
+    if fci.package_name != expected_pkg_name {
+        return Err(Nonconformance::Malformed(format!(
+            "contract package_name {:?} does not match package {eval_pkg} metadata {expected_pkg_name:?}",
+            fci.package_name
+        )));
     }
     let package_id = eval_pkg.to_string();
     let (module, name) = (template.module_name.join("."), template.name.join("."));
@@ -120,8 +140,8 @@ pub(super) fn replay_contract_in(
         .world
         .eval_template_key_in(eval_pkg, &module, &name, &arg)
         .map_err(|e| Nonconformance::EngineError(e.to_string()))?;
-    match (&computed_key, &fci.contract_key_with_maintainers) {
-        (None, None) => {}
+    let recomputed_key_hash = match (&computed_key, &fci.contract_key_with_maintainers) {
+        (None, None) => None,
         (Some((key, computed)), Some(stated)) => {
             let computed: BTreeSet<&String> = computed.iter().collect();
             let stated_maintainers: BTreeSet<&String> = stated.maintainers.iter().collect();
@@ -142,6 +162,7 @@ pub(super) fn replay_contract_in(
                     "the contract states a key hash that is not the hash of its key".into(),
                 ));
             }
+            Some(recomputed)
         }
         (Some(_), None) => {
             return Err(Nonconformance::KeyDiffers(
@@ -153,7 +174,7 @@ pub(super) fn replay_contract_in(
                 "the contract states a key and the template has none".into(),
             ))
         }
-    }
+    };
     Ok(Replayed {
         fci,
         hash_arg,
@@ -165,5 +186,76 @@ pub(super) fn replay_contract_in(
         signatories: stated_signatories,
         stakeholders: stated_stakeholders,
         key: computed_key,
+        key_hash: recomputed_key_hash,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract_wire::{authentication_data, ContractInstance, ContractKey, LfValue};
+
+    /// U-65-R1-F2: `replay_contract` must reject a contract whose wire `fci.package_name` does not
+    /// match the authoritative `PackageMetadata.name` of its package, even when its stated key hash
+    /// was computed over that spoofed `package_name`.
+    #[test]
+    fn replay_contract_rejects_spoofed_fci_package_name_f2() {
+        let dar = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../contracts/fixtures/keyed/target/keyed-vault.dar");
+        let engine = Engine::load(&dar).unwrap();
+        let pkg_id = engine.world.main_package_id().to_string();
+        let owner = "erin::1220abcd";
+        let key_hash_val = HashValue::Record {
+            module: vec!["DA".into(), "Types".into()],
+            name: vec!["Tuple2".into()],
+            fields: vec![
+                ("_1".into(), HashValue::Party(owner.into())),
+                ("_2".into(), HashValue::Text("entry".into())),
+            ],
+        };
+        let build_bytes = |pkg_name: &str| {
+            let key_hash = lf_contract_key_hash(
+                pkg_name,
+                &["Keyed".into()],
+                &["Registry".into()],
+                &key_hash_val,
+            );
+            let sigs: BTreeSet<String> = [owner.to_string()].into();
+            ContractInstance {
+                contract_id: vec![0x00; 68],
+                package_name: pkg_name.into(),
+                package_id: pkg_id.clone(),
+                module: vec!["Keyed".into()],
+                name: vec!["Registry".into()],
+                arg: LfValue::Record(vec![
+                    LfValue::Party(owner.into()),
+                    LfValue::Text("entry".into()),
+                    LfValue::Text("hello".into()),
+                ]),
+                created_at_micros: 1_000,
+                signatories: sigs.clone(),
+                stakeholders: sigs,
+                authentication_data: authentication_data(&[0x11; 32]),
+                key: Some(ContractKey {
+                    value: LfValue::Record(vec![
+                        LfValue::Party(owner.into()),
+                        LfValue::Text("entry".into()),
+                    ]),
+                    maintainers: vec![owner.into()],
+                    hash: key_hash,
+                }),
+            }
+            .encode()
+        };
+
+        // Positive control: authentic package_name "keyed-vault" replays cleanly.
+        assert!(replay_contract(&engine, &build_bytes("keyed-vault")).is_ok());
+
+        // Negative control: spoofed fci.package_name with matching forged key hash -> Malformed!
+        let err = replay_contract(&engine, &build_bytes("spoofed-pkg")).err();
+        assert!(
+            matches!(err, Some(Nonconformance::Malformed(ref m)) if m.contains("package_name")),
+            "expected Malformed mentioning package_name, got {err:?}"
+        );
+    }
 }

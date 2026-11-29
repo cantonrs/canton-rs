@@ -907,7 +907,7 @@ impl<'a> Validator<'a> {
             let mut sorted_deps: Vec<&String> = ext_pkgs.iter().collect();
             sorted_deps.sort();
             for dep_pkg_id in sorted_deps {
-                if let Some(dep_ver_str) = self.versions.get(dep_pkg_id) {
+                if let Some(&dep_ver_str) = self.versions.get(dep_pkg_id.as_str()) {
                     if let Some(dep_ver) = minor_rank(dep_ver_str) {
                         if pkg_ver < dep_ver {
                             return Err(err(

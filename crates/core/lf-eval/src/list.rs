@@ -68,6 +68,21 @@ impl List {
             .rev()
             .fold(self, |tail, head| List::cons(head, tail))
     }
+
+    /// Iteratively moves uniquely owned elements into `out` so deep lists drop without native
+    /// stack recursion (`RT-031`).
+    pub(crate) fn drain_unshared_into(&mut self, out: &mut Vec<Value>) {
+        let mut cur = self.0.take();
+        while let Some(arc) = cur {
+            match Arc::try_unwrap(arc) {
+                Ok(mut node) => {
+                    cur = node.tail.0.take();
+                    out.push(node.head);
+                }
+                Err(_) => break,
+            }
+        }
+    }
 }
 
 pub struct Iter<'a> {

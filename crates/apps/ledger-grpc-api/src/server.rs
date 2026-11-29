@@ -319,6 +319,7 @@ fn invoke(
     request: &DynamicMessage,
     authorization: Option<String>,
     traceparent: Option<String>,
+    otel_parent: Option<String>,
 ) -> Result<Vec<DynamicMessage>, Status> {
     authorize_admin(state, method, authorization.as_deref())?;
     let short = method
@@ -371,8 +372,17 @@ fn invoke(
     if let Some(a) = authorization {
         headers.insert("authorization".to_string(), a);
     }
-    if let Some(t) = traceparent {
-        headers.insert("traceparent".to_string(), t);
+    if let Some(t) = traceparent
+        .as_deref()
+        .and_then(ledger_json_api::trace_context::parse_traceparent)
+    {
+        headers.insert("traceparent".to_string(), t.canonical());
+    }
+    if let Some(parent) = otel_parent {
+        headers.insert(
+            ledger_json_api::trace_context::OTEL_PARENT_HEADER.to_string(),
+            parent,
+        );
     }
     let body = match plan.body {
         Body::None => Vec::new(),
@@ -496,8 +506,26 @@ pub(crate) async fn invoke_blocking(
     authorization: Option<String>,
     traceparent: Option<String>,
 ) -> Result<Vec<DynamicMessage>, Status> {
+    invoke_blocking_with_otel(state, method, request, authorization, traceparent, None).await
+}
+
+pub(crate) async fn invoke_blocking_with_otel(
+    state: Arc<State>,
+    method: MethodDescriptor,
+    request: DynamicMessage,
+    authorization: Option<String>,
+    traceparent: Option<String>,
+    otel_parent: Option<String>,
+) -> Result<Vec<DynamicMessage>, Status> {
     tokio::task::spawn_blocking(move || {
-        invoke(&state, &method, &request, authorization, traceparent)
+        invoke(
+            &state,
+            &method,
+            &request,
+            authorization,
+            traceparent,
+            otel_parent,
+        )
     })
     .await
     .map_err(|e| Status::internal(format!("gRPC blocking worker failed: {e}")))?
@@ -521,8 +549,12 @@ impl UnaryService<DynamicMessage> for Unary {
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
                 .map(String::from);
-            let (name, peer, client_trace) = call_identity(&method, &request);
-            let trace = ledger_json_api::http::call_traceparent(client_trace.as_deref());
+            let otel_enabled = state.ledger.observability.is_otel_enabled();
+            let grpc_trace =
+                crate::otel_layer::extract_grpc_trace(request.metadata(), otel_enabled);
+            let (name, peer) = call_identity(&method, &request);
+            let trace =
+                ledger_json_api::http::call_traceparent(grpc_trace.client_traceparent.as_deref());
             ledger_json_api::http::log_call(&name, &peer, trace.as_deref(), None);
             let items = if method.parent_service().full_name()
                 == "com.digitalasset.canton.admin.participant.v30.PingService"
@@ -537,16 +569,25 @@ impl UnaryService<DynamicMessage> for Unary {
                     Err(denied) => Err(denied),
                 }
             } else {
-                invoke_blocking(
+                invoke_blocking_with_otel(
                     Arc::clone(&state),
                     method,
                     request.into_inner(),
                     authorization,
-                    client_trace,
+                    grpc_trace.client_traceparent.clone(),
+                    grpc_trace.otel_parent_header(),
                 )
                 .await
             };
-            finish_call(&state, &name, &peer, trace.as_deref(), &items, started);
+            finish_call(
+                &state,
+                &name,
+                &peer,
+                trace.as_deref(),
+                Some(&grpc_trace),
+                &items,
+                started,
+            );
             let items = items?;
             items
                 .into_iter()
@@ -557,11 +598,8 @@ impl UnaryService<DynamicMessage> for Unary {
     }
 }
 
-/// The call's name (`com.daml.ledger.api.v2.UpdateService/GetUpdates`), who made it (`grpc:/172.24.0.4:59484`) and its `traceparent`, for the request log.
-fn call_identity(
-    method: &MethodDescriptor,
-    request: &Request<DynamicMessage>,
-) -> (String, String, Option<String>) {
+/// The call's name (`com.daml.ledger.api.v2.UpdateService/GetUpdates`) and who made it (`grpc:/172.24.0.4:59484`), for the request log.
+fn call_identity(method: &MethodDescriptor, request: &Request<DynamicMessage>) -> (String, String) {
     (
         format!("{}/{}", method.parent_service().full_name(), method.name()),
         format!(
@@ -570,11 +608,6 @@ fn call_identity(
                 .remote_addr()
                 .map_or_else(|| "unknown".to_string(), |a| a.to_string())
         ),
-        request
-            .metadata()
-            .get("traceparent")
-            .and_then(|v| v.to_str().ok())
-            .map(String::from),
     )
 }
 
@@ -586,6 +619,7 @@ fn finish_call<T>(
     name: &str,
     peer: &str,
     trace: Option<&str>,
+    grpc_trace: Option<&crate::otel_layer::GrpcTraceContext>,
     result: &Result<T, Status>,
     started: std::time::Instant,
 ) {
@@ -600,6 +634,9 @@ fn finish_call<T>(
         u16::try_from(i32::from(code)).unwrap_or(2),
         started.elapsed(),
     );
+    if let Some(ctx) = grpc_trace {
+        crate::otel_layer::record_grpc_span(&state.ledger, ctx, name, code);
+    }
 }
 
 fn call_outcome<T>(result: &Result<T, Status>) -> String {
@@ -628,8 +665,12 @@ impl ServerStreamingService<DynamicMessage> for Streaming {
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
                 .map(String::from);
-            let (name, peer, client_trace) = call_identity(&method, &request);
-            let trace = ledger_json_api::http::call_traceparent(client_trace.as_deref());
+            let otel_enabled = state.ledger.observability.is_otel_enabled();
+            let grpc_trace =
+                crate::otel_layer::extract_grpc_trace(request.metadata(), otel_enabled);
+            let (name, peer) = call_identity(&method, &request);
+            let trace =
+                ledger_json_api::http::call_traceparent(grpc_trace.client_traceparent.as_deref());
             ledger_json_api::http::log_call(&name, &peer, trace.as_deref(), None);
 
             let is_get_updates = method.parent_service().full_name()
@@ -657,15 +698,24 @@ impl ServerStreamingService<DynamicMessage> for Streaming {
                 && method.name() == "CompletionStream"
             {
                 let request = request.into_inner();
-                let initial = invoke_blocking(
+                let initial = invoke_blocking_with_otel(
                     Arc::clone(&state),
                     method.clone(),
                     request.clone(),
                     authorization.clone(),
-                    None,
+                    grpc_trace.client_traceparent.clone(),
+                    grpc_trace.otel_parent_header(),
                 )
                 .await;
-                finish_call(&state, &name, &peer, trace.as_deref(), &initial, started);
+                finish_call(
+                    &state,
+                    &name,
+                    &peer,
+                    trace.as_deref(),
+                    Some(&grpc_trace),
+                    &initial,
+                    started,
+                );
                 let (tx, rx) = tokio::sync::mpsc::channel::<Result<DynamicMessage, Status>>(64);
                 crate::live::tail_completions(state, method, request, authorization, initial?, tx);
                 let stream: BoxStream = Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx));
@@ -678,15 +728,24 @@ impl ServerStreamingService<DynamicMessage> for Streaming {
                 && end_val.is_none_or(|e| e > current_end && e >= begin_exclusive);
 
             if !live_tail {
-                let items = invoke_blocking(
+                let items = invoke_blocking_with_otel(
                     Arc::clone(&state),
                     method.clone(),
                     request.into_inner(),
                     authorization,
-                    None,
+                    grpc_trace.client_traceparent.clone(),
+                    grpc_trace.otel_parent_header(),
                 )
                 .await;
-                finish_call(&state, &name, &peer, trace.as_deref(), &items, started);
+                finish_call(
+                    &state,
+                    &name,
+                    &peer,
+                    trace.as_deref(),
+                    Some(&grpc_trace),
+                    &items,
+                    started,
+                );
                 let items = items?;
                 let stream: BoxStream = Box::pin(tokio_stream::iter(items.into_iter().map(Ok)));
                 return Ok(Response::new(stream));
@@ -694,12 +753,13 @@ impl ServerStreamingService<DynamicMessage> for Streaming {
 
             let mut init_req = req_msg.clone();
             init_req.set_field_by_name("end_inclusive", prost_reflect::Value::I64(current_end));
-            let initial_items = invoke_blocking(
+            let initial_items = invoke_blocking_with_otel(
                 Arc::clone(&state),
                 method.clone(),
                 init_req,
                 authorization.clone(),
-                None,
+                grpc_trace.client_traceparent.clone(),
+                grpc_trace.otel_parent_header(),
             )
             .await;
             finish_call(
@@ -707,6 +767,7 @@ impl ServerStreamingService<DynamicMessage> for Streaming {
                 &name,
                 &peer,
                 trace.as_deref(),
+                Some(&grpc_trace),
                 &initial_items,
                 started,
             );
@@ -801,11 +862,11 @@ impl ClientStreamingService<DynamicMessage> for ClientStreaming {
                     .remote_addr()
                     .map_or_else(|| "unknown".to_string(), |a| a.to_string())
             );
-            let trace = request
-                .metadata()
-                .get("traceparent")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| ledger_json_api::http::call_traceparent(Some(s)));
+            let otel_enabled = state.ledger.observability.is_otel_enabled();
+            let grpc_trace =
+                crate::otel_layer::extract_grpc_trace(request.metadata(), otel_enabled);
+            let trace =
+                ledger_json_api::http::call_traceparent(grpc_trace.client_traceparent.as_deref());
             ledger_json_api::http::log_call(&service_name, &peer, trace.as_deref(), None);
 
             // before a frame of the stream is read: an unauthenticated caller does not get to upload
@@ -821,6 +882,7 @@ impl ClientStreamingService<DynamicMessage> for ClientStreaming {
                     &service_name,
                     &peer,
                     trace.as_deref(),
+                    Some(&grpc_trace),
                     &result,
                     started,
                 );
@@ -849,6 +911,7 @@ impl ClientStreamingService<DynamicMessage> for ClientStreaming {
                 &service_name,
                 &peer,
                 trace.as_deref(),
+                Some(&grpc_trace),
                 &result,
                 started,
             );

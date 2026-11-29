@@ -50,6 +50,9 @@ const PRECONDITION_FAILED: &str = "DA.Exception.PreconditionFailed:PreconditionF
 /// per choice body, not per transaction) triggers.
 pub const MAX_EXERCISE_DEPTH: usize = 32;
 
+/// Maximum nested `try`/`catch` frames active simultaneously (`RT-032`).
+pub const MAX_TRY_DEPTH: usize = 128;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Contract {
     pub contract_id: String,
@@ -225,27 +228,29 @@ struct ContractKey {
     seq: u64,
 }
 
-/// A key resolution a view states, as [`Engine::resolve_keys_from_view`] takes it: template `Module:Name`, the encoded key (Daml-LF
-/// value bytes), and the contract ids in the stated order.
-pub type ViewKeyResolution = (String, Vec<u8>, Vec<String>);
+/// A key resolution a view states, as [`Engine::resolve_keys_from_view`] takes it: `package_name`, template `Module:Name`,
+/// the encoded key (Daml-LF value bytes), and the contract ids in the stated order.
+pub type ViewKeyResolution = (String, String, Vec<u8>, Vec<String>);
 
-/// A key lookup the engine made (`fetchByKey`, `lookupByKey`, `queryNByKey`): the template, the key and the ids of the contracts it found
+/// A key lookup the engine made (`fetchByKey`, `lookupByKey`, `queryNByKey`): the package name, template, the key and the ids of the contracts it found
 /// (most recent first). A participant that validates a view compares these with the key resolutions the view states.
+///
+/// [CANTON-NOTE: SEMANTICS] Canton 3.7.2 `GlobalKey` identity is `(package_name, template_id, key_value)`
+/// (`ContractStateMachine.scala:579-616`, `ReplayContractLookup.scala:41`): distinct `package_name`s with
+/// identical `Module:Template` and key value are distinct keys, while upgraded `package_id`s sharing one
+/// `package_name` refer to the same `GlobalKey` (U-65).
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyLookup {
+    pub package_name: String,
     pub template_id: String,
     pub key: Value,
     pub contract_ids: Vec<String>,
     /// Maximum number of contracts requested (`1` for `fetchByKey`/`lookupByKey`, `n` for `queryNByKey`).
     /// When `contract_ids.len() < limit`, the query is exhaustive (`Node.QueryByKey.exhaustive`, U-21).
     pub limit: usize,
-    /// Submitters in scope for visibility when this lookup ran.
-    pub submitters: BTreeSet<String>,
     /// Active contracts already present in the replay engine (`core_inputs` or locally created) with the same key
     /// that a view-guided exhaustive resolution (`resolve_keys_from_view`) omitted (U-21).
     pub missed_in_view: Vec<String>,
-    /// Contracts already archived/consumed in the engine before this lookup ran.
-    pub consumed_before: BTreeSet<String>,
 }
 
 impl KeyLookup {
@@ -264,6 +269,35 @@ pub struct RecordedKeyLookup {
     pub depth: usize,
     /// `true` for `lookupByKey` / `queryNByKey` (`authorize == true`), `false` for `fetchByKey` / `exerciseByKey`.
     pub is_query: bool,
+}
+
+/// Pre-order ledger action trace entry for the active root command, including non-effectful nodes
+/// executed inside caught `try` bodies (`NextGenInternalConsistencyChecker.scala:70-80` visits every
+/// `LfActionNode` inside `LfNodeRollback` in pre-order).
+///
+/// [CANTON-NOTE: SEMANTICS] Unlike [`Engine::events`], caught non-effectful rollbacks (`abort_try`)
+/// do not discard entries from this trace; only a whole-command abort clears it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TraceAction {
+    Create {
+        contract_id: String,
+    },
+    Fetch {
+        contract_id: String,
+        by_key: bool,
+    },
+    Exercise {
+        contract_id: String,
+        consuming: bool,
+        by_key: bool,
+    },
+    QueryByKey {
+        package_id: String,
+        template_id: String,
+        key: Box<Value>,
+        contract_ids: Vec<String>,
+        exhaustive: bool,
+    },
 }
 
 /// What a caught exception rolled back: the journal events of the `try` body (nested rolled-back bodies inside it included, in order),
@@ -309,10 +343,22 @@ pub struct Engine<'w> {
     events: Vec<EngineEvent>,
     /// The events of `try` bodies that were rolled back, by journal index (see [`RolledBack`]).
     rolled_back: Vec<RolledBack>,
+    /// Pre-order action trace for the current root command, preserved across caught non-effectful `try`
+    /// rollbacks (see [`TraceAction`]).
+    action_trace: Vec<TraceAction>,
+    /// Contract ID resolved by an immediately preceding `lookup_by_key(..., authorize = false)`
+    /// (`fetchByKey` / `exerciseByKey`), consumed by the following `fetch` or `exercise`.
+    pending_by_key: Option<String>,
     depth: usize,
     now_micros: i64,
     /// Open `try` checkpoints, innermost last; a `TryCheckpoint` is an index into this.
     checkpoints: Vec<Checkpoint>,
+    /// Contract IDs added via `import_contract` while a `try` checkpoint is open (`RT-032`),
+    /// rolled back in O(delta) on `abort_try` without cloning `self.contracts`/`self.keys`.
+    imported_in_try: Vec<String>,
+    /// Contract IDs created or consumed during active `try` scopes, used to report offending
+    /// contract IDs on `EffectfulRollback` in O(delta) without cloning the full ACS (`RT-032`).
+    effect_cids: Vec<String>,
     /// Injected contract-id scheme (the participant keeps its own ids). `None` = `#n`.
     allocator: Option<Box<dyn ContractIdAllocator + 'w>>,
     /// Creates attempted by the current root command, including ones a `try` later rolled
@@ -326,23 +372,24 @@ pub struct Engine<'w> {
     next_node_idx: usize,
 }
 
-/// Everything a caught exception must undo. Full clones keep the model obviously correct
-/// (cost is O(contracts) per `try`; an undo log would be the scalable design).
-/// Deliberately NOT captured: `next_contract` and `now_micros`. Contract ids are never
-/// reused after a rollback, so an id that leaked out of the failed body (e.g. inside the
-/// exception payload) cannot alias a contract created later; the id then resolves to
-/// `ContractNotFound`, as a contract that never existed on the ledger would.
+/// O(1) rollback checkpoint for a `try` block (`RT-032`).
+///
+/// [CANTON-NOTE: INVARIANT] Speedy rejects any `try` rollback that created or consumed a contract
+/// with uncatchable `EffectfulRollbackError` (`self.ledger_effects != checkpoint.effects`).
+/// Consequently, whenever a `try` rolls back cleanly (`self.ledger_effects == checkpoint.effects`),
+/// `self.contracts` and `self.keys` were NEVER mutated inside the `try` body — eliminating the
+/// previous O(|ACS|) full-map clone per `begin_try`.
 struct Checkpoint {
     /// `Engine::ledger_effects` when the `try` began.
     effects: u64,
-    contracts: BTreeMap<String, Contract>,
-    keys: BTreeMap<String, ContractKey>,
+    effect_cids_len: usize,
+    imported_in_try_len: usize,
     events_len: usize,
-    recorded_lookups_len: usize,
     /// Restored for robustness: nested exercises pop their own authorizer frame on error
     /// already, but a rollback must not depend on every host path having done so.
     authorizers: Vec<BTreeSet<String>>,
     depth: usize,
+    trace_checkpoint: Option<crate::trace::TraceTryCheckpoint>,
 }
 
 impl<'w> Engine<'w> {
@@ -365,9 +412,13 @@ impl<'w> Engine<'w> {
             read_as: BTreeSet::new(),
             events: Vec::new(),
             rolled_back: Vec::new(),
+            action_trace: Vec::new(),
+            pending_by_key: None,
             depth: 0,
             now_micros: 0,
             checkpoints: Vec::new(),
+            effect_cids: Vec::new(),
+            imported_in_try: Vec::new(),
             allocator: None,
             command_creates: 0,
             command_events_start: 0,
@@ -421,6 +472,9 @@ impl<'w> Engine<'w> {
         if let Some((key, _)) = key {
             self.record_key(&contract.contract_id, key);
         }
+        if !self.checkpoints.is_empty() {
+            self.imported_in_try.push(contract.contract_id.clone());
+        }
         self.contracts
             .insert(contract.contract_id.clone(), contract);
         Ok(())
@@ -451,6 +505,12 @@ impl<'w> Engine<'w> {
     /// The events of the `try` bodies this engine rolled back (see [`RolledBack`]).
     pub fn rolled_back(&self) -> &[RolledBack] {
         &self.rolled_back
+    }
+
+    /// Pre-order action trace for the current root command, including non-effectful nodes inside
+    /// caught `try` bodies (see [`TraceAction`]).
+    pub fn action_trace(&self) -> &[TraceAction] {
+        &self.action_trace
     }
 
     /// The positions of every journal event, counting rolled-back bodies ([`NodePaths::of_events_with_rollbacks`]).
@@ -558,15 +618,20 @@ impl<'w> Engine<'w> {
         self.command_created.clear();
         let next_contract = self.next_contract;
         let events_len = self.events.len();
+        let key_lookups_len = self.key_lookups.len();
         self.authorizers = vec![act_as.iter().map(|p| (*p).to_string()).collect()];
         self.depth = 0;
         self.checkpoints.clear();
+        self.effect_cids.clear();
+        self.imported_in_try.clear();
         self.command_creates = 0;
         self.command_events_start = events_len;
         self.next_node_idx = 0;
         // a rollback of an earlier command has no say in the positions of this one
         self.rolled_back.clear();
         self.recorded_key_lookups.clear();
+        self.action_trace.clear();
+        self.pending_by_key = None;
         let result = f(self).map_err(EvalError::into_uncaught);
         self.authorizers.clear();
         self.depth = 0;
@@ -575,13 +640,18 @@ impl<'w> Engine<'w> {
         // Checkpoints still open here belong to try frames abandoned by an uncatchable
         // error; they must not leak into the next command.
         self.checkpoints.clear();
+        self.effect_cids.clear();
+        self.imported_in_try.clear();
+        self.pending_by_key = None;
         if result.is_err() {
             self.contracts = contracts;
             self.keys = keys;
             self.next_contract = next_contract;
             self.events.truncate(events_len);
+            self.key_lookups.truncate(key_lookups_len);
             self.rolled_back.clear();
             self.recorded_key_lookups.clear();
+            self.action_trace.clear();
         }
         result
     }
@@ -629,7 +699,33 @@ impl<'w> Engine<'w> {
             .next())
     }
 
-    /// Resolves up to `n` active contracts matching `(package_id, template_id, key)` in Canton 3.7.2 NUCK order:
+    /// Resolves the non-empty Daml-LF `PackageMetadata.name` for `package_id`, failing closed if absent or empty (U-65-R1-F1).
+    pub(super) fn required_package_name(&self, package_id: &str) -> Result<String, EvalError> {
+        let name = crate::typed_json::Types::new(self.world)
+            .package_name(package_id)
+            .map_err(EvalError::Host)?;
+        if name.is_empty() {
+            return Err(EvalError::Host(format!(
+                "package {package_id} has empty package_name metadata"
+            )));
+        }
+        Ok(name)
+    }
+
+    /// [CANTON-NOTE: SEMANTICS] `GlobalKey` in Canton 3.7.2 identifies templates by
+    /// `(packageName, templateName)` independent of `package_id` (`ReplayContractLookup.scala:41`),
+    /// enabling package upgrades. Every Daml-LF 2 package carries a non-empty `PackageMetadata.name`
+    /// (`DecodeV2.scala:50-51`), enforced fail-closed via [`Self::required_package_name`].
+    fn same_package_name(&self, pkg_a: &str, pkg_b: &str) -> Result<bool, EvalError> {
+        let name_a = self.required_package_name(pkg_a)?;
+        if pkg_a == pkg_b {
+            return Ok(true);
+        }
+        let name_b = self.required_package_name(pkg_b)?;
+        Ok(name_a == name_b)
+    }
+
+    /// Resolves up to `n` active contracts matching `(package_name, template_id, key)` in Canton 3.7.2 NUCK order:
     /// 1. Contracts created in the current root command (`seq >= command_key_seq_start`), newest first.
     /// 2. Explicitly disclosed contracts (`disclosed_order`), in caller-supplied disclosure order.
     /// 3. Global active contracts visible to `visible_to_party ∪ self.read_as`, newest first (deduplicated).
@@ -647,7 +743,7 @@ impl<'w> Engine<'w> {
         let matches = |contract: &Contract, stored: &ContractKey| -> Result<bool, EvalError> {
             if !contract.active
                 || contract.template_id != template_id
-                || contract.package_id != package_id
+                || !self.same_package_name(&contract.package_id, package_id)?
             {
                 return Ok(false);
             }
@@ -673,28 +769,53 @@ impl<'w> Engine<'w> {
         for (_, c) in local {
             resolved.push(c);
             if resolved.len() == n {
-                return Ok(resolved);
+                break;
             }
         }
 
         if let Some(resolutions) = &self.view_key_resolutions {
             let wanted = key.to_lf_value().encode_to_vec();
-            if let Some((_, _, ids)) = resolutions
-                .iter()
-                .find(|(t, k, _)| t == template_id && *k == wanted)
-            {
+            let query_pkg_name = self.required_package_name(package_id)?;
+            if let Some((_, _, _, ids)) = resolutions.iter().find(|(pn, t, k, _)| {
+                !pn.is_empty()
+                    && pn.as_str() == query_pkg_name.as_str()
+                    && t == template_id
+                    && *k == wanted
+            }) {
                 for cid in ids {
+                    // [CANTON-NOTE: SEMANTICS] `TransactionView.scala:579-599`, `SBuiltinFun.scala:2240-2253`:
+                    // every contract id listed in a view's `resolved_keys` must exist in the view's inputs and
+                    // carry a matching `(packageName, templateName, key)`; mismatch fails closed immediately.
                     let Some(contract) = self.contracts.get(cid) else {
-                        continue;
+                        return Err(EvalError::Host(format!(
+                            "Failed to find key resolution contract: {cid}"
+                        )));
                     };
-                    if contract.active && !resolved.iter().any(|c| c.contract_id == *cid) {
+                    let Some(stored) = self.keys.get(cid) else {
+                        return Err(EvalError::Host(format!(
+                            "Contract {cid} resolved for key of {template_id} does not have a matching key in the contract instance"
+                        )));
+                    };
+                    if contract.template_id != template_id
+                        || !self.same_package_name(&contract.package_id, package_id)?
+                        || !values_equal(&stored.key, key)?
+                    {
+                        return Err(EvalError::Host(format!(
+                            "Contract {cid} resolved for key of {template_id} does not have a matching key in the contract instance"
+                        )));
+                    }
+                    if contract.active
+                        && resolved.len() < n
+                        && !resolved.iter().any(|c| c.contract_id == *cid)
+                    {
                         resolved.push(contract);
-                        if resolved.len() == n {
-                            break;
-                        }
                     }
                 }
             }
+            return Ok(resolved);
+        }
+
+        if resolved.len() == n {
             return Ok(resolved);
         }
 
@@ -743,17 +864,15 @@ impl<'w> Engine<'w> {
         Ok(resolved)
     }
 
-    /// Active contracts currently in `self.contracts` matching `(package_id, template_id, key)` that are visible to
-    /// `submitters` (or disclosed / created in this command) and not already listed in `found_ids`.
-    /// Used when `view_key_resolutions` is active and a query is exhaustive (`found.len() < limit`) to detect a truncated
-    /// view resolution that omitted an active input or locally created contract (U-21).
+    /// Active contracts currently in `self.contracts` matching `(package_name, template_id, key)` and not already
+    /// listed in `found_ids` (`ReplayContractLookup.scala:40-44` `otherContracts`). Used when `view_key_resolutions`
+    /// is active and a query is exhaustive (`found.len() < limit`) to detect a truncated view resolution (U-21).
     pub(super) fn active_contracts_matching_key(
         &self,
         package_id: &str,
         template_id: &str,
         key: &Value,
         found_ids: &[String],
-        visible_to_party: impl Fn(&str) -> bool,
     ) -> Result<Vec<String>, EvalError> {
         let mut missed = Vec::new();
         for (cid, stored) in &self.keys {
@@ -765,18 +884,11 @@ impl<'w> Engine<'w> {
             };
             if !contract.active
                 || contract.template_id != template_id
-                || contract.package_id != package_id
+                || !self.same_package_name(&contract.package_id, package_id)?
             {
                 continue;
             }
-            let visible = stored.seq >= self.command_key_seq_start
-                || self.disclosed.contains(cid)
-                || contract
-                    .signatories
-                    .iter()
-                    .chain(&contract.observers)
-                    .any(|p| visible_to_party(p) || self.read_as.contains(p));
-            if visible && values_equal(&stored.key, key)? {
+            if values_equal(&stored.key, key)? {
                 missed.push(cid.clone());
             }
         }
@@ -1024,5 +1136,314 @@ impl Engine<'_> {
         self.checkpoints
             .pop()
             .ok_or_else(|| EvalError::Host("no open try checkpoint".to_string()))
+    }
+}
+
+#[cfg(test)]
+mod view_key_resolution_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn tuple_key(owner: &str, label: &str) -> Value {
+        Value::Record {
+            tycon: Some("DA.Types:Tuple2".into()),
+            fields: vec![
+                ("_1".into(), Value::Party(owner.into())),
+                ("_2".into(), Value::Text(label.into())),
+            ],
+        }
+    }
+
+    /// FO-F2: `resolve_keys_from_view` must reject any contract in `view_key_resolutions` whose stored key
+    /// does not match the queried `(package_name, template_id, key)` or that is absent from view inputs.
+    #[test]
+    fn resolve_keys_from_view_rejects_wrong_key_and_missing_contract() {
+        let qdar = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../contracts/fixtures/querynkey/target/querynkey-view.dar");
+        let world = World::open(&qdar).unwrap();
+        let pkg = world.main_package_id().to_string();
+        let owner = "alice::1220aa";
+        let item_payload = |label: &str, note: &str| Value::Record {
+            tycon: Some("QueryN:Item".into()),
+            fields: vec![
+                ("owner".into(), Value::Party(owner.into())),
+                ("label".into(), Value::Text(label.into())),
+                ("note".into(), Value::Text(note.into())),
+            ],
+        };
+
+        // 1. Contract c_other has key "other", but view resolves key "k" to [c_other]: must fail closed!
+        let mut eng = Engine::new(&world);
+        eng.import_contract(Contract {
+            contract_id: "c_other".into(),
+            package_id: pkg,
+            template_id: "QueryN:Item".into(),
+            payload: item_payload("other", "x"),
+            signatories: vec![owner.into()],
+            observers: vec![],
+            active: true,
+            key: None,
+        })
+        .unwrap();
+        eng.disclose("c_other");
+        let k_bytes = tuple_key(owner, "k").to_lf_value().encode_to_vec();
+        eng.resolve_keys_from_view(vec![(
+            "querynkey-view".into(),
+            "QueryN:Item".into(),
+            k_bytes.clone(),
+            vec!["c_other".into()],
+        )]);
+        let arg = Value::Record {
+            tycon: None,
+            fields: vec![
+                ("n".into(), Value::Int64(1)),
+                ("wanted".into(), Value::Text("k".into())),
+            ],
+        };
+        let err = eng
+            .exercise_as(&[owner], "c_other", "QueryN", &arg)
+            .expect_err("wrong-key contract in view_key_resolutions must fail closed");
+        assert!(
+            err.to_string().contains("does not have a matching key"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Contract ID absent from engine inputs in view_key_resolutions: must fail closed!
+        eng.resolve_keys_from_view(vec![(
+            "querynkey-view".into(),
+            "QueryN:Item".into(),
+            k_bytes,
+            vec!["c_missing".into()],
+        )]);
+        let err = eng
+            .exercise_as(&[owner], "c_other", "QueryN", &arg)
+            .expect_err("missing contract in view_key_resolutions must fail closed");
+        assert!(
+            err.to_string()
+                .contains("Failed to find key resolution contract"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// FO-F3(d): key lookup and `active_contracts_matching_key` match by `(package_name, template_id, key)`
+    /// across package upgrades (`sdx006-v1` -> `sdx006-v2`) rather than strict `package_id` equality.
+    #[test]
+    fn key_lookup_matches_across_package_upgrade_with_same_package_name() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../contracts/fixtures");
+        let dar_v1 = base.join("sdx006-v1/target/sdx006-pkg.dar");
+        let dar_v2 = base.join("sdx006-v2/target/sdx006-pkg.dar");
+        let mut world = World::open(&dar_v1).unwrap();
+        let pkg_v1 = world.main_package_id().to_string();
+        let loaded_v2 = lf_archive::load_dar_file(&dar_v2).unwrap();
+        let pkg_v2 = loaded_v2.archive.main_package_id.clone();
+        assert_ne!(pkg_v1, pkg_v2);
+        world.add_loaded_dar(&loaded_v2);
+
+        let owner = "alice::1220aa";
+        let mut eng = Engine::new(&world);
+        eng.import_contract(Contract {
+            contract_id: "c_v1".into(),
+            package_id: pkg_v1,
+            template_id: "Main:Vault".into(),
+            payload: Value::Record {
+                tycon: Some("Main:Vault".into()),
+                fields: vec![
+                    ("owner".into(), Value::Party(owner.into())),
+                    ("balance".into(), Value::Int64(10)),
+                    ("tag".into(), Value::Text("t1".into())),
+                ],
+            },
+            signatories: vec![owner.into()],
+            observers: vec![],
+            active: true,
+            key: None,
+        })
+        .unwrap();
+
+        let key_val = tuple_key(owner, "t1");
+        let found = eng
+            .contract_by_key(&pkg_v2, "Main:Vault", &key_val, &[owner])
+            .unwrap();
+        assert_eq!(
+            found.map(|c| c.contract_id.as_str()),
+            Some("c_v1"),
+            "querying under upgraded package_id v2 must find v1 contract sharing package_name"
+        );
+        let missed = eng
+            .active_contracts_matching_key(&pkg_v2, "Main:Vault", &key_val, &[])
+            .unwrap();
+        assert_eq!(missed, vec!["c_v1".to_string()]);
+    }
+
+    /// U-21 (2c): caught non-effectful `try` bodies (`Lookup:Driver.Try` in `lookup-view.dar`, plus
+    /// `UpdateHost::{begin_try, lookup_by_key, fetch, abort_try}` on `querynkey-view.dar`) must not
+    /// pollute `events()`, while `action_trace()` preserves all rolled-back reads/queries in pre-order.
+    #[test]
+    fn caught_try_preserves_fetches_and_key_queries_in_action_trace_without_polluting_events() {
+        // 1. Real DAR (`lookup-view.dar`): `Lookup:Driver.Try` fetches `held` inside a caught `try`.
+        let dar = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../contracts/fixtures/lookup/target/lookup-view.dar");
+        let real_world = World::open(&dar).unwrap();
+        let pkg = real_world.main_package_id().to_string();
+        let (alice, bob) = ("alice::1220aa", "bob::1220bb");
+        let mut eng = Engine::new(&real_world);
+        eng.import_contract(Contract {
+            contract_id: "c_held".into(),
+            package_id: pkg.clone(),
+            template_id: "Lookup:Held".into(),
+            payload: Value::Record {
+                tycon: Some("Lookup:Held".into()),
+                fields: vec![
+                    ("r".into(), Value::Party(bob.into())),
+                    ("a".into(), Value::Party(alice.into())),
+                ],
+            },
+            signatories: vec![bob.into()],
+            observers: vec![alice.into()],
+            active: true,
+            key: None,
+        })
+        .unwrap();
+        eng.import_contract(Contract {
+            contract_id: "c_driver".into(),
+            package_id: pkg,
+            template_id: "Lookup:Driver".into(),
+            payload: Value::Record {
+                tycon: Some("Lookup:Driver".into()),
+                fields: vec![("a".into(), Value::Party(alice.into()))],
+            },
+            signatories: vec![alice.into()],
+            observers: vec![],
+            active: true,
+            key: None,
+        })
+        .unwrap();
+        let arg = Value::Record {
+            tycon: None,
+            fields: vec![("held".into(), Value::ContractId("c_held".into()))],
+        };
+        eng.exercise_as(&[alice], "c_driver", "Try", &arg).unwrap();
+        assert_eq!(eng.events().len(), 1);
+        assert_eq!(eng.rolled_back().len(), 1);
+        assert_eq!(
+            eng.action_trace(),
+            &[
+                TraceAction::Exercise {
+                    contract_id: "c_driver".into(),
+                    consuming: false,
+                    by_key: false,
+                },
+                TraceAction::Fetch {
+                    contract_id: "c_held".into(),
+                    by_key: false,
+                },
+            ]
+        );
+
+        // 2. Real keyed DAR (`querynkey-view.dar`): `queryNByKey` + `fetchByKey` inside a rolled-back `try`.
+        let qdar = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../contracts/fixtures/querynkey/target/querynkey-view.dar");
+        let qworld = World::open(&qdar).unwrap();
+        let qpkg = qworld.main_package_id().to_string();
+        let mut qeng = Engine::new(&qworld);
+        qeng.import_contract(Contract {
+            contract_id: "c1".into(),
+            package_id: qpkg.clone(),
+            template_id: "QueryN:Item".into(),
+            payload: Value::Record {
+                tycon: Some("QueryN:Item".into()),
+                fields: vec![
+                    ("owner".into(), Value::Party(alice.into())),
+                    ("label".into(), Value::Text("k".into())),
+                    ("note".into(), Value::Text("n".into())),
+                ],
+            },
+            signatories: vec![alice.into()],
+            observers: vec![],
+            active: true,
+            key: None,
+        })
+        .unwrap();
+        let k = tuple_key(alice, "k");
+        qeng.atomically(&[alice], |host| {
+            let cp = host.begin_try()?;
+            let _ = host.lookup_by_key(&qpkg, "QueryN:Item", &k, 5, true)?;
+            let _ = host.lookup_by_key(&qpkg, "QueryN:Item", &k, 1, false)?;
+            let _ = host.fetch(&crate::FetchRequest {
+                package_id: &qpkg,
+                template_id: "QueryN:Item",
+                contract_id: "c1",
+            })?;
+            host.abort_try(cp)
+        })
+        .unwrap();
+        assert!(qeng.events().is_empty());
+        assert_eq!(qeng.key_lookups().len(), 2);
+        assert_eq!(qeng.key_lookups()[0].package_name, "querynkey-view");
+        assert_eq!(qeng.key_lookups()[1].package_name, "querynkey-view");
+        assert_eq!(
+            qeng.action_trace(),
+            &[
+                TraceAction::QueryByKey {
+                    package_id: qpkg,
+                    template_id: "QueryN:Item".into(),
+                    key: Box::new(k),
+                    contract_ids: vec!["c1".into()],
+                    exhaustive: true,
+                },
+                TraceAction::Fetch {
+                    contract_id: "c1".into(),
+                    by_key: true,
+                },
+            ]
+        );
+    }
+
+    /// U-65: `KeyLookup.package_name` records the queried package's metadata name, matching across
+    /// upgrades sharing one `package_name` (`sdx006-v1` / `sdx006-v2` -> `"sdx006-pkg"`).
+    #[test]
+    fn key_lookup_records_package_name_across_upgrades_u65() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../contracts/fixtures");
+        let dar_v1 = base.join("sdx006-v1/target/sdx006-pkg.dar");
+        let dar_v2 = base.join("sdx006-v2/target/sdx006-pkg.dar");
+        let mut world = World::open(&dar_v1).unwrap();
+        let pkg_v1 = world.main_package_id().to_string();
+        let loaded_v2 = lf_archive::load_dar_file(&dar_v2).unwrap();
+        let pkg_v2 = loaded_v2.archive.main_package_id.clone();
+        assert_ne!(pkg_v1, pkg_v2);
+        world.add_loaded_dar(&loaded_v2);
+
+        let owner = "alice::1220aa";
+        let mut eng = Engine::new(&world);
+        eng.import_contract(Contract {
+            contract_id: "c_v1".into(),
+            package_id: pkg_v1.clone(),
+            template_id: "Main:Vault".into(),
+            payload: Value::Record {
+                tycon: Some("Main:Vault".into()),
+                fields: vec![
+                    ("owner".into(), Value::Party(owner.into())),
+                    ("balance".into(), Value::Int64(10)),
+                    ("tag".into(), Value::Text("t1".into())),
+                ],
+            },
+            signatories: vec![owner.into()],
+            observers: vec![],
+            active: true,
+            key: None,
+        })
+        .unwrap();
+        let key_val = tuple_key(owner, "t1");
+        eng.atomically(&[owner], |host| {
+            let _ = host.lookup_by_key(&pkg_v1, "Main:Vault", &key_val, 2, true)?;
+            let _ = host.lookup_by_key(&pkg_v2, "Main:Vault", &key_val, 2, true)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(eng.key_lookups().len(), 2);
+        assert_eq!(eng.key_lookups()[0].package_name, "sdx006-pkg");
+        assert_eq!(eng.key_lookups()[1].package_name, "sdx006-pkg");
+        assert_eq!(eng.key_lookups()[0].contract_ids, vec!["c_v1"]);
+        assert_eq!(eng.key_lookups()[1].contract_ids, vec!["c_v1"]);
     }
 }

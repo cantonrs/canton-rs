@@ -1,6 +1,6 @@
 //! E2E integration tests for `S-DX-007` (`J-01..J-06`, `J-A1..J-A6`):
 //! - `J-01`: `daemon up --dev-auth` creates `dev-jwt.key` (`0600`), unauth `/v2/parties` -> `401`,
-//!   `daemon creds` prints `"개발용, 운영 사용 금지"` and signed HS256 token -> `/v2/parties` -> `200`,
+//!   `daemon creds` prints `"DEVELOPMENT ONLY - DO NOT USE IN PRODUCTION"` and signed HS256 token -> `/v2/parties` -> `200`,
 //!   and `daemon status --format json` shows `p1.json` as `"up"`.
 //! - `J-02`: Token issued for instance `a` fails with `401` on instance `b` (both with distinct
 //!   secrets AND when `b` shares `a`'s `dev-jwt.key`, proving `aud` enforcement).
@@ -333,7 +333,7 @@ fn j01_issue_and_use() {
     );
     let text = String::from_utf8_lossy(&text_out.stdout);
     assert!(
-        text.contains("개발용, 운영 사용 금지"),
+        text.contains("DEVELOPMENT ONLY - DO NOT USE IN PRODUCTION"),
         "missing warning in text output: {text}"
     );
 
@@ -342,7 +342,7 @@ fn j01_issue_and_use() {
     assert!(
         json["warning"]
             .as_str()
-            .is_some_and(|w| w.contains("개발용, 운영 사용 금지")),
+            .is_some_and(|w| w.contains("DEVELOPMENT ONLY - DO NOT USE IN PRODUCTION")),
         "missing warning in json: {json}"
     );
     assert_eq!(json["canton_rs_dev"], true);

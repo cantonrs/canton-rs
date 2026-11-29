@@ -51,6 +51,13 @@ use aggregation::{Decision, LocalVote, QuorumState, ViewState};
 /// the synchronizer's parameters say nothing else. A request is timed out after the timeout **in force at its sequencing time**.
 const RESPONSE_TIMEOUT_MICROS: i64 = 30_000_000;
 
+/// Maximum finalized request timestamps retained in memory before oldest entries are auto-pruned (`RT-030`).
+pub const DEFAULT_MAX_FINALIZED_RESPONSES: usize = 4_096;
+
+/// Default sliding-window retention duration (5 minutes, well beyond the 60 s decision timeout)
+/// for finalized mediator timestamps before automatic compaction (`RT-030`).
+pub const DEFAULT_FINALIZED_RETENTION_MICROS: i64 = 300_000_000;
+
 /// A message the mediator has the sequencer deliver: an envelope to `to` signed by the mediator.
 pub struct Outgoing {
     pub to: Vec<String>,
@@ -229,6 +236,15 @@ impl Mediator {
             .collect()
     }
 
+    /// Number of finalized responses currently retained in memory.
+    pub fn finalized_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finalized
+            .len()
+    }
+
     /// Forgets the finalized responses of requests up to `at` (inclusive, `FinalizedResponseStore.prune`); returns how many.
     pub fn prune_finalized(&self, at: i64) -> usize {
         let mut state = self
@@ -237,6 +253,57 @@ impl Mediator {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let kept = state.finalized.split_off(&(at + 1));
         std::mem::replace(&mut state.finalized, kept).len()
+    }
+
+    /// Automatically prunes finalized responses outside the default sliding retention window and cap
+    /// without touching timestamps at or after any currently pending 2PC request (`RT-030`).
+    pub fn auto_prune_finalized(&self) -> usize {
+        self.auto_prune_finalized_with(
+            DEFAULT_FINALIZED_RETENTION_MICROS,
+            DEFAULT_MAX_FINALIZED_RESPONSES,
+        )
+    }
+
+    /// Like [`Self::auto_prune_finalized`], with explicit retention window (microseconds) and entry cap.
+    pub fn auto_prune_finalized_with(&self, retention_micros: i64, max_entries: usize) -> usize {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::prune_finalized_sliding_window(&mut state, retention_micros, max_entries)
+    }
+
+    fn record_finalized(state: &mut State, request: i64) {
+        state.finalized.insert(request);
+        let _ = Self::prune_finalized_sliding_window(
+            state,
+            DEFAULT_FINALIZED_RETENTION_MICROS,
+            DEFAULT_MAX_FINALIZED_RESPONSES,
+        );
+    }
+
+    fn prune_finalized_sliding_window(
+        state: &mut State,
+        retention_micros: i64,
+        max_entries: usize,
+    ) -> usize {
+        let before = state.finalized.len();
+        if let Some(clean) = state.clean {
+            // [CANTON-NOTE: INVARIANT] Never auto-prune at or after the earliest pending 2PC request
+            // so active confirmation windows remain intact (`RT-030`).
+            let mut cutoff = clean.saturating_sub(retention_micros.max(0));
+            if let Some(&earliest_pending) = state.pending.keys().next() {
+                cutoff = cutoff.min(earliest_pending.saturating_sub(1));
+            }
+            if cutoff > 0 {
+                let kept = state.finalized.split_off(&cutoff.saturating_add(1));
+                state.finalized = kept;
+            }
+        }
+        while state.finalized.len() > max_entries {
+            let _ = state.finalized.pop_first();
+        }
+        before.saturating_sub(state.finalized.len())
     }
 
     /// The index of the mediator group this mediator serves.
@@ -259,67 +326,90 @@ impl Mediator {
     /// [CANTON-NOTE: SEMANTICS] The time-outs due at `time` come first (`handleMediatorEvent`: `handleTimeouts(sequencingTimestamp)`, then
     /// the event), so an answer sequenced after its request's deadline finds the request timed out and one at the deadline still counts.
     pub fn handle(&self, time: i64, sender: &str, envelopes: &[SeenEnvelope]) -> Vec<Outgoing> {
+        self.handle_with_intake(time, sender, envelopes, true)
+    }
+
+    /// Like [`Self::handle`], allowing callers to disable new confirmation-request intake while
+    /// quiesced so already-pending 2PC quorums drain cleanly to zero (`RT-025`).
+    pub fn handle_with_intake(
+        &self,
+        time: i64,
+        sender: &str,
+        envelopes: &[SeenEnvelope],
+        accept_new_requests: bool,
+    ) -> Vec<Outgoing> {
         let mut out = self.expire(time);
         let group = mediator_group(self.group);
         // an envelope addressed to the mediator group alone (one tree of one address)
         let alone =
             |trees: &[Vec<String>]| trees.len() == 1 && trees[0].len() == 1 && trees[0][0] == group;
-        // a confirmation request: the informee message to the mediator group alone, the root hash messages to the mediator and a participant
-        // [CANTON-NOTE: SEMANTICS] an unassignment or assignment request is the same protocol with a `ReassignmentViewTree` in place of the
-        // informee tree (`ReassignmentMediatorMessage` is a `MediatorConfirmationRequest`): the same checks, the same root hash messages
-        let informee = envelopes.iter().find_map(|(trees, content, _)| {
-            if alone(trees) {
-                let (data, _) = tw::unversioned(content)?;
-                match EnvelopeContent::decode(data.as_slice())
-                    .ok()?
-                    .some_envelope_content?
-                {
-                    SomeEnvelopeContent::InformeeMessage(m) => Some(Request::transaction(m)),
-                    SomeEnvelopeContent::UnassignmentMediatorMessage(m) => {
-                        Some(Request::reassignment(
-                            rw::Kind::Unassignment,
-                            m.tree,
-                            m.submitting_participant_signature,
-                        ))
+        if accept_new_requests {
+            // a confirmation request: the informee message to the mediator group alone, the root hash messages to the mediator and a participant
+            // [CANTON-NOTE: SEMANTICS] an unassignment or assignment request is the same protocol with a `ReassignmentViewTree` in place of the
+            // informee tree (`ReassignmentMediatorMessage` is a `MediatorConfirmationRequest`): the same checks, the same root hash messages
+            let informee = envelopes.iter().find_map(|(trees, content, _)| {
+                if alone(trees) {
+                    let (data, _) = tw::unversioned(content)?;
+                    // [CANTON-NOTE: DEFENSIVE] Bound protobuf nesting depth on untrusted mediator envelopes (`RT-031`).
+                    match canton_proto::depth::decode::<EnvelopeContent>(data.as_slice())
+                        .ok()?
+                        .some_envelope_content?
+                    {
+                        SomeEnvelopeContent::InformeeMessage(m) => Some(Request::transaction(m)),
+                        SomeEnvelopeContent::UnassignmentMediatorMessage(m) => {
+                            Some(Request::reassignment(
+                                rw::Kind::Unassignment,
+                                m.tree,
+                                m.submitting_participant_signature,
+                            ))
+                        }
+                        SomeEnvelopeContent::AssignmentMediatorMessage(m) => {
+                            Some(Request::reassignment(
+                                rw::Kind::Assignment,
+                                m.tree,
+                                m.submitting_participant_signature,
+                            ))
+                        }
+                        _ => None,
                     }
-                    SomeEnvelopeContent::AssignmentMediatorMessage(m) => {
-                        Some(Request::reassignment(
-                            rw::Kind::Assignment,
-                            m.tree,
-                            m.submitting_participant_signature,
-                        ))
-                    }
-                    _ => None,
+                } else {
+                    None
                 }
-            } else {
-                None
-            }
-        });
-        if let Some(message) = informee {
-            // a root hash message goes to each informee participant: one tree {mediator group, participant} for each, in one envelope or
-            // in one envelope per participant
-            let root_hash_messages: Vec<(String, Vec<u8>)> = envelopes
-                .iter()
-                .flat_map(|(trees, content, _)| {
-                    let root_hash = tw::unversioned(content)
-                        .and_then(|(data, _)| EnvelopeContent::decode(data.as_slice()).ok())
-                        .and_then(|c| c.some_envelope_content)
-                        .and_then(|c| match c {
-                            SomeEnvelopeContent::RootHashMessage(m) => Some(m.root_hash),
-                            _ => None,
-                        });
-                    trees
-                        .iter()
-                        .filter(|t| t.len() == 2 && t.contains(&group))
-                        .filter_map(|t| t.iter().find(|m| **m != group).cloned())
-                        .filter_map(|p| root_hash.clone().map(|h| (p, h)))
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            let with_topology = envelopes.iter().any(|(_, content, _)| {
-                canton_participant::topology_state::is_topology_broadcast(content)
             });
-            out.extend(self.register(time, sender, message, &root_hash_messages, with_topology));
+            if let Some(message) = informee {
+                // a root hash message goes to each informee participant: one tree {mediator group, participant} for each, in one envelope or
+                // in one envelope per participant
+                let root_hash_messages: Vec<(String, Vec<u8>)> = envelopes
+                    .iter()
+                    .flat_map(|(trees, content, _)| {
+                        let root_hash = tw::unversioned(content)
+                            .and_then(|(data, _)| {
+                                canton_proto::depth::decode::<EnvelopeContent>(data.as_slice()).ok()
+                            })
+                            .and_then(|c| c.some_envelope_content)
+                            .and_then(|c| match c {
+                                SomeEnvelopeContent::RootHashMessage(m) => Some(m.root_hash),
+                                _ => None,
+                            });
+                        trees
+                            .iter()
+                            .filter(|t| t.len() == 2 && t.contains(&group))
+                            .filter_map(|t| t.iter().find(|m| **m != group).cloned())
+                            .filter_map(|p| root_hash.clone().map(|h| (p, h)))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                let with_topology = envelopes.iter().any(|(_, content, _)| {
+                    canton_participant::topology_state::is_topology_broadcast(content)
+                });
+                out.extend(self.register(
+                    time,
+                    sender,
+                    message,
+                    &root_hash_messages,
+                    with_topology,
+                ));
+            }
         }
         // a participant's responses
         for (trees, content, signatures) in envelopes {
@@ -350,7 +440,7 @@ impl Mediator {
             let Some(pending) = state.pending.remove(&request) else {
                 continue;
             };
-            state.finalized.insert(request);
+            Self::record_finalized(&mut state, request);
             let unresponsive: Vec<&String> = pending
                 .informee_participants
                 .iter()
@@ -543,12 +633,14 @@ impl Mediator {
                 Some((_, hosts)) => !hosts.is_empty(),
                 None => registered(party),
             };
+            // [CANTON-NOTE: DEFENSIVE] Use saturating u32 addition matching `QuorumState::can_be_satisfied`
+            // so adversarial large weights (e.g., `u32::MAX`) cannot panic in debug or wrap in release (`RT-034`).
             let reachable = view.quorums.iter().all(|q| {
                 q.confirmers
                     .iter()
                     .filter(|(party, _)| authorized(party))
                     .map(|(_, weight)| *weight)
-                    .sum::<u32>()
+                    .fold(0u32, u32::saturating_add)
                     >= q.threshold
             });
             if !reachable {
@@ -594,14 +686,18 @@ impl Mediator {
         signatures: &[Signature],
     ) -> Option<Vec<Outgoing>> {
         let (typed_bytes, _) = tw::unversioned(content)?;
-        let typed = TypedSignedProtocolMessageContent::decode(typed_bytes.as_slice()).ok()?;
+        let typed = canton_proto::depth::decode::<TypedSignedProtocolMessageContent>(
+            typed_bytes.as_slice(),
+        )
+        .ok()?;
         let Some(SomeSignedProtocolMessage::ConfirmationResponses(bytes)) =
             typed.some_signed_protocol_message
         else {
             return None;
         };
         let (data, _) = tw::unversioned(&bytes)?;
-        let responses = ConfirmationResponses::decode(data.as_slice()).ok()?;
+        let responses =
+            canton_proto::depth::decode::<ConfirmationResponses>(data.as_slice()).ok()?;
         // signed by a key the sender registered (hash purpose 38 over the envelope content)
         let mut hash = vec![0x12, 0x20];
         hash.extend_from_slice(&canton_algo::hash::sha256_with_purpose(38, content));
@@ -700,7 +796,7 @@ impl Mediator {
         let pending = state.pending.get(&request)?;
         if let Some(decision) = aggregation::decide(&pending.views) {
             let done = state.pending.remove(&request)?;
-            state.finalized.insert(request);
+            Self::record_finalized(&mut state, request);
             let verdict = match decision {
                 Decision::Approve => SomeVerdict::Approve(()),
                 Decision::Reject(reasons) => SomeVerdict::ParticipantReject(ParticipantReject {

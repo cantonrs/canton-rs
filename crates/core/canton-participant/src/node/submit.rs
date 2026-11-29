@@ -7,8 +7,77 @@ use crate::value_forms::forms;
 use crate::view_conformance::open_instance;
 use lf_eval::typed_json::Types;
 use lf_eval::Value;
-use std::collections::BTreeMap;
+use prost::Message as _;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
+
+/// One confirmation-request envelope as priced by the sequencer, augmented with its protocol kind
+/// (`"mediator_message"`, `"root_hash_message"`, or `"encrypted_view"`) and deduplicated
+/// `PAR::...` member recipients (`S-DIAG-001`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedPricedEnvelope {
+    pub kind: String,
+    pub size: usize,
+    pub recipients: usize,
+    pub participant_recipients: Vec<String>,
+}
+
+fn classify_envelope_kind(content: &[u8], index: usize) -> &'static str {
+    use canton_proto::com::digitalasset::canton::protocol::v32::{
+        envelope_content::SomeEnvelopeContent, EnvelopeContent,
+    };
+    use canton_proto::com::digitalasset::canton::version::v1::{
+        untyped_versioned_message::Wrapper, UntypedVersionedMessage,
+    };
+    if let Ok(outer) = UntypedVersionedMessage::decode(content) {
+        if let Some(Wrapper::Data(inner)) = outer.wrapper {
+            if let Ok(env) = EnvelopeContent::decode(inner.as_slice()) {
+                match env.some_envelope_content {
+                    Some(SomeEnvelopeContent::InformeeMessage(_)) => return "mediator_message",
+                    Some(SomeEnvelopeContent::RootHashMessage(_)) => return "root_hash_message",
+                    Some(SomeEnvelopeContent::EncryptedMultipleViewsMessage(_)) => {
+                        return "encrypted_view"
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    match index {
+        0 => "mediator_message",
+        1 => "root_hash_message",
+        _ => "encrypted_view",
+    }
+}
+
+fn detailed_envelopes_for(
+    runtime: &crate::participant_runtime::Runtime,
+    raw_envelopes: &[(Vec<String>, Vec<u8>)],
+) -> Option<Vec<DetailedPricedEnvelope>> {
+    let priced = runtime.priced_envelopes(raw_envelopes)?;
+    Some(
+        raw_envelopes
+            .iter()
+            .zip(priced)
+            .enumerate()
+            .map(|(idx, ((raw_recipients, content), pe))| {
+                let participant_recipients: Vec<String> = raw_recipients
+                    .iter()
+                    .filter(|r| r.starts_with("PAR::"))
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                DetailedPricedEnvelope {
+                    kind: classify_envelope_kind(content, idx).to_string(),
+                    size: pe.size,
+                    recipients: pe.recipients,
+                    participant_recipients,
+                }
+            })
+            .collect(),
+    )
+}
 
 impl Node {
     /// What the protocol needs to know of a contract of `template` with `payload`: its two argument forms, its signatories and its
@@ -248,6 +317,88 @@ impl Node {
         Ok(self.runtime.priced_envelopes(&built.envelopes))
     }
 
+    /// Like [`Self::priced_create_request`], returning envelope kind and deduplicated participant
+    /// recipients from the same single request build (`S-DIAG-001`, zero Zstd-salt drift).
+    pub fn priced_create_request_detailed(
+        &mut self,
+        package_name: &str,
+        template: &str,
+        payload: &Value,
+        command_id: &str,
+        submission: &crate::submit::Submission,
+    ) -> Result<Option<Vec<DetailedPricedEnvelope>>, String> {
+        let prepared = self.prepare_create_inner(
+            CreateSpec {
+                package_name,
+                template,
+                payload,
+                command_id,
+                now: None,
+                topology_check: LiveTopologyCheck::Enforce,
+                submission: submission.clone(),
+            },
+            &mut crate::submit::Os,
+        )?;
+        Ok(detailed_envelopes_for(
+            &self.runtime,
+            &prepared.built.envelopes,
+        ))
+    }
+
+    /// Like [`Self::priced_exercise_request`], returning envelope kind and deduplicated participant
+    /// recipients from the same single request build (`S-DIAG-001`, zero Zstd-salt drift).
+    pub fn priced_exercise_request_detailed(
+        &mut self,
+        package_name: &str,
+        root: &multi_root::ExerciseRoot<'_>,
+        command_id: &str,
+        disclosed_instances: &[(String, Vec<u8>)],
+        submission: &crate::submit::Submission,
+    ) -> Result<Option<Vec<DetailedPricedEnvelope>>, String> {
+        if submission.external_authorization.is_none() {
+            self.check_submitters(root.actors)?;
+        }
+        let extra = self.disclosed_contracts(disclosed_instances)?;
+        let mut assembly = multi_root::Assembly::default();
+        self.add_exercise_root(&mut assembly, package_name, root, &extra)?;
+        let (built, _, _) =
+            self.build_assembly_unchecked(assembly, root.actors, command_id, &[], submission)?;
+        Ok(detailed_envelopes_for(&self.runtime, &built.envelopes))
+    }
+
+    /// Estimates the confirmation response envelope that `participant_member` (`PAR::<uid>`) would
+    /// send for `confirming_parties` at `at_micros` using the synchronizer's mediator group 0
+    /// (`S-DIAG-001` read-only payer decomposition).
+    pub fn estimated_confirmation_response_for(
+        &self,
+        participant_member: &str,
+        confirming_parties: &[String],
+        at_micros: i64,
+    ) -> Option<crate::participant_runtime::PricedEnvelope> {
+        let tracker = self.runtime.topology()?;
+        let group = tracker.mediator_groups().get(&0)?;
+        let recipients = group
+            .active
+            .iter()
+            .chain(&group.observers)
+            .collect::<BTreeSet<_>>()
+            .len();
+        let member = crate::routing::format_participant_member(participant_member);
+        let sorted_confirming: Vec<String> = confirming_parties
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Some(crate::participant_runtime::mock_confirmation_response(
+            &self.runtime.config.physical_synchronizer_id,
+            &member,
+            &sorted_confirming,
+            at_micros,
+            recipients,
+        ))
+    }
+
     /// Like [`Self::prepare_create`], for a create its external parties authorized (U-56): the submitter metadata carries
     /// `submission`'s external authorization and this participant need not host the parties to submit for them.
     pub fn prepare_create_as(
@@ -366,7 +517,7 @@ impl Node {
     ) -> Result<Verdict, String> {
         let verdict = self.send_and_wait(&prepared.built, timeout)?;
         if verdict == Verdict::Approved {
-            self.remember(prepared.stored);
+            self.remember(prepared.stored)?;
         }
         Ok(verdict)
     }
@@ -608,7 +759,7 @@ impl Node {
         )?;
         let verdict = self.send_and_wait(&built, timeout)?;
         if verdict == Verdict::Approved {
-            self.apply_exercise(contract_id_hex, consuming, built.created);
+            self.apply_exercise(contract_id_hex, consuming, built.created)?;
         }
         Ok(verdict)
     }
@@ -619,13 +770,14 @@ impl Node {
         contract_id_hex: &str,
         consuming: bool,
         created: Vec<StoredContract>,
-    ) {
+    ) -> Result<(), String> {
         if consuming {
-            self.forget(contract_id_hex);
+            self.forget(contract_id_hex)?;
         }
         for c in created {
-            self.remember(c);
+            self.remember(c)?;
         }
+        Ok(())
     }
 
     /// Sends the request and registers it as waiting for its verdict.

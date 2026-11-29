@@ -384,6 +384,56 @@ impl Principal {
     }
 }
 
+/// Party-level read scope for diagnostic endpoints that inspect active contracts (`RT-027`).
+#[derive(Debug, Clone)]
+pub(crate) enum CallerReadScope {
+    /// Auth disabled, wildcard token, or caller holds `CanReadAsAnyParty`.
+    All,
+    /// Caller may inspect only contracts where at least one stakeholder is in this set.
+    Parties(std::collections::BTreeSet<String>),
+}
+
+impl CallerReadScope {
+    /// Returns `true` iff a contract with `signatories` and `observers` is visible under this scope.
+    pub(crate) fn can_read_contract(&self, signatories: &[String], observers: &[String]) -> bool {
+        match self {
+            Self::All => true,
+            Self::Parties(allowed) => signatories
+                .iter()
+                .chain(observers.iter())
+                .any(|party| allowed.contains(party)),
+        }
+    }
+}
+
+/// Resolves the caller's party read scope from `req` when authentication is configured (`RT-027`).
+///
+/// [CANTON-NOTE: DEFENSIVE] Fails closed (`CallerReadScope::Parties(empty)`) when auth is enabled
+/// and token/principal lookup fails, so `ParticipantAdmin`-only tokens without `CanReadAs` /
+/// `CanReadAsAnyParty` can never enumerate another party's contracts or optional fields.
+pub(crate) fn caller_read_scope(service: &ExecutionService, req: &HttpRequest) -> CallerReadScope {
+    let Some(cfg) = service.auth_config() else {
+        return CallerReadScope::All;
+    };
+    let Ok(verified) = verify_with_state(&cfg, req, Some(service.v2_state())) else {
+        return CallerReadScope::Parties(std::collections::BTreeSet::new());
+    };
+    let Some(p) = principal(
+        service,
+        &verified.claims,
+        verified.matched_idp.as_deref(),
+        verified.is_wildcard,
+    ) else {
+        return CallerReadScope::Parties(std::collections::BTreeSet::new());
+    };
+    if p.any_party || p.read_any {
+        return CallerReadScope::All;
+    }
+    let parties: std::collections::BTreeSet<String> =
+        p.act_as.into_iter().chain(p.read_as).collect();
+    CallerReadScope::Parties(parties)
+}
+
 /// The generic body Canton answers an authentication (401, gRPC 16) or permission (403, gRPC 7) failure with.
 pub fn security_error(status: u16) -> HttpResponse {
     let grpc = if status == 401 { 16 } else { 7 };
@@ -1023,6 +1073,49 @@ fn allowed(p: &Principal, req: &HttpRequest) -> bool {
     {
         return p.admin || p.can_read(&crate::v2::percent_decode(&path["/v2/parties/".len()..]));
     }
+    if path == "/_simulate" {
+        if !p.admin {
+            return false;
+        }
+        let Ok(body) = serde_json::from_slice::<Json>(&req.body) else {
+            // Malformed JSON is rejected with 400 in `simulate::handle_http` before any state access.
+            return true;
+        };
+        if !body.is_object() {
+            return true;
+        }
+        if !filters_readable(p, &body) {
+            return false;
+        }
+        let commands = body
+            .get("commands")
+            .filter(|c| c.is_object())
+            .unwrap_or(&body);
+        if !commands.get("actAs").is_some_and(Json::is_array)
+            || !commands.get("commands").is_some_and(Json::is_array)
+        {
+            // Structural validation in `simulate::handle_http` returns 400 before interpretation.
+            return true;
+        }
+        let (act, read) = (
+            strings(commands.get("actAs")),
+            strings(commands.get("readAs")),
+        );
+        // [CANTON-NOTE: SEMANTICS] RT-021: `ParticipantAdmin` alone must NOT bypass party
+        // authorization on `POST /_simulate`. Require explicit `CanActAs` (or `CanReadAsAnyParty`
+        // / wildcard for operator read-only simulation) on every `actAs` party and `can_read` on
+        // every `readAs` party.
+        return !act.is_empty()
+            && act.iter().all(|a| p.can_act(a) || p.read_any)
+            && read.iter().all(|r| p.can_read(r));
+    }
+    if path.starts_with("/_diagnose/") {
+        if !p.admin {
+            return false;
+        }
+        let body = json_body(req);
+        return filters_readable(p, &body);
+    }
     let body = json_body(req);
     // a submission or an execution that returns its transaction reads it as the parties of its format
     if !filters_readable(p, &body) {
@@ -1357,6 +1450,15 @@ RI22yzlf9ZQv4h66MyBh3wrBm5w=
         }
         assert_eq!(
             crate::http::dispatch_request(&svc, &mk_req("POST", "/_xray", Some(&user_tok))).status,
+            403
+        );
+        assert_eq!(
+            crate::http::dispatch_request(&svc, &mk_req("POST", "/_simulate", None)).status,
+            401
+        );
+        assert_eq!(
+            crate::http::dispatch_request(&svc, &mk_req("POST", "/_simulate", Some(&user_tok)))
+                .status,
             403
         );
     }

@@ -20,6 +20,7 @@ pub use execute::execute;
 pub(crate) use execute::prepared_act_as;
 pub use external_party::{allocate_external_party, generate_topology};
 pub use prepare::prepare;
+pub(crate) use prepare::prepare_tree_from_commits;
 
 const HASH_PURPOSE_TOPOLOGY_TX_SIG: i32 = 11;
 const PROTO_VERSION_TOPOLOGY_V31: i32 = 31;

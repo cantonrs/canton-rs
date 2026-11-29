@@ -67,6 +67,9 @@ impl HistoryInput {
     }
 }
 
+/// Maximum retained entries in [`UpdateRecorder::created_at`] as a defensive upper bound (`RT-029`).
+const MAX_RECORDER_CREATED_AT: usize = 65_536;
+
 /// Appends rendered updates to the history file.
 pub struct UpdateRecorder {
     path: PathBuf,
@@ -75,6 +78,8 @@ pub struct UpdateRecorder {
     /// When the contracts this node created were created, by contract id (the ledger time of the request that made them): the update that
     /// creates them is recorded at that time, as the protocol's contracts carry it.
     created_at: Mutex<HashMap<String, i64>>,
+    /// Insertion order for bounded fallback eviction when `created_at` exceeds [`MAX_RECORDER_CREATED_AT`].
+    created_at_order: Mutex<std::collections::VecDeque<String>>,
     /// One-shot protocol effective time for a non-creating exercise whose commit was just approved.
     pending_effective: Mutex<Option<i64>>,
     /// The record time of the last update written: record times strictly increase so the history keeps the commit order.
@@ -92,8 +97,46 @@ impl UpdateRecorder {
     /// Remembers when a contract of this node was created (see `created_at`).
     pub fn note_created_at(&self, contract_id: &str, micros: i64) {
         if let Ok(mut m) = self.created_at.lock() {
+            let is_new = !m.contains_key(contract_id);
             m.insert(contract_id.to_string(), micros);
+            if let Ok(mut order) = self.created_at_order.lock() {
+                if is_new {
+                    order.push_back(contract_id.to_string());
+                }
+                while m.len() > MAX_RECORDER_CREATED_AT {
+                    let Some(oldest) = order.pop_front() else {
+                        break;
+                    };
+                    m.remove(&oldest);
+                }
+            }
         }
+    }
+
+    /// Evicts pruned/archived contract creation timestamps from `created_at` (`RT-029`).
+    pub fn forget_created_at(&self, contract_ids: &[String]) {
+        if contract_ids.is_empty() {
+            return;
+        }
+        if let Ok(mut m) = self.created_at.lock() {
+            for cid in contract_ids {
+                m.remove(cid);
+            }
+            let target_cap = m.len().saturating_mul(2).max(64);
+            if m.capacity() > target_cap {
+                m.shrink_to(target_cap);
+            }
+            if let Ok(mut order) = self.created_at_order.lock() {
+                if order.len() > m.len().saturating_mul(2).max(256) {
+                    order.retain(|cid| m.contains_key(cid));
+                }
+            }
+        }
+    }
+
+    /// Returns the number of cached contract creation timestamps (`RT-029` observability/tests).
+    pub fn created_at_len(&self) -> usize {
+        self.created_at.lock().map(|m| m.len()).unwrap_or(0)
     }
 
     /// Sets the protocol effective time (microseconds) for the immediately following recorded update.
@@ -132,6 +175,7 @@ impl UpdateRecorder {
             synchronizer_id: synchronizer_id.to_string(),
             migration_id,
             created_at: Mutex::new(HashMap::new()),
+            created_at_order: Mutex::new(std::collections::VecDeque::new()),
             pending_effective: Mutex::new(None),
             last_micros: Mutex::new(0),
         }

@@ -32,6 +32,10 @@ const STRICTER_THAN_JVM: &[(&str, &str)] = &[
         "a01-big-entry",
         "a 300 MiB entry; the JVM accepts it, the Rust loader keeps a 256 MiB per-entry ceiling (MAX_ENTRY_BYTES) against decompression bombs",
     ),
+    (
+        "a01-many-entries",
+        "a 20,036-entry archive; the JVM accepts it, the Rust loader enforces MAX_ZIP_ENTRIES (4096, RT-003) against ZIP entry-count DoS",
+    ),
 ];
 
 /// Cases where the Rust loader accepts what the JVM rejects (`lf_archive::typecheck`, U-11, completed in S-LF-016). The six

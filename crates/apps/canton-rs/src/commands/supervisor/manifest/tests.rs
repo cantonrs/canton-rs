@@ -201,7 +201,7 @@ fn generated_init_templates_parse_cleanly() {
                     .filter(|s| s.role == NodeRole::Sequencer)
                     .collect();
                 assert_eq!(bft_seqs.len(), 4);
-                assert_eq!(bft_seqs[0].argv[1], "run-bft");
+                assert_eq!(&bft_seqs[0].argv[..3], ["node", "sequencer", "run-bft"]);
                 assert_eq!(bft_seqs[0].bft_peer_count, Some(4));
             }
             InitTemplate::MultiDomain => {
@@ -514,4 +514,60 @@ fn lexical_path_normalization_removes_duplicated_dot_slash() {
         "daemon config summary must not contain duplicated ././ paths:\n{summary}"
     );
     assert_eq!(spec.state_dir, PathBuf::from("canton-rs-state"));
+}
+
+#[test]
+fn d1_rewrite_and_resolve_manifest_dar_paths_preserves_env_vars_and_comments() {
+    let dir = std::env::temp_dir().join(format!(
+        "crs-d1-manifest-rewrite-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("subdars")).expect("mkdir");
+    let dar_a = dir.join("sample-contract.dar");
+    let dar_b = dir.join("subdars/extra.dar");
+    std::fs::write(&dar_a, EMBEDDED_SAMPLE_DAR).expect("write dar a");
+    std::fs::write(&dar_b, EMBEDDED_SAMPLE_DAR).expect("write dar b");
+    let manifest_path = dir.join("canton-daemon.yaml");
+
+    let raw = r#"# keep comment
+name: ${STACK_NAME:-dev}
+services:
+  p1:
+    role: participant
+    dars: ["./sample-contract.dar", "${DYNAMIC_DAR}"] # inline comment
+  p2:
+    role: participant
+    dars:
+      - ./subdars/extra.dar # block comment
+  s1:
+    role: splice
+    dar_dir: ./subdars
+"#;
+    let resolved = resolve_manifest_dars_for_state_dir(raw, &manifest_path);
+    let canon_a = std::fs::canonicalize(&dar_a).expect("canon a");
+    let canon_b = std::fs::canonicalize(&dar_b).expect("canon b");
+    let canon_dir = std::fs::canonicalize(dir.join("subdars")).expect("canon dir");
+
+    assert!(resolved.contains("# keep comment"), "{resolved}");
+    assert!(resolved.contains("${STACK_NAME:-dev}"), "{resolved}");
+    assert!(resolved.contains("${DYNAMIC_DAR}"), "{resolved}");
+    assert!(resolved.contains("# inline comment"), "{resolved}");
+    assert!(resolved.contains("# block comment"), "{resolved}");
+    assert!(
+        resolved.contains(&canon_a.display().to_string()),
+        "expected canonical dar_a path:\n{resolved}"
+    );
+    assert!(
+        resolved.contains(&canon_b.display().to_string()),
+        "expected canonical dar_b path:\n{resolved}"
+    );
+    assert!(
+        resolved.contains(&canon_dir.display().to_string()),
+        "expected canonical dar_dir path:\n{resolved}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

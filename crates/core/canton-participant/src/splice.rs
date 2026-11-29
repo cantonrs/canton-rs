@@ -165,6 +165,15 @@ pub enum AutomationJobState {
     },
 }
 
+/// Maximum retained governance proposals in [`SpliceServiceHost::proposals`] (`RT-029`).
+pub const MAX_SPLICE_PROPOSALS: usize = 4096;
+/// Maximum retained deduplication records in [`SpliceServiceHost::deduplication_store`] (`RT-029`).
+pub const MAX_SPLICE_DEDUP_ENTRIES: usize = 16_384;
+/// Maximum retained scan history items in [`SpliceServiceHost::scan_history`] (`RT-029`).
+pub const MAX_SPLICE_SCAN_HISTORY: usize = 16_384;
+/// Maximum retained automation job records in [`SpliceServiceHost::automation_jobs`] (`RT-029`).
+pub const MAX_SPLICE_AUTOMATION_JOBS: usize = 16_384;
+
 /// Native Splice Service Host combining SV, Validator, Wallet, and Scan roles.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpliceServiceHost {
@@ -289,6 +298,7 @@ impl SpliceServiceHost {
         }
 
         self.proposals.insert(id, proposal.clone());
+        self.evict_excess_proposals();
         Ok(proposal)
     }
 
@@ -439,8 +449,7 @@ impl SpliceServiceHost {
             package_id: pkg_id,
         };
         self.next_offset += 1;
-        self.deduplication_store.insert(dedup, record.clone());
-        self.scan_history.push(record.clone());
+        self.record_scan_transaction(dedup, record.clone());
         Ok(record)
     }
 
@@ -551,8 +560,7 @@ impl SpliceServiceHost {
             package_id: pkg_id,
         };
         self.next_offset += 1;
-        self.deduplication_store.insert(dedup, record.clone());
-        self.scan_history.push(record.clone());
+        self.record_scan_transaction(dedup, record.clone());
         Ok(record)
     }
 
@@ -602,7 +610,59 @@ impl SpliceServiceHost {
         };
 
         self.automation_jobs.insert(jid, state.clone());
+        self.evict_excess_automation_jobs();
         Ok(state)
+    }
+
+    fn evict_excess_proposals(&mut self) {
+        while self.proposals.len() > MAX_SPLICE_PROPOSALS {
+            let victim = self
+                .proposals
+                .iter()
+                .find(|(_, p)| p.executed)
+                .map(|(k, _)| k.clone())
+                .or_else(|| self.proposals.keys().next().cloned());
+            let Some(key) = victim else {
+                break;
+            };
+            self.proposals.remove(&key);
+        }
+    }
+
+    fn record_scan_transaction(&mut self, dedup: String, record: ScanTransactionRecord) {
+        self.deduplication_store.insert(dedup, record.clone());
+        if self.deduplication_store.len() > MAX_SPLICE_DEDUP_ENTRIES {
+            let excess = self.deduplication_store.len() - MAX_SPLICE_DEDUP_ENTRIES;
+            let mut by_offset: Vec<(u64, String)> = self
+                .deduplication_store
+                .iter()
+                .map(|(k, v)| (v.offset, k.clone()))
+                .collect();
+            by_offset.sort_by_key(|(off, _)| *off);
+            for (_, key) in by_offset.into_iter().take(excess) {
+                self.deduplication_store.remove(&key);
+            }
+        }
+        self.scan_history.push(record);
+        if self.scan_history.len() > MAX_SPLICE_SCAN_HISTORY {
+            let excess = self.scan_history.len() - MAX_SPLICE_SCAN_HISTORY;
+            self.scan_history.drain(0..excess);
+        }
+    }
+
+    fn evict_excess_automation_jobs(&mut self) {
+        while self.automation_jobs.len() > MAX_SPLICE_AUTOMATION_JOBS {
+            let victim = self
+                .automation_jobs
+                .iter()
+                .find(|(_, state)| matches!(state, AutomationJobState::Completed { .. }))
+                .map(|(k, _)| k.clone())
+                .or_else(|| self.automation_jobs.keys().next().cloned());
+            let Some(key) = victim else {
+                break;
+            };
+            self.automation_jobs.remove(&key);
+        }
     }
 
     /// Scan paginated transaction history query (AT-S07).
@@ -715,5 +775,46 @@ impl SpliceServiceHost {
             max_matching,
             total_responses: by_sv.len(),
         })
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+
+    #[test]
+    fn splice_host_caps_proposals_dedup_history_and_jobs() {
+        let ns = crate::topology::Namespace(crate::topology::Fingerprint("ns".to_string()));
+        let dso = PartyId::new("DSO", ns.clone());
+        let sv = PartyId::new("sv1", ns);
+        let mut host = SpliceServiceHost::new(dso, vec![sv.clone()]).expect("init host");
+
+        // Proposals cap (single SV executes immediately -> executed proposals evicted at cap).
+        for i in 0..(MAX_SPLICE_PROPOSALS + 10) {
+            host.create_governance_proposal(
+                format!("prop-{i:06}"),
+                sv.clone(),
+                GovernanceAction::UpdateAmuletPrice {
+                    price_usd_tenths: 100,
+                },
+            )
+            .expect("create proposal");
+        }
+        assert!(host.proposals.len() <= MAX_SPLICE_PROPOSALS);
+
+        // Scan history & deduplication store caps.
+        for i in 0..(MAX_SPLICE_SCAN_HISTORY + 10) {
+            host.wallet_tap(format!("tap-{i:06}"), sv.clone(), 10)
+                .expect("tap");
+        }
+        assert_eq!(host.scan_history.len(), MAX_SPLICE_SCAN_HISTORY);
+        assert!(host.deduplication_store.len() <= MAX_SPLICE_DEDUP_ENTRIES);
+
+        // Automation jobs cap.
+        for i in 0..(MAX_SPLICE_AUTOMATION_JOBS + 10) {
+            host.run_reward_collection_job(format!("job-{i:06}"), sv.clone(), 1, false)
+                .expect("job");
+        }
+        assert!(host.automation_jobs.len() <= MAX_SPLICE_AUTOMATION_JOBS);
     }
 }

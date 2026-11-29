@@ -434,6 +434,7 @@ pub(super) fn append_resolved_services(
                         .root_state_dir
                         .join(format!("bft-{eff_sync}-genesis.tx"));
                     argv.extend([
+                        "node".into(),
                         "sequencer".into(),
                         "run-bft".into(),
                         "--name".into(),
@@ -469,6 +470,7 @@ pub(super) fn append_resolved_services(
                     }
                 } else {
                     argv.extend([
+                        "node".into(),
                         "sequencer".into(),
                         "run".into(),
                         "--bind".into(),
@@ -518,6 +520,7 @@ pub(super) fn append_resolved_services(
                     )
                 })?;
                 argv.extend([
+                    "node".into(),
                     "mediator".into(),
                     "run".into(),
                     "--bind".into(),
@@ -549,6 +552,7 @@ pub(super) fn append_resolved_services(
                 let http_port = ports.http_json.or(ports.public).unwrap_or(7575);
                 ports.http_json = Some(http_port);
                 argv.extend([
+                    "node".into(),
                     "json-api".into(),
                     "--host".into(),
                     eff_bind.to_string(),
@@ -707,6 +711,7 @@ pub(super) fn append_resolved_services(
                     .clone()
                     .unwrap_or_else(|| shared_scan_history.clone());
                 argv.extend([
+                    "splice".into(),
                     "scan".into(),
                     "serve".into(),
                     "--host".into(),
@@ -746,6 +751,7 @@ pub(super) fn append_resolved_services(
                 };
                 env.insert("CANTON_RS_PQS_PG_URL".into(), pg_url);
                 argv.extend([
+                    "db".into(),
                     "pqs".into(),
                     "sync".into(),
                     "--json-api-url".into(),

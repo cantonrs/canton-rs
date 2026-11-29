@@ -109,6 +109,7 @@ pub struct Applied {
 /// A transaction is judged in the node's order: its serial (exactly the next one after the transaction in force for its unique key,
 /// a REMOVE included), the mapping's own checks, then its authorization: the namespaces and keys [`super::required_auth`] names, each
 /// namespace through its own authorization graph and only by keys whose delegation may sign the mapping's code.
+#[derive(Clone)]
 pub struct Tracker {
     pub(super) me_uid: String,
     pub(super) auth: Authorizations,
@@ -142,6 +143,29 @@ pub struct Tracker {
     /// The `SequencerSynchronizerState` in force, if any.
     pub(super) sequencer_group: Option<SequencerGroup>,
     pub(super) base: Learned,
+}
+
+/// Read-only snapshot of a party's in-force `PartyToParticipant` hosting on one synchronizer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartyHostingSnapshot {
+    /// Topology serial in force (`0` for an implicit participant admin party without an explicit mapping).
+    pub serial: u32,
+    /// Confirmation threshold (`>= 1`).
+    pub threshold: u32,
+    /// Hosting participants `(participant_uid, permission)` sorted deterministically by UID.
+    pub hosts: Vec<(String, i32)>,
+}
+
+/// Read-only snapshot of an unconverged (`Outcome::Waiting`) `PartyToParticipant` proposal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPartyProposal {
+    pub party: String,
+    pub serial: u32,
+    pub threshold: u32,
+    /// Proposed hosting participants `(participant_uid, permission)` sorted deterministically by UID.
+    pub hosts: Vec<(String, i32)>,
+    /// Key fingerprints whose verified signatures have already been observed on this proposal.
+    pub signed_by: BTreeSet<String>,
 }
 
 /// A mediator group as the synchronizer's `MediatorSynchronizerState` names it: the members are **uids** (`name::namespace`).
@@ -536,6 +560,134 @@ impl Tracker {
             return Some((1, vec![(party.to_string(), 1)]));
         }
         None
+    }
+
+    /// Local participant UID (`name::namespace`, without `PAR::` prefix) followed by this tracker.
+    pub fn me_uid(&self) -> &str {
+        &self.me_uid
+    }
+
+    /// Read-only snapshot of `party`'s in-force `PartyToParticipant` hosting (serial, threshold, deterministically sorted hosts).
+    pub fn party_hosting_snapshot(&self, party: &str) -> Option<PartyHostingSnapshot> {
+        if let Some((serial, hosts)) = self.parties.get(party) {
+            let mut sorted: Vec<(String, i32)> = hosts.clone();
+            sorted.sort();
+            return Some(PartyHostingSnapshot {
+                serial: *serial,
+                threshold: self.party_thresholds.get(party).copied().unwrap_or(1),
+                hosts: sorted,
+            });
+        }
+        if self.members.contains_key(&format!("PAR::{party}")) {
+            return Some(PartyHostingSnapshot {
+                serial: 0,
+                threshold: 1,
+                hosts: vec![(party.to_string(), 1)],
+            });
+        }
+        None
+    }
+
+    /// Read-only snapshot of all in-force `PartyToParticipant` hostings (including implicit participant admin parties),
+    /// keyed deterministically by party ID (`S-DIAG-004`).
+    pub fn all_party_hosting_snapshots(&self) -> BTreeMap<String, PartyHostingSnapshot> {
+        let mut out = BTreeMap::new();
+        for (party, (serial, hosts)) in &self.parties {
+            let mut sorted: Vec<(String, i32)> = hosts.clone();
+            sorted.sort();
+            out.insert(
+                party.clone(),
+                PartyHostingSnapshot {
+                    serial: *serial,
+                    threshold: self.party_thresholds.get(party).copied().unwrap_or(1),
+                    hosts: sorted,
+                },
+            );
+        }
+        for member in self.members.keys() {
+            if let Some(uid) = member.strip_prefix("PAR::") {
+                out.entry(uid.to_string())
+                    .or_insert_with(|| PartyHostingSnapshot {
+                        serial: 0,
+                        threshold: 1,
+                        hosts: vec![(uid.to_string(), 1)],
+                    });
+            }
+        }
+        out
+    }
+
+    /// Read-only view of unconverged (`Outcome::Waiting`) `PartyToParticipant` proposals for `party`,
+    /// sorted deterministically by `(serial, hosts)`.
+    pub fn pending_party_proposals(&self, party: &str) -> Vec<PendingPartyProposal> {
+        let mut out = Vec::new();
+        for (tx, sigs) in self.pending.values() {
+            if tx.operation == REMOVE {
+                continue;
+            }
+            if let Some(Mapping::PartyToParticipant(p)) =
+                tx.mapping.as_ref().and_then(|m| m.mapping.as_ref())
+            {
+                if p.party == party {
+                    let mut hosts: Vec<(String, i32)> = p
+                        .participants
+                        .iter()
+                        .map(|h| (h.participant_uid.clone(), h.permission))
+                        .collect();
+                    hosts.sort();
+                    out.push(PendingPartyProposal {
+                        party: p.party.clone(),
+                        serial: tx.serial,
+                        threshold: p.threshold.max(1),
+                        hosts,
+                        signed_by: sigs.keys().cloned().collect(),
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| (a.serial, &a.hosts).cmp(&(b.serial, &b.hosts)));
+        out
+    }
+
+    /// Read-only map of all unconverged (`Outcome::Waiting`) `PartyToParticipant` proposals, keyed by party ID.
+    pub fn all_pending_party_proposals(&self) -> BTreeMap<String, Vec<PendingPartyProposal>> {
+        let mut out: BTreeMap<String, Vec<PendingPartyProposal>> = BTreeMap::new();
+        for (tx, sigs) in self.pending.values() {
+            if tx.operation == REMOVE {
+                continue;
+            }
+            if let Some(Mapping::PartyToParticipant(p)) =
+                tx.mapping.as_ref().and_then(|m| m.mapping.as_ref())
+            {
+                let mut hosts: Vec<(String, i32)> = p
+                    .participants
+                    .iter()
+                    .map(|h| (h.participant_uid.clone(), h.permission))
+                    .collect();
+                hosts.sort();
+                out.entry(p.party.clone())
+                    .or_default()
+                    .push(PendingPartyProposal {
+                        party: p.party.clone(),
+                        serial: tx.serial,
+                        threshold: p.threshold.max(1),
+                        hosts,
+                        signed_by: sigs.keys().cloned().collect(),
+                    });
+            }
+        }
+        for proposals in out.values_mut() {
+            proposals.sort_by(|a, b| (a.serial, &a.hosts).cmp(&(b.serial, &b.hosts)));
+        }
+        out
+    }
+
+    /// Highest pending `PartyToParticipant` proposal serial for `party`, if any unconverged proposal exists.
+    pub fn pending_party_serial(&self, party: &str) -> Option<u32> {
+        self.pending_party_proposals(party)
+            .into_iter()
+            .map(|p| p.serial)
+            .max()
     }
 
     /// The physical synchronizer this state is of, when it was told (see [`Self::set_current_psid`]): what an upgrade announcement is

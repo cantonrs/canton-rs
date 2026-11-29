@@ -46,6 +46,21 @@ impl Env {
     pub fn get(&self, name: &str) -> Option<&Value> {
         self.iter().find(|(n, _)| *n == name).map(|(_, v)| v)
     }
+
+    /// Moves uniquely-owned bound values into `out` iteratively so `Value::drop` never
+    /// recurses across alternating `Closure`/`Env` chains (`RT-031`).
+    pub(crate) fn drain_unshared_into(&mut self, out: &mut Vec<Value>) {
+        let mut next = self.0.take();
+        while let Some(node) = next {
+            match std::sync::Arc::try_unwrap(node) {
+                Ok(mut node) => {
+                    next = node.next.0.take();
+                    out.push(node.value);
+                }
+                Err(_) => break,
+            }
+        }
+    }
 }
 
 pub struct EnvIter<'a>(Option<&'a EnvNode>);

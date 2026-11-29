@@ -205,19 +205,120 @@ pub(crate) fn exec_builtin_checked(builtin: i32, args: &[Value]) -> Result<Value
     }
 }
 
+/// Maximum byte length of a single `Value::Text` produced by string-constructing builtins (`RT-032`).
+pub const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum character count accepted by `EXPLODE_TEXT` / `TEXT_TO_CODE_POINTS` (`RT-032`).
+pub const MAX_EXPLODE_CHARS: usize = 1_048_576;
+
+/// Maximum extra step weight charged for a single builtin call (`5%` of `STEP_LIMIT`, `RT-032`).
+///
+/// [CANTON-NOTE: INVARIANT] Clamping per-call weight ensures a single valid or overflow-checked
+/// `BigNumeric` / text call still returns its JVM-matching result or `ArithmeticError` (never a
+/// spurious `StepLimit` on call #1), while loops of extreme-scale ops hit `STEP_LIMIT` within ~20 calls.
+const MAX_SINGLE_BUILTIN_EXTRA_STEPS: u64 = 250_000;
+
+/// Additional CEK step weight charged for non-O(1) builtins (`BigNumeric`, large text ops, `RT-032`).
+pub(crate) fn builtin_extra_steps(builtin: i32, args: &[Value]) -> u32 {
+    let extra: u64 = match builtin {
+        ADD_BIGNUMERIC | SUB_BIGNUMERIC => match args {
+            [Value::BigNumeric(x), Value::BigNumeric(y)] => {
+                let scale_diff = x.scale().abs_diff(y.scale());
+                let max_prec = x.precision().max(y.precision()).max(0) as u64;
+                scale_diff.saturating_add(max_prec).saturating_mul(2)
+            }
+            _ => 0,
+        },
+        MUL_BIGNUMERIC => match args {
+            [Value::BigNumeric(x), Value::BigNumeric(y)] => {
+                let px = x.precision().max(0) as u64;
+                let py = y.precision().max(0) as u64;
+                px.saturating_mul(py)
+                    .saturating_div(64)
+                    .max(px.saturating_add(py).saturating_mul(2))
+            }
+            _ => 0,
+        },
+        DIV_BIGNUMERIC => match args {
+            [Value::Int64(scale), _, Value::BigNumeric(x), Value::BigNumeric(y)] => {
+                let target_diff = scale.abs_diff(x.scale());
+                let y_scale = y.scale().unsigned_abs();
+                let prec =
+                    (x.precision().max(0) as u64).saturating_add(y.precision().max(0) as u64);
+                target_diff
+                    .saturating_add(y_scale)
+                    .saturating_add(prec)
+                    .saturating_mul(4)
+            }
+            _ => 0,
+        },
+        BIGNUMERIC_TO_TEXT | BIGNUMERIC_TO_NUMERIC => match args {
+            [Value::BigNumeric(x)] | [_, Value::BigNumeric(x)] => {
+                (x.precision().max(0) as u64) / 16
+            }
+            _ => 0,
+        },
+        APPEND_TEXT => match args {
+            [Value::Text(left), Value::Text(right)] => {
+                (left.len().saturating_add(right.len()) as u64) / 64
+            }
+            _ => 0,
+        },
+        EXPLODE_TEXT | TEXT_TO_CODE_POINTS => match args {
+            [Value::Text(s)] => (s.len() as u64) / 16,
+            _ => 0,
+        },
+        IMPLODE_TEXT => match args {
+            [Value::List(items)] => {
+                let total: usize = items
+                    .iter()
+                    .map(|v| match v {
+                        Value::Text(s) => s.len(),
+                        _ => 0,
+                    })
+                    .fold(0usize, usize::saturating_add);
+                (total as u64) / 64
+            }
+            _ => 0,
+        },
+        CODE_POINTS_TO_TEXT => match args {
+            [Value::List(items)] => (items.len() as u64) / 64,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    u32::try_from(extra.min(MAX_SINGLE_BUILTIN_EXTRA_STEPS)).unwrap_or(u32::MAX)
+}
+
 /// Whether a value holds a Text with a NUL character anywhere (a contract payload, a choice argument or result).
+///
+/// [CANTON-NOTE: DEFENSIVE] RT-031: Uses an explicit heap work stack instead of native Rust
+/// recursion so deeply nested values (`100,000+` levels) never overflow the thread stack.
 pub fn value_contains_nul(value: &Value) -> bool {
-    match value {
-        Value::Text(t) => t.contains('\0'),
-        Value::List(items) => items.iter().any(value_contains_nul),
-        Value::Optional(Some(inner)) => value_contains_nul(inner),
-        Value::Record { fields, .. } => fields.iter().any(|(_, v)| value_contains_nul(v)),
-        Value::Variant { value, .. } => value_contains_nul(value),
-        Value::Map(entries) => entries
-            .iter()
-            .any(|(k, v)| value_contains_nul(k) || value_contains_nul(v)),
-        _ => false,
+    let mut stack = vec![value];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Text(t) => {
+                if t.contains('\0') {
+                    return true;
+                }
+            }
+            Value::List(items) => stack.extend(items.iter()),
+            Value::Optional(Some(inner))
+            | Value::Variant { value: inner, .. }
+            | Value::AnyException { payload: inner, .. }
+            | Value::Any { payload: inner, .. }
+            | Value::Iface { payload: inner, .. } => stack.push(inner),
+            Value::Record { fields, .. } | Value::Struct(fields) => {
+                stack.extend(fields.iter().map(|(_, v)| v));
+            }
+            Value::Map(entries) => {
+                stack.extend(entries.iter().flat_map(|(k, v)| [k, v]));
+            }
+            _ => {}
+        }
     }
+    false
 }
 
 /// Speedy `litToText` for the argument kinds the arithmetic builtins take.
@@ -516,22 +617,54 @@ pub(crate) fn exec_builtin(builtin: i32, args: &[Value]) -> Result<Value, EvalEr
             _ => Err(EvalError::unsupported()),
         },
         EXPLODE_TEXT => match args {
-            [Value::Text(s)] => Ok(Value::List(
-                s.chars().map(|c| Value::Text(c.to_string())).collect(),
-            )),
+            [Value::Text(s)] => {
+                let char_count = s.chars().count();
+                if char_count > MAX_EXPLODE_CHARS {
+                    return Err(EvalError::Host(format!(
+                        "EXPLODE_TEXT length {char_count} exceeds maximum {MAX_EXPLODE_CHARS} characters"
+                    )));
+                }
+                Ok(Value::List(
+                    s.chars().map(|c| Value::Text(c.to_string())).collect(),
+                ))
+            }
             _ => Err(EvalError::unsupported()),
         },
         APPEND_TEXT => match args {
-            [Value::Text(left), Value::Text(right)] => Ok(Value::Text(format!("{left}{right}"))),
+            [Value::Text(left), Value::Text(right)] => {
+                let total = left.len().saturating_add(right.len());
+                if total > MAX_TEXT_BYTES {
+                    return Err(EvalError::Host(format!(
+                        "APPEND_TEXT output length {total} exceeds maximum {MAX_TEXT_BYTES} bytes"
+                    )));
+                }
+                let mut out = String::with_capacity(total);
+                out.push_str(left);
+                out.push_str(right);
+                Ok(Value::Text(out))
+            }
             _ => Err(EvalError::unsupported()),
         },
         IMPLODE_TEXT => match args {
             [Value::List(items)] => {
-                let mut out = String::new();
+                let mut total = 0usize;
                 for item in items {
                     match item {
-                        Value::Text(s) => out.push_str(s),
+                        Value::Text(s) => {
+                            total = total.saturating_add(s.len());
+                            if total > MAX_TEXT_BYTES {
+                                return Err(EvalError::Host(format!(
+                                    "IMPLODE_TEXT output length {total} exceeds maximum {MAX_TEXT_BYTES} bytes"
+                                )));
+                            }
+                        }
                         _ => return Err(EvalError::unsupported()),
+                    }
+                }
+                let mut out = String::with_capacity(total);
+                for item in items {
+                    if let Value::Text(s) = item {
+                        out.push_str(s);
                     }
                 }
                 Ok(Value::Text(out))
@@ -539,13 +672,27 @@ pub(crate) fn exec_builtin(builtin: i32, args: &[Value]) -> Result<Value, EvalEr
             _ => Err(EvalError::unsupported()),
         },
         TEXT_TO_CODE_POINTS => match args {
-            [Value::Text(s)] => Ok(Value::List(
-                s.chars().map(|c| Value::Int64(c as u32 as i64)).collect(),
-            )),
+            [Value::Text(s)] => {
+                let char_count = s.chars().count();
+                if char_count > MAX_EXPLODE_CHARS {
+                    return Err(EvalError::Host(format!(
+                        "TEXT_TO_CODE_POINTS length {char_count} exceeds maximum {MAX_EXPLODE_CHARS} characters"
+                    )));
+                }
+                Ok(Value::List(
+                    s.chars().map(|c| Value::Int64(c as u32 as i64)).collect(),
+                ))
+            }
             _ => Err(EvalError::unsupported()),
         },
         CODE_POINTS_TO_TEXT => match args {
             [Value::List(items)] => {
+                if items.len() > MAX_TEXT_BYTES {
+                    return Err(EvalError::Host(format!(
+                        "CODE_POINTS_TO_TEXT length {} exceeds maximum {MAX_TEXT_BYTES} bytes",
+                        items.len()
+                    )));
+                }
                 let mut out = String::with_capacity(items.len());
                 for item in items {
                     match item {
@@ -561,6 +708,11 @@ pub(crate) fn exec_builtin(builtin: i32, args: &[Value]) -> Result<Value, EvalEr
                                         *cp as u64
                                     ))
                                 })?;
+                            if out.len().saturating_add(ch.len_utf8()) > MAX_TEXT_BYTES {
+                                return Err(EvalError::Host(format!(
+                                    "CODE_POINTS_TO_TEXT output length exceeds maximum {MAX_TEXT_BYTES} bytes"
+                                )));
+                            }
                             out.push(ch);
                         }
                         _ => return Err(EvalError::unsupported()),

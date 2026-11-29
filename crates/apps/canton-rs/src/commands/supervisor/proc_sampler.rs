@@ -1,6 +1,6 @@
 //! Lightweight OS process resource sampler (`OsProcSampler`) and host process scanner.
 //!
-//! [CANTON-NOTE: INVARIANT] Uses only `libc` kernel queries (macOS `proc_pidinfo` / `sysctl`) and
+//! [CANTON-NOTE: INVARIANT] Uses only `libc` kernel queries (macOS `proc_pidinfo` / `proc_pid_rusage` / `sysctl`) and
 //! Linux `/proc` file reads—zero external `ps` child spawns and zero new C dependencies.
 
 use std::collections::{BTreeMap, HashMap};
@@ -242,11 +242,15 @@ fn is_canton_rs_process(identity: &ProcIdentity) -> bool {
 }
 
 fn infer_role_hint(argv: &[String]) -> String {
-    let joined: Vec<&str> = argv.iter().skip(1).take(2).map(String::as_str).collect();
-    if joined.is_empty() {
-        "canton-rs".to_string()
-    } else {
-        joined.join(" ")
+    let sub: Vec<&str> = argv.iter().skip(1).take(3).map(String::as_str).collect();
+    match sub.as_slice() {
+        [] => "canton-rs".to_string(),
+        ["node" | "splice" | "db", role, action, ..] if !action.starts_with('-') => {
+            format!("{} {role} {action}", sub[0])
+        }
+        ["node" | "splice" | "db", role, ..] => format!("{} {role}", sub[0]),
+        [first, second, ..] if !second.starts_with('-') => format!("{first} {second}"),
+        [first, ..] => (*first).to_string(),
     }
 }
 
@@ -348,14 +352,39 @@ fn sample_raw_pid(pid: u32) -> Option<RawProcSample> {
     };
 
     let open_fds = macos_open_fds(pid as i32);
+    // [CANTON-NOTE: WHY] macOS `pti_resident_size` excludes compressed anonymous pages and causes
+    // apparent RSS drift in `daemon top` (`M-009`). Prefer `ri_phys_footprint` from
+    // `proc_pid_rusage(RUSAGE_INFO_V4)` and fall back to `pti_resident_size` if unavailable.
+    let rss_bytes = macos_phys_footprint(pid as libc::c_int).unwrap_or(task_info.pti_resident_size);
 
     Some(RawProcSample {
         cpu_ns,
-        rss_bytes: task_info.pti_resident_size,
+        rss_bytes,
         vms_bytes: task_info.pti_virtual_size,
         thread_count: u32::try_from(task_info.pti_threadnum).unwrap_or(0),
         open_fds,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn zeroed_rusage_info_v4() -> libc::rusage_info_v4 {
+    // SAFETY: `rusage_info_v4` is a plain-old-data C struct of fixed-width integers and arrays.
+    unsafe { std::mem::zeroed() }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_phys_footprint(pid: libc::c_int) -> Option<u64> {
+    let mut info = zeroed_rusage_info_v4();
+    // [CANTON-NOTE: WHY] Apple's `proc_pid_rusage` declares `buffer: *mut rusage_info_t`
+    // (`*mut *mut c_void`), but the kernel writes `rusage_info_v4` directly to the struct address.
+    let buf_ptr = (&mut info as *mut libc::rusage_info_v4).cast::<libc::rusage_info_t>();
+    // SAFETY: `info` is stack-allocated `rusage_info_v4` storage valid for `RUSAGE_INFO_V4`.
+    let ret = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, buf_ptr) };
+    if ret == 0 && info.ri_phys_footprint > 0 {
+        Some(info.ri_phys_footprint)
+    } else {
+        None
+    }
 }
 
 /// Upper bound on FD entries read per sample (8 MiB of `proc_fdinfo`).
@@ -711,6 +740,23 @@ mod tests {
             res.open_fds,
             files.len()
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_phys_footprint_samples_current_process_and_rejects_invalid_pid() {
+        let pid = std::process::id();
+        let fp = macos_phys_footprint(pid as libc::c_int)
+            .expect("proc_pid_rusage(RUSAGE_INFO_V4) must return non-zero ri_phys_footprint");
+        assert!(fp > 0, "expected non-zero ri_phys_footprint, got {fp}");
+
+        let sample = OsProcSampler::new().sample_pid(pid);
+        assert!(
+            sample.rss_bytes > 0,
+            "expected non-zero rss_bytes from physical footprint sampler"
+        );
+        // Negative control: invalid PID must cleanly return None so caller falls back without panic.
+        assert_eq!(macos_phys_footprint(-1), None);
     }
 
     #[test]

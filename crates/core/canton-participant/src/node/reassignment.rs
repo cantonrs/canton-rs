@@ -113,9 +113,6 @@ impl Node {
                 )
             })
             .unwrap_or_default();
-        if verdict == Verdict::Approved {
-            self.forget(contract_id_hex);
-        }
         let done = ReassignmentDone {
             verdict,
             request_id,
@@ -124,7 +121,11 @@ impl Node {
             instance,
         };
         if verdict == Verdict::Approved {
-            self.remember_unassignment(&done, target);
+            // [CANTON-NOTE: INVARIANT] Persist the pending unassignment before forgetting the
+            // source contract: if `forget` fails, restart `reconcile_contracts` recovers the
+            // archival from `ledger.journal` without losing the pending unassignment (U-67-R1-F5).
+            self.remember_unassignment(&done, target)?;
+            self.forget(contract_id_hex)?;
         }
         Ok(done)
     }
@@ -176,7 +177,7 @@ impl Node {
         let request_id = self.board.last_approved.lock().ok().and_then(|g| *g);
         if verdict == Verdict::Approved {
             let opened = open_instance(&self.runtime.engine, &unassigned.instance)?;
-            self.remember(stored_from(&opened, &unassigned.instance));
+            self.remember(stored_from(&opened, &unassigned.instance))?;
         }
         Ok(ReassignmentDone {
             verdict,

@@ -1,11 +1,13 @@
 //! Conformance of exercise and fetch views (`check_exercise_view*`, `check_fetch_view`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use canton_proto::com::digitalasset::canton::protocol::v30::{
     CommonMetadata, ContractAuthenticationData,
 };
+use canton_proto::com::digitalasset::canton::protocol::v31::view_participant_data::KeyResolutionWithMaintainers;
 use canton_proto::com::digitalasset::daml::lf::transaction::{FatContractInstance, Versioned};
+use canton_proto::com::digitalasset::daml::lf::value::Identifier;
 use lf_eval::Value;
 use prost::Message;
 
@@ -17,9 +19,9 @@ use crate::view_validation::HostsOf;
 
 use super::replay::{replay_contract, Replayed};
 use super::{
-    authenticate_created, check_resolved_keys_collecting, segments, stated_key,
-    stated_stakeholders, unversioned_fat, Conforming, Engine, EngineKey, ExhaustiveKeyQuery,
-    Nonconformance,
+    authenticate_created, check_resolved_keys_in_view, segments, stated_stakeholders,
+    unversioned_fat, Conforming, Engine, EngineKey, InputKeyMap, KeyAction, Nonconformance,
+    ResolvedKeyContext, ViewKeyTrace,
 };
 
 /// What the engine computes for an exercise view and the checks that follow from it.
@@ -31,8 +33,15 @@ pub struct ConformingExercise {
     pub consuming: bool,
     /// What the parties that witness the replayed nodes need vetted (see `view_vetting`).
     pub party_packages: crate::view_vetting::PartyPackages,
-    /// Exhaustive key queries (`contract_ids.len() < limit`) made during replay, checked against the participant's ACS (U-21).
-    pub exhaustive_keys: Vec<ExhaustiveKeyQuery>,
+}
+
+/// Full output of replaying an exercise view (`check_exercise_view_with_events`).
+pub(crate) struct ExerciseReplayOutput {
+    pub conforming: ConformingExercise,
+    pub positions: Vec<Vec<usize>>,
+    pub informees: CoreInformees,
+    pub remote_events: Vec<crate::view_acs::RemoteEvent>,
+    pub key_trace: ViewKeyTrace,
 }
 
 /// Replays the exercise a view's root action describes.
@@ -95,7 +104,7 @@ pub fn check_exercise_view_with_topology(
     root_admin: Option<&str>,
     hosts_of: Option<&HostsOf<'_>>,
 ) -> Result<(ConformingExercise, Vec<Vec<usize>>, CoreInformees), Nonconformance> {
-    let (ce, pos, inf, _) = check_exercise_view_with_events(
+    let out = check_exercise_view_with_events(
         engine,
         view,
         subviews,
@@ -103,7 +112,7 @@ pub fn check_exercise_view_with_topology(
         root_admin,
         hosts_of,
     )?;
-    Ok((ce, pos, inf))
+    Ok((out.conforming, out.positions, out.informees))
 }
 
 /// Rewrites synthetic engine-assigned contract IDs inside a replayed `lf_eval::Value` to real Canton contract IDs (`S-DX-005`).
@@ -183,7 +192,50 @@ fn rewrite_value_contract_ids(
     }
 }
 
-/// Like [`check_exercise_view_with_topology`], also returning replayed pre-order [`crate::view_acs::RemoteEvent`]s for remote `LEDGER_EFFECTS` publication.
+/// Merges `resolved_keys` from `root_resolved` and all revealed `subviews` (including rolled-back subviews whose
+/// non-effectful `try` bodies still run during replay, `NextGenTransactionTreeFactory.scala:363-366,401-408`, FO-F3(e)).
+/// Contracts in `created_in_subtree` are stripped only when propagating child subviews up to the parent; `root_resolved`
+/// is preserved verbatim so any forbidden inclusion of a created contract in the root view fails closed.
+fn merge_resolved_keys(
+    root_resolved: &[KeyResolutionWithMaintainers],
+    subviews: &[&RevealedView],
+    created_in_subtree: &BTreeSet<String>,
+) -> Vec<KeyResolutionWithMaintainers> {
+    let mut merged = root_resolved.to_vec();
+    for sv in subviews {
+        for r in &sv.participant_data.resolved_keys {
+            let filtered_cids: Vec<String> = r
+                .contract_ids
+                .iter()
+                .filter(|cid| !created_in_subtree.contains(*cid))
+                .cloned()
+                .collect();
+            let hash = r.key.as_ref().map(|k| k.hash.as_slice());
+            match hash.and_then(|h| {
+                merged
+                    .iter_mut()
+                    .find(|e| e.key.as_ref().is_some_and(|k| k.hash.as_slice() == h))
+            }) {
+                Some(existing) => {
+                    for cid in filtered_cids {
+                        if !existing.contract_ids.contains(&cid) {
+                            existing.contract_ids.push(cid);
+                        }
+                    }
+                }
+                None => merged.push(KeyResolutionWithMaintainers {
+                    key: r.key.clone(),
+                    maintainers: r.maintainers.clone(),
+                    contract_ids: filtered_cids,
+                }),
+            }
+        }
+    }
+    merged
+}
+
+/// Like [`check_exercise_view_with_topology`], also returning replayed pre-order [`crate::view_acs::RemoteEvent`]s and
+/// [`ViewKeyTrace`] for remote `LEDGER_EFFECTS` publication and cross-view NUCK consistency checking.
 pub(crate) fn check_exercise_view_with_events(
     engine: &Engine,
     view: &RevealedView,
@@ -191,15 +243,7 @@ pub(crate) fn check_exercise_view_with_events(
     common_metadata: &CommonMetadata,
     root_admin: Option<&str>,
     hosts_of: Option<&HostsOf<'_>>,
-) -> Result<
-    (
-        ConformingExercise,
-        Vec<Vec<usize>>,
-        CoreInformees,
-        Vec<crate::view_acs::RemoteEvent>,
-    ),
-    Nonconformance,
-> {
+) -> Result<ExerciseReplayOutput, Nonconformance> {
     use canton_proto::com::digitalasset::canton::protocol::v31::action_description::Description;
     use lf_eval::engine::Contract;
     let malformed = |what: &str| Nonconformance::Malformed(what.to_string());
@@ -233,6 +277,57 @@ pub(crate) fn check_exercise_view_with_events(
     }
     let replayed = replay_contract(engine, &input.contract)?;
     authenticate_stored(&replayed)?;
+    let types = lf_eval::typed_json::Types::new(&engine.world);
+    let pkg_name_of = |package_id: &str| -> Result<String, Nonconformance> {
+        types.package_name(package_id).map_err(|_| {
+            Nonconformance::Malformed(format!("package {package_id} has no package_name metadata"))
+        })
+    };
+    // [CANTON-NOTE: SEMANTICS] `ViewParticipantData.scala:284-295`, `NextGenTransactionTreeFactory.scala:450-459`:
+    // an Exercise root action with `by_key == true` requires the exercised contract to carry a key and the
+    // view's `resolved_keys` to resolve that key with `exercise.input_contract_id` observed first.
+    let root_by_key_lookup = if exercise.by_key {
+        let Some((key_val, _)) = &replayed.key else {
+            return Err(Nonconformance::KeyDiffers(
+                "Flag byKey set on an exercise of a contract without key".into(),
+            ));
+        };
+        let root_pkg_name = pkg_name_of(&replayed.package_id)?;
+        let wanted = key_val.to_lf_value().encode_to_vec();
+        let root_has_entry = view.participant_data.resolved_keys.iter().any(|r| {
+            let Some(gk) = r.key.as_ref() else {
+                return false;
+            };
+            let (Ok(id), Ok(versioned)) = (
+                Identifier::decode(gk.template_id.as_slice()),
+                Versioned::decode(gk.key.as_slice()),
+            ) else {
+                return false;
+            };
+            let tmpl = format!("{}:{}", id.module_name.join("."), id.name.join("."));
+            gk.package_name == root_pkg_name
+                && tmpl == replayed.template_id
+                && versioned.payload == wanted
+                && r.contract_ids.first().map(String::as_str)
+                    == Some(exercise.input_contract_id.as_str())
+        });
+        if !root_has_entry {
+            return Err(Nonconformance::KeyDiffers(format!(
+                "the view exercises {} by key without resolving that key to {}",
+                replayed.template_id, exercise.input_contract_id
+            )));
+        }
+        Some(lf_eval::engine::KeyLookup {
+            package_name: root_pkg_name,
+            template_id: replayed.template_id.clone(),
+            key: key_val.clone(),
+            contract_ids: vec![exercise.input_contract_id.clone()],
+            limit: 1,
+            missed_in_view: Vec::new(),
+        })
+    } else {
+        None
+    };
     // the action: the template of the contract (possibly upgraded/downgraded under the same package name), the choice, its argument, its controllers
     let (exec_pkg, exec_local) = exercise
         .template_id
@@ -244,7 +339,6 @@ pub(crate) fn check_exercise_view_with_events(
             exercise.template_id, replayed.package_id, replayed.template_id
         )));
     }
-    let types = lf_eval::typed_json::Types::new(&engine.world);
     let (package, exec_arg) = if exec_pkg == replayed.package_id {
         (replayed.package_id.clone(), replayed.arg.clone())
     } else {
@@ -463,14 +557,20 @@ pub(crate) fn check_exercise_view_with_events(
     // hold them too, each authentic like the exercised one (a contract the choice reads but the view does not list is a view that
     // does not describe what the engine does).
     let mut input_ids = vec![exercise.input_contract_id.clone()];
-    let engine_key = |r: &Replayed| {
-        r.key.as_ref().map(|(key, maintainers)| EngineKey {
-            template_id: r.template_id.clone(),
-            key: key.clone(),
-            maintainers: maintainers.iter().cloned().collect(),
-        })
+    let engine_key = |r: &Replayed| -> Result<Option<EngineKey>, Nonconformance> {
+        r.key
+            .as_ref()
+            .map(|(key, maintainers)| {
+                Ok(EngineKey {
+                    package_name: pkg_name_of(&r.package_id)?,
+                    template_id: r.template_id.clone(),
+                    key: key.clone(),
+                    maintainers: maintainers.iter().cloned().collect(),
+                })
+            })
+            .transpose()
     };
-    let mut allowed_keys: Vec<EngineKey> = engine_key(&replayed).into_iter().collect();
+    let mut allowed_keys: Vec<EngineKey> = engine_key(&replayed)?.into_iter().collect();
     let active_subviews: Vec<&RevealedView> = subviews
         .iter()
         .copied()
@@ -492,20 +592,48 @@ pub(crate) fn check_exercise_view_with_events(
             }
         }
     }
-    let mut known_inputs: std::collections::BTreeMap<String, Vec<u8>> =
-        std::collections::BTreeMap::new();
+    let mut known_inputs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut input_key_map: InputKeyMap = BTreeMap::new();
+    let mut cid_key_hash: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut key_maintainers: BTreeMap<Vec<u8>, BTreeSet<String>> = BTreeMap::new();
+    let record_contract_key =
+        |cid: &str,
+         r: &Replayed,
+         cid_key_hash: &mut BTreeMap<String, Vec<u8>>,
+         key_maintainers: &mut BTreeMap<Vec<u8>, BTreeSet<String>>| {
+            if let Some(k) = r.fci.contract_key_with_maintainers.as_ref() {
+                cid_key_hash.insert(cid.to_string(), k.hash.clone());
+                key_maintainers.insert(k.hash.clone(), k.maintainers.iter().cloned().collect());
+                Some((
+                    r.fci.package_name.clone(),
+                    r.template_id.clone(),
+                    k.hash.clone(),
+                ))
+            } else {
+                None
+            }
+        };
     known_inputs.insert(exercise.input_contract_id.clone(), input.contract.clone());
+    let root_key_info = record_contract_key(
+        &exercise.input_contract_id,
+        &replayed,
+        &mut cid_key_hash,
+        &mut key_maintainers,
+    );
+    input_key_map.insert(exercise.input_contract_id.clone(), root_key_info);
     for other in &data_inputs {
         let fetched = replay_contract(engine, &other.contract)?;
         authenticate_stored(&fetched)?;
-        allowed_keys.extend(engine_key(&fetched));
+        allowed_keys.extend(engine_key(&fetched)?);
         let id = hex::encode(&fetched.fci.contract_id);
         known_inputs
             .entry(id.clone())
             .or_insert_with(|| other.contract.clone());
+        let key_info = record_contract_key(&id, &fetched, &mut cid_key_hash, &mut key_maintainers);
         if created_in_subtree.contains(&id) || input_ids.contains(&id) {
             continue;
         }
+        input_key_map.insert(id.clone(), key_info);
         replay
             .import_contract(Contract {
                 contract_id: id.clone(),
@@ -526,15 +654,15 @@ pub(crate) fn check_exercise_view_with_events(
         replay.disclose(&id);
         input_ids.push(id);
     }
-    // [CANTON-NOTE: SEMANTICS] Key queries are answered from the key resolutions the view (and its revealed subviews) state, in their
-    // order, not from what the replay happens to hold: `ModelConformanceChecker` reinterprets with the view's resolved keys (U-21).
-    replay.resolve_keys_from_view(super::view_key_resolutions(
-        view.participant_data.resolved_keys.iter().chain(
-            active_subviews
-                .iter()
-                .flat_map(|sv| &sv.participant_data.resolved_keys),
-        ),
-    ));
+    // [CANTON-NOTE: SEMANTICS] Key queries are answered from the key resolutions the view (and all its revealed subviews,
+    // including rolled-back subviews) state, in their order, not from what the replay happens to hold: `ModelConformanceChecker`
+    // reinterprets with the view's resolved keys (U-21 / FO-F3(e)).
+    let merged_resolved = merge_resolved_keys(
+        &view.participant_data.resolved_keys,
+        subviews,
+        &created_in_subtree,
+    );
+    replay.resolve_keys_from_view(super::view_key_resolutions(merged_resolved.iter()));
     let actor_refs: Vec<&str> = exercise.actors.iter().map(String::as_str).collect();
     let replay_res = match exercise.interface_id.as_deref() {
         Some(iface_full) => {
@@ -587,6 +715,36 @@ pub(crate) fn check_exercise_view_with_events(
                 } if contract_id == &exercise.input_contract_id
             )
         });
+    // [CANTON-NOTE: SEMANTICS] `NextGenTransactionTreeFactory.scala:811-818,923-927`,
+    // `LfTransactionUtil.scala:36-41`, `RollbackContext.scala:33-35`: from PV35 onward rollbacks
+    // must be non-effectful (U-21-R3-F2 / U-65-R1-F3). Reject any rolled-back exercise view whose
+    // replay OR stated participant data has creations or consumptions (including non-root
+    // `core_inputs[i].consumed` or `created_in_subview_archived_in_core`), while permitting
+    // non-effectful rolled-back exercises.
+    let replay_is_effectful = consuming
+        || replayed_consumed_input
+        || replay.events().iter().any(|ev| {
+            matches!(
+                ev,
+                lf_eval::EngineEvent::Create { .. }
+                    | lf_eval::EngineEvent::Exercise {
+                        consuming: true,
+                        ..
+                    }
+            )
+        });
+    let view_has_effects = replay_is_effectful
+        || view.participant_data.core_inputs.iter().any(|i| i.consumed)
+        || !view.participant_data.created_core.is_empty()
+        || !view
+            .participant_data
+            .created_in_subview_archived_in_core
+            .is_empty();
+    if view.participant_data.rolled_back && view_has_effects {
+        return Err(Nonconformance::ActionDiffers(
+            "RolledBackEffect: an effectful exercise view cannot be rolled back".into(),
+        ));
+    }
     let subview_consumed_input = active_subviews.iter().any(|sv| {
         sv.participant_data.core_inputs.iter().any(|i| {
             i.consumed
@@ -660,7 +818,8 @@ pub(crate) fn check_exercise_view_with_events(
     for (contract_bytes, index, is_root) in created_entries {
         let listed = replay_contract(engine, contract_bytes)?;
         let real_cid = hex::encode(&listed.fci.contract_id);
-        created_keys.extend(engine_key(&listed));
+        created_keys.extend(engine_key(&listed)?);
+        let _ = record_contract_key(&real_cid, &listed, &mut cid_key_hash, &mut key_maintainers);
         if is_root {
             authenticate_created(&listed, &vpd_salt, index, view, common_metadata)?;
         }
@@ -734,29 +893,101 @@ pub(crate) fn check_exercise_view_with_events(
     }
     root_positions.sort_by_key(|(index, _)| *index);
     let positions: Vec<Vec<usize>> = root_positions.into_iter().map(|(_, path)| path).collect();
-    let mut merged_resolved = view.participant_data.resolved_keys.clone();
-    let mut seen_key_hashes: BTreeSet<Vec<u8>> = merged_resolved
-        .iter()
-        .filter_map(|r| r.key.as_ref().map(|k| k.hash.clone()))
-        .collect();
-    for sv in subviews {
-        for r in &sv.participant_data.resolved_keys {
-            let is_new = r
-                .key
-                .as_ref()
-                .is_none_or(|k| seen_key_hashes.insert(k.hash.clone()));
-            if is_new {
-                merged_resolved.push(r.clone());
+    let mut local_created_ids: BTreeSet<String> = created_in_subtree;
+    local_created_ids.extend(created_map.keys().cloned());
+    let mut all_lookups: Vec<lf_eval::engine::KeyLookup> =
+        Vec::with_capacity(replay.key_lookups().len() + usize::from(root_by_key_lookup.is_some()));
+    if let Some(root_lk) = root_by_key_lookup {
+        all_lookups.push(root_lk);
+    }
+    all_lookups.extend(replay.key_lookups().iter().cloned());
+    let resolved_maintainers = check_resolved_keys_in_view(
+        engine,
+        &merged_resolved,
+        &all_lookups,
+        &ResolvedKeyContext {
+            required: &created_keys,
+            allowed: &allowed_keys,
+            created_ids: &local_created_ids,
+            input_keys: Some(&input_key_map),
+        },
+    )?;
+    key_maintainers.extend(resolved_maintainers);
+    let rewrite_cid = |cid: &str| -> String {
+        created_map
+            .get(cid)
+            .map(|(real, _)| real.clone())
+            .unwrap_or_else(|| cid.to_string())
+    };
+    // [CANTON-NOTE: SEMANTICS] `NextGenInternalConsistencyChecker.scala:70-80`: build `ViewKeyTrace`
+    // from `replay.action_trace()` (not `replay.events()`) so non-effectful reads, fetches,
+    // non-consuming exercises, and key queries executed inside caught `try` bodies and rolled-back
+    // subviews stay in exact pre-order without polluting committed `events()` / `remote_events`.
+    let mut key_actions = Vec::new();
+    for (idx, action) in replay.action_trace().iter().enumerate() {
+        match action {
+            lf_eval::engine::TraceAction::Create { contract_id } => {
+                let real_cid = rewrite_cid(contract_id);
+                let key_hash = cid_key_hash.get(&real_cid).cloned();
+                key_actions.push(KeyAction::Create {
+                    contract_id: real_cid,
+                    key_hash,
+                });
+            }
+            lf_eval::engine::TraceAction::Fetch {
+                contract_id,
+                by_key,
+            } => {
+                let real_cid = rewrite_cid(contract_id);
+                let key_hash = cid_key_hash.get(&real_cid).cloned();
+                key_actions.push(KeyAction::Fetch {
+                    contract_id: real_cid,
+                    key_hash,
+                    by_key: *by_key,
+                });
+            }
+            lf_eval::engine::TraceAction::Exercise {
+                contract_id,
+                consuming,
+                by_key,
+            } => {
+                let real_cid = rewrite_cid(contract_id);
+                let key_hash = cid_key_hash.get(&real_cid).cloned();
+                key_actions.push(KeyAction::Exercise {
+                    contract_id: real_cid,
+                    key_hash,
+                    // [CANTON-NOTE: SEMANTICS] `replay.exercise_as` enters the root exercise by ID;
+                    // propagate the root action description's `exercise.by_key` (`ViewParticipantData.scala:284-295`).
+                    by_key: if idx == 0 { exercise.by_key } else { *by_key },
+                    consuming: *consuming,
+                });
+            }
+            lf_eval::engine::TraceAction::QueryByKey {
+                package_id,
+                template_id,
+                key,
+                contract_ids,
+                exhaustive,
+            } => {
+                let key_hash = resolved_key_hash(
+                    &types,
+                    &merged_resolved,
+                    package_id,
+                    template_id,
+                    key.as_ref(),
+                )?;
+                key_actions.push(KeyAction::QueryByKey {
+                    key_hash,
+                    result: contract_ids.iter().map(|cid| rewrite_cid(cid)).collect(),
+                    exhaustive: *exhaustive,
+                });
             }
         }
     }
-    let exhaustive_keys = check_resolved_keys_collecting(
-        engine,
-        &merged_resolved,
-        replay.key_lookups(),
-        &created_keys,
-        &allowed_keys,
-    )?;
+    let key_trace = ViewKeyTrace {
+        maintainers: key_maintainers,
+        actions: key_actions,
+    };
     let informees = replayed_core_informees(
         &replay,
         &InformeeContext {
@@ -846,19 +1077,19 @@ pub(crate) fn check_exercise_view_with_events(
             .collect()
     };
     let party_packages = crate::view_vetting::replayed_party_packages(&replay)?;
-    Ok((
-        ConformingExercise {
+    Ok(ExerciseReplayOutput {
+        conforming: ConformingExercise {
             contract_id: exercise.input_contract_id,
             template: replayed.template_id,
             choice: exercise.choice,
             consuming,
             party_packages,
-            exhaustive_keys,
         },
         positions,
         informees,
         remote_events,
-    ))
+        key_trace,
+    })
 }
 
 /// Checks a view whose root action **fetches** a contract (G8, U-33).
@@ -875,6 +1106,14 @@ pub fn check_fetch_view(
     engine: &Engine,
     view: &RevealedView,
 ) -> Result<Conforming, Nonconformance> {
+    check_fetch_view_with_trace(engine, view).map(|(c, _)| c)
+}
+
+/// Like [`check_fetch_view`], also returning the view's [`ViewKeyTrace`] for cross-view NUCK consistency checking.
+pub(crate) fn check_fetch_view_with_trace(
+    engine: &Engine,
+    view: &RevealedView,
+) -> Result<(Conforming, ViewKeyTrace), Nonconformance> {
     use canton_proto::com::digitalasset::canton::protocol::v31::action_description::Description;
     let Some(Description::Fetch(fetch)) = view
         .participant_data
@@ -888,6 +1127,10 @@ pub fn check_fetch_view(
     };
     if !view.participant_data.created_core.is_empty()
         || view.participant_data.core_inputs.iter().any(|i| i.consumed)
+        || !view
+            .participant_data
+            .created_in_subview_archived_in_core
+            .is_empty()
     {
         return Err(Nonconformance::ActionDiffers(
             "a fetch view creates or consumes a contract".into(),
@@ -915,9 +1158,12 @@ pub fn check_fetch_view(
         .map(|t| t.package_id.clone())
         .unwrap_or_default();
     let stated_template = fetch.template_id.clone();
-    if !stated_template.starts_with(&format!("{package}:")) {
+    let expected_template = format!("{package}:{}", replayed.template_id);
+    // [CANTON-NOTE: SEMANTICS] RT-034: Verify exact `package:Module:Entity` template equality on
+    // Fetch views rather than only checking the `{package}:` prefix.
+    if stated_template != expected_template {
         return Err(Nonconformance::ActionDiffers(format!(
-            "the fetch names the template {stated_template} but the contract is of package {package}"
+            "the fetch names the template {stated_template} but the contract is {expected_template}"
         )));
     }
     if !fetch
@@ -929,10 +1175,129 @@ pub fn check_fetch_view(
             "no actor of the fetch is a stakeholder of the contract".into(),
         ));
     }
-    Ok(Conforming {
-        contract_id: fetch.input_contract_id,
-        template: stated_template,
-    })
+    let mut key_trace = ViewKeyTrace::default();
+    let mut input_key_map = InputKeyMap::new();
+    let key_info = fci.contract_key_with_maintainers.as_ref().map(|k| {
+        key_trace
+            .maintainers
+            .insert(k.hash.clone(), k.maintainers.iter().cloned().collect());
+        (
+            fci.package_name.clone(),
+            replayed.template_id.clone(),
+            k.hash.clone(),
+        )
+    });
+    let key_hash = key_info.as_ref().map(|(_, _, h)| h.clone());
+    input_key_map.insert(fetch.input_contract_id.clone(), key_info);
+    // [CANTON-NOTE: SEMANTICS] `ViewParticipantData.scala:316-326`, `NextGenTransactionTreeFactory.scala:450-459`:
+    // a Fetch root action with `by_key == true` requires the fetched contract to have a key and the view's
+    // `resolved_keys` to contain the matching key resolution for `fetch.input_contract_id`; a by-ID fetch
+    // permits (but does not require) an empty-`contract_ids` entry for the contract's key.
+    let types = lf_eval::typed_json::Types::new(&engine.world);
+    let (lookups, allowed) = if fetch.by_key {
+        let Some((key_val, _)) = &replayed.key else {
+            return Err(Nonconformance::KeyDiffers(
+                "Flag byKey set on a fetch of a contract without key".into(),
+            ));
+        };
+        let package_name = types.package_name(&replayed.package_id).map_err(|_| {
+            Nonconformance::Malformed(format!(
+                "package {} has no package_name metadata",
+                replayed.package_id
+            ))
+        })?;
+        (
+            vec![lf_eval::engine::KeyLookup {
+                package_name,
+                template_id: replayed.template_id.clone(),
+                key: key_val.clone(),
+                contract_ids: vec![fetch.input_contract_id.clone()],
+                limit: 1,
+                missed_in_view: Vec::new(),
+            }],
+            Vec::new(),
+        )
+    } else {
+        let allowed = match &replayed.key {
+            Some((key_val, maintainers)) => {
+                let package_name = types.package_name(&replayed.package_id).map_err(|_| {
+                    Nonconformance::Malformed(format!(
+                        "package {} has no package_name metadata",
+                        replayed.package_id
+                    ))
+                })?;
+                vec![EngineKey {
+                    package_name,
+                    template_id: replayed.template_id.clone(),
+                    key: key_val.clone(),
+                    maintainers: maintainers.iter().cloned().collect(),
+                }]
+            }
+            None => Vec::new(),
+        };
+        (Vec::new(), allowed)
+    };
+    let empty_created = BTreeSet::new();
+    let resolved_maintainers = check_resolved_keys_in_view(
+        engine,
+        &view.participant_data.resolved_keys,
+        &lookups,
+        &ResolvedKeyContext {
+            required: &[],
+            allowed: &allowed,
+            created_ids: &empty_created,
+            input_keys: Some(&input_key_map),
+        },
+    )?;
+    key_trace.maintainers.extend(resolved_maintainers);
+    key_trace.actions.push(KeyAction::Fetch {
+        contract_id: fetch.input_contract_id.clone(),
+        key_hash,
+        by_key: fetch.by_key,
+    });
+    Ok((
+        Conforming {
+            contract_id: fetch.input_contract_id,
+            template: stated_template,
+        },
+        key_trace,
+    ))
+}
+
+/// Finds the authenticated `GlobalKey.hash` in `resolved` matching `(package_name(package_id), template_id, key)`.
+///
+/// [CANTON-NOTE: INVARIANT] Fails closed with `Nonconformance::KeyDiffers` instead of silently dropping a
+/// replayed `QueryByKey` from `ViewKeyTrace` if no matching resolved entry exists (U-65 / Small Finding #2).
+fn resolved_key_hash(
+    types: &lf_eval::typed_json::Types<'_>,
+    resolved: &[KeyResolutionWithMaintainers],
+    package_id: &str,
+    template_id: &str,
+    key: &Value,
+) -> Result<Vec<u8>, Nonconformance> {
+    let wanted = key.to_lf_value().encode_to_vec();
+    let expected_pkg_name = types.package_name(package_id).map_err(|_| {
+        Nonconformance::KeyDiffers(format!(
+            "replayed QueryByKey package {package_id} has no package_name metadata"
+        ))
+    })?;
+    resolved
+        .iter()
+        .find_map(|r| {
+            let gk = r.key.as_ref()?;
+            let id = Identifier::decode(gk.template_id.as_slice()).ok()?;
+            let versioned = Versioned::decode(gk.key.as_slice()).ok()?;
+            let tmpl = format!("{}:{}", id.module_name.join("."), id.name.join("."));
+            (gk.package_name == expected_pkg_name
+                && tmpl == template_id
+                && versioned.payload == wanted)
+                .then(|| gk.hash.clone())
+        })
+        .ok_or_else(|| {
+            Nonconformance::KeyDiffers(format!(
+                "replayed QueryByKey of {expected_pkg_name}:{template_id} has no matching resolved key entry"
+            ))
+        })
 }
 
 /// Checks that the id of a contract that was created *elsewhere* (an input contract of a view, or an imported one) is the unicum of
@@ -959,7 +1324,7 @@ pub(super) fn authenticate_stored(replayed: &Replayed) -> Result<(), Nonconforma
     let signatories: Vec<String> = replayed.signatories.iter().cloned().collect();
     let stakeholders: Vec<String> = replayed.stakeholders.iter().cloned().collect();
     let id = &replayed.fci.contract_id;
-    let stated_key = stated_key(&replayed.fci)?;
+    let stated_key = super::keys::verified_stated_key(&replayed.fci, replayed.key_hash)?;
     let derived = unicum(
         &salt,
         &UnicumInputs {
@@ -977,4 +1342,112 @@ pub(super) fn authenticate_stored(replayed: &Replayed) -> Result<(), Nonconforma
         return Err(Nonconformance::ContractIdDiffers);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract_id::{lf_contract_key_hash, HashValue};
+    use canton_proto::com::digitalasset::canton::protocol::v31::GlobalKey;
+
+    fn make_resolved_entry(
+        pkg_id: &str,
+        pkg_name: &str,
+        module: &str,
+        entity: &str,
+        key_val: &Value,
+        hash: Vec<u8>,
+    ) -> KeyResolutionWithMaintainers {
+        KeyResolutionWithMaintainers {
+            key: Some(GlobalKey {
+                template_id: Identifier {
+                    package_id: pkg_id.into(),
+                    module_name: vec![module.into()],
+                    name: vec![entity.into()],
+                }
+                .encode_to_vec(),
+                key: Versioned {
+                    version: "2".into(),
+                    payload: key_val.to_lf_value().encode_to_vec(),
+                }
+                .encode_to_vec(),
+                package_name: pkg_name.into(),
+                hash,
+            }),
+            maintainers: vec!["alice::1220aa".into()],
+            contract_ids: vec![],
+        }
+    }
+
+    /// Small Finding #2 + U-65: `resolved_key_hash` matches by `(package_name, template_id, key)`,
+    /// resolves across package upgrades sharing one `package_name`, and fails closed with `KeyDiffers`
+    /// when no matching entry exists (instead of silently dropping `QueryByKey` from `ViewKeyTrace`).
+    #[test]
+    fn resolved_key_hash_matches_package_name_upgrades_and_fails_closed() {
+        let base =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../contracts/fixtures");
+        let dar_v1 = base.join("sdx006-v1/target/sdx006-pkg.dar");
+        let dar_v2 = base.join("sdx006-v2/target/sdx006-pkg.dar");
+        let mut engine = Engine::load(&dar_v1).unwrap();
+        let pkg_v1 = engine.world.main_package_id().to_string();
+        let loaded_v2 = lf_archive::load_dar_file(&dar_v2).unwrap();
+        let pkg_v2 = loaded_v2.archive.main_package_id.clone();
+        engine.add_loaded_dar(&loaded_v2);
+        let types = lf_eval::typed_json::Types::new(&engine.world);
+
+        let key_val = Value::Record {
+            tycon: Some("DA.Types:Tuple2".into()),
+            fields: vec![
+                ("_1".into(), Value::Party("alice::1220aa".into())),
+                ("_2".into(), Value::Text("t1".into())),
+            ],
+        };
+        let hash_val = HashValue::Record {
+            module: vec!["DA".into(), "Types".into()],
+            name: vec!["Tuple2".into()],
+            fields: vec![
+                ("_1".into(), HashValue::Party("alice::1220aa".into())),
+                ("_2".into(), HashValue::Text("t1".into())),
+            ],
+        };
+        let hash_other =
+            lf_contract_key_hash("other-pkg", &["Main".into()], &["Vault".into()], &hash_val)
+                .to_vec();
+        let hash_real =
+            lf_contract_key_hash("sdx006-pkg", &["Main".into()], &["Vault".into()], &hash_val)
+                .to_vec();
+        assert_ne!(hash_other, hash_real);
+
+        // First entry has a different package_name with identical template_id + key; second is sdx006-pkg (v1).
+        let entries = vec![
+            make_resolved_entry(
+                "other-id",
+                "other-pkg",
+                "Main",
+                "Vault",
+                &key_val,
+                hash_other,
+            ),
+            make_resolved_entry(
+                &pkg_v1,
+                "sdx006-pkg",
+                "Main",
+                "Vault",
+                &key_val,
+                hash_real.clone(),
+            ),
+        ];
+
+        // Querying with upgraded pkg_v2 (same package_name "sdx006-pkg") resolves hash_real (not hash_other).
+        let got = resolved_key_hash(&types, &entries, &pkg_v2, "Main:Vault", &key_val).unwrap();
+        assert_eq!(got, hash_real);
+
+        // Missing matching package_name fails closed with KeyDiffers instead of returning None / dropping.
+        let err =
+            resolved_key_hash(&types, &entries[..1], &pkg_v2, "Main:Vault", &key_val).unwrap_err();
+        assert!(
+            matches!(err, Nonconformance::KeyDiffers(ref m) if m.contains("sdx006-pkg")),
+            "expected KeyDiffers mentioning sdx006-pkg, got {err:?}"
+        );
+    }
 }

@@ -1257,7 +1257,7 @@ fn test_generic_execution_unknown_choice_and_assertion_rejection() {
 }
 
 // =============================================================================
-// Step 1 (G3 잔여) Proof & Pinning Tests:
+// Step 1 (G3 residual) Proof & Pinning Tests:
 // Loaded DAR Request Lockout & Unloaded Fallback Pinning
 // =============================================================================
 

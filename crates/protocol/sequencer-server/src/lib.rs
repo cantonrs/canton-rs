@@ -57,6 +57,7 @@ pub mod rate_limit;
 pub mod sequencer_identity;
 pub mod sequencer_service;
 pub mod sequencing;
+pub mod status_http;
 pub(crate) mod submission;
 pub(crate) mod submission_validator;
 pub mod synchronizer_state;
@@ -598,7 +599,9 @@ impl SequencerConnectService for ConnectService {
         }
         // journaled before it takes effect: a member the journal does not know is not one a restart can bring back
         if let Some(journal) = &self.journal {
-            journal.write(&persistence::registration_line(&member, &transactions));
+            journal
+                .write(&persistence::registration_line(&member, &transactions))
+                .map_err(|e| Status::unavailable(format!("sequencer journal unavailable: {e}")))?;
         }
         crate::diag::diag_eprintln!("RPC registered {member}");
         self.registry.insert(registered);
@@ -909,144 +912,7 @@ pub async fn serve_seeded_with(
     Ok(())
 }
 
-/// Spawns a non-blocking HTTP `/livez`, `/readyz`, `/status`, and `/metrics` server for a sequencer.
-pub fn spawn_status_http(
-    address: std::net::SocketAddr,
-    config: SynchronizerConfig,
-    sequencer: sequencing::Sequencer,
-    peer_manager: Option<std::sync::Arc<bft_p2p::BftPeerManager>>,
-    bft_total_peers: usize,
-    shutdown: Option<std::sync::Arc<tokio::sync::Notify>>,
-) -> Result<(), String> {
-    use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let listener = std::net::TcpListener::bind(address)
-        .map_err(|e| format!("cannot bind sequencer metrics HTTP on {address}: {e}"))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("cannot configure sequencer metrics listener: {e}"))?;
-    let stop_flag = std::sync::Arc::new(AtomicBool::new(false));
-    if let Some(notify) = shutdown {
-        let stop_watch = std::sync::Arc::clone(&stop_flag);
-        tokio::spawn(async move {
-            notify.notified().await;
-            stop_watch.store(true, Ordering::SeqCst);
-        });
-    }
-    let physical = config.physical_synchronizer_id();
-    let sync_uid = config.synchronizer_uid();
-    let seq_uid = config.sequencer_uid();
-    let seq_name = config.sequencer_name;
-    std::thread::spawn(move || {
-        while !stop_flag.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    let mut buf = [0u8; 1024];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req.split_whitespace().nth(1).unwrap_or("/");
-                    let path = path.split('?').next().unwrap_or(path);
-                    let head_offset = sequencer.head_offset();
-                    let members = sequencer.connected_member_count();
-                    let bft_quorum = peer_manager.as_ref().map(|pm| {
-                        let connected = pm.authenticated_peers_count() as u32;
-                        let total = bft_total_peers.max(connected as usize) as u32;
-                        (connected, total)
-                    });
-                    let (status, ctype, body) = match path {
-                        "/_quiesce/pause" | "/_quiesce_pause" => {
-                            sequencer.set_quiesced(true);
-                            (
-                                "200 OK",
-                                "application/json",
-                                format!(
-                                    "{{\"quiesced\":true,\"in_flight\":{}}}",
-                                    sequencer.in_flight_submissions()
-                                ),
-                            )
-                        }
-                        "/_quiesce/resume" | "/_resume" => {
-                            sequencer.set_quiesced(false);
-                            (
-                                "200 OK",
-                                "application/json",
-                                format!(
-                                    "{{\"quiesced\":false,\"in_flight\":{}}}",
-                                    sequencer.in_flight_submissions()
-                                ),
-                            )
-                        }
-                        "/_quiesce" => (
-                            "200 OK",
-                            "application/json",
-                            format!(
-                                "{{\"quiesced\":{},\"in_flight\":{}}}",
-                                sequencer.is_quiesced(),
-                                sequencer.in_flight_submissions()
-                            ),
-                        ),
-                        "/livez" | "/readyz" => (
-                            "200 OK",
-                            "application/json",
-                            r#"{"status":"ok"}"#.to_string(),
-                        ),
-                        "/status" => {
-                            let bft_field = match bft_quorum {
-                                Some((c, t)) => format!("[{c},{t}]"),
-                                None => "null".to_string(),
-                            };
-                            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-                            (
-                                "200 OK",
-                                "application/json",
-                                format!(
-                                    "{{\"sequencer_uid\":\"{}\",\"synchronizer\":\"{}\",\"physical_synchronizer_id\":\"{}\",\"head_offset\":{head_offset},\"connected_members\":{members},\"bft_quorum_peers\":{bft_field}}}",
-                                    esc(&seq_uid),
-                                    esc(&sync_uid),
-                                    esc(&physical),
-                                ),
-                            )
-                        }
-                        "/metrics" => {
-                            let mut body = format!(
-                                "# HELP canton_rs_node_up Sequencer availability (1 = Serving)\n\
-                                 # TYPE canton_rs_node_up gauge\n\
-                                 canton_rs_node_up{{synchronizer=\"{sync_uid}\",role=\"sequencer\",node=\"{seq_name}\"}} 1\n\
-                                 # HELP canton_rs_sequencer_head_offset Sequencer current head offset\n\
-                                 # TYPE canton_rs_sequencer_head_offset gauge\n\
-                                 canton_rs_sequencer_head_offset{{synchronizer=\"{sync_uid}\",node=\"{seq_name}\"}} {head_offset}\n\
-                                 # HELP canton_rs_sequencer_connected_members Registered member count\n\
-                                 # TYPE canton_rs_sequencer_connected_members gauge\n\
-                                 canton_rs_sequencer_connected_members{{synchronizer=\"{sync_uid}\",node=\"{seq_name}\"}} {members}\n"
-                            );
-                            if let Some((connected, _)) = bft_quorum {
-                                body.push_str(&format!(
-                                    "# HELP canton_rs_bft_quorum_peers Active BFT consensus peers\n\
-                                     # TYPE canton_rs_bft_quorum_peers gauge\n\
-                                     canton_rs_bft_quorum_peers{{synchronizer=\"{sync_uid}\",node=\"{seq_name}\"}} {connected}\n"
-                                ));
-                            }
-                            ("200 OK", "text/plain; version=0.0.4; charset=utf-8", body)
-                        }
-                        _ => ("404 Not Found", "application/json", "{}".to_string()),
-                    };
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-    Ok(())
-}
+pub use status_http::spawn_status_http;
 
 /// Serves as `options` say.
 pub async fn serve_with(
@@ -1168,16 +1034,40 @@ async fn serve_service(
     bft: ServeBft,
 ) -> Result<(), tonic::transport::Error> {
     let health = Health::default();
-    if let Some(every) = bft.compact_every {
+    let (grace, force) = (
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+    );
+    // [CANTON-NOTE: INVARIANT] Always run periodic in-memory compaction (`forget_acknowledged`) even
+    // when `RUST_SEQUENCER_COMPACT_SECONDS` (`bft.compact_every`) is unset (`M-007`), while keeping
+    // disk journal rewrites gated on `bft.compact_every`.
+    {
         let sequencer = connect.sequencer();
+        let compact_interval = bft
+            .compact_every
+            .unwrap_or(sequencing::DEFAULT_IN_MEMORY_COMPACT_INTERVAL);
+        let compact_journal = bft.compact_every.is_some();
+        let compact_stop = std::sync::Arc::clone(&grace);
         tokio::spawn(async move {
-            let mut timer = tokio::time::interval(every);
+            let mut timer = tokio::time::interval(compact_interval);
             timer.tick().await;
             loop {
-                timer.tick().await;
-                if let Some((forgotten, before, after)) = sequencer.compact_running() {
-                    if after < before || forgotten > 0 {
-                        crate::diag::diag_eprintln!("COMPACTED running: {forgotten} event(s) forgotten, journal {before} -> {after} line(s)");
+                tokio::select! {
+                    _ = compact_stop.notified() => return,
+                    _ = timer.tick() => {}
+                }
+                if compact_journal {
+                    if let Some((forgotten, before, after)) = sequencer.compact_running() {
+                        if after < before || forgotten > 0 {
+                            crate::diag::diag_eprintln!("COMPACTED running: {forgotten} event(s) forgotten, journal {before} -> {after} line(s)");
+                        }
+                    }
+                } else {
+                    let forgotten = sequencer.forget_acknowledged();
+                    if forgotten > 0 {
+                        crate::diag::diag_eprintln!(
+                            "COMPACTED in-memory: {forgotten} event(s) forgotten"
+                        );
                     }
                 }
             }
@@ -1246,10 +1136,6 @@ async fn serve_service(
             }
         });
     }
-    let (grace, force) = (
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-    );
     if let Some(stop) = shutdown {
         let (health, grace, force) = (
             health.clone(),
@@ -1260,9 +1146,9 @@ async fn serve_service(
             stop.notified().await;
             health.set_not_serving();
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            grace.notify_one();
+            grace.notify_waiters();
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-            force.notify_one();
+            force.notify_waiters();
         });
     }
     // [CANTON-NOTE: SEMANTICS] The public API serves what members call (`SequencerNode`: the sequencer, authentication, connect, API-info

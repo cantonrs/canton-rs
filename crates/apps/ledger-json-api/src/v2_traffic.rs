@@ -21,18 +21,32 @@ pub struct TrafficState {
     pub events: Vec<i64>,
 }
 
-/// `GET /v2/traffic/accounts/{account-id}`.
-pub fn get_account(service: &ExecutionService, account_id: &str) -> HttpResponse {
+/// Read-only helper returning the signed balance of `account_id` in the local traffic store (`None` if not present).
+pub fn account_balance(service: &ExecutionService, account_id: &str) -> Option<i64> {
     if account_id.is_empty() {
-        return bad_body("Invalid value for: account-id".into());
+        return None;
     }
-    let balance = service
+    service
         .v2_state()
         .traffic
         .lock()
         .ok()
         .and_then(|t| t.accounts.get(account_id).copied())
-        .unwrap_or(0);
+}
+
+/// Read-only helper returning the non-negative available traffic balance for `account_id` (saturating negative balances to `0`).
+pub fn available_account_traffic(service: &ExecutionService, account_id: &str) -> u64 {
+    account_balance(service, account_id)
+        .and_then(|bal| u64::try_from(bal.max(0)).ok())
+        .unwrap_or(0)
+}
+
+/// `GET /v2/traffic/accounts/{account-id}`.
+pub fn get_account(service: &ExecutionService, account_id: &str) -> HttpResponse {
+    if account_id.is_empty() {
+        return bad_body("Invalid value for: account-id".into());
+    }
+    let balance = account_balance(service, account_id).unwrap_or(0);
     HttpResponse::json(200, &json!({ "accountId": account_id, "balance": balance }))
 }
 

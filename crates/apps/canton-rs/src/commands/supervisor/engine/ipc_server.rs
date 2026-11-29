@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use super::super::ipc::{
     DownProgressEvent, IpcRequest, IpcResponse, IpcStreamEvent, StartedNodeInfo,
@@ -23,7 +23,16 @@ use super::{EngineContext, ShutdownSignal};
 /// The most bytes read from one IPC connection (its request line and the end-of-stream wait of a subscription).
 const MAX_IPC_REQUEST_BYTES: u64 = 1 << 20;
 
-pub(super) async fn handle_ipc_client(ctx: Arc<EngineContext>, stream: tokio::net::UnixStream) {
+/// Drops the non-`Send` `watch::Ref` immediately so `tokio::select!` arms remain `Send`.
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&stop| stop).await;
+}
+
+pub(super) async fn handle_ipc_client(
+    ctx: Arc<EngineContext>,
+    stream: tokio::net::UnixStream,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let (reader, mut writer) = stream.into_split();
     // A request is one JSON line; the cap keeps a client from making the supervisor buffer without bound.
     let reader = tokio::io::AsyncReadExt::take(reader, MAX_IPC_REQUEST_BYTES);
@@ -361,34 +370,52 @@ pub(super) async fn handle_ipc_client(ctx: Arc<EngineContext>, stream: tokio::ne
             }
         }
         IpcRequest::SubscribeSnapshots { interval_ms } => {
-            let _ = write_json_line(
+            if write_json_line(
                 &mut writer,
                 &IpcStreamEvent::Snapshot {
                     data: ctx.build_snapshot(),
                 },
             )
-            .await;
+            .await
+            .is_err()
+            {
+                return;
+            }
             let mut rx = ctx.snapshot_tx.subscribe();
             let min_gap = Duration::from_millis(interval_ms.unwrap_or(1000).max(200));
             let mut last_sent = Instant::now();
+            // [CANTON-NOTE: DEFENSIVE] RT-026: select on client EOF and supervisor shutdown so
+            // disconnected snapshot subscribers exit immediately even with zero broadcasts.
             loop {
-                match rx.recv().await {
-                    Ok(snap) => {
-                        if last_sent.elapsed() >= min_gap {
-                            last_sent = Instant::now();
-                            if write_json_line(
-                                &mut writer,
-                                &IpcStreamEvent::Snapshot { data: snap },
-                            )
-                            .await
-                            .is_err()
-                            {
-                                break;
-                            }
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                    eof_res = lines.next_line() => {
+                        match eof_res {
+                            Ok(None) | Err(_) => break,
+                            Ok(Some(_)) => continue,
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    recv_res = rx.recv() => {
+                        match recv_res {
+                            Ok(snap) => {
+                                if last_sent.elapsed() >= min_gap {
+                                    last_sent = Instant::now();
+                                    if write_json_line(
+                                        &mut writer,
+                                        &IpcStreamEvent::Snapshot { data: snap },
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
                 }
             }
         }
@@ -420,39 +447,55 @@ pub(super) async fn handle_ipc_client(ctx: Arc<EngineContext>, stream: tokio::ne
                 }
             }
             let mut rx = ctx.log_hub.subscribe();
+            // [CANTON-NOTE: DEFENSIVE] RT-026: select on client EOF and supervisor shutdown so
+            // disconnected log subscribers exit immediately without leaking Tokio tasks.
             loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        if ev.level < level {
-                            continue;
-                        }
-                        if node.as_deref().is_some_and(|n| n != ev.node) {
-                            continue;
-                        }
-                        if write_json_line(
-                            &mut writer,
-                            &IpcStreamEvent::Log {
-                                ts: ev.ts_unix_ms,
-                                node: ev.node,
-                                level: ev.level,
-                                line: ev.line,
-                            },
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                    eof_res = lines.next_line() => {
+                        match eof_res {
+                            Ok(None) | Err(_) => break,
+                            Ok(Some(_)) => continue,
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    recv_res = rx.recv() => {
+                        match recv_res {
+                            Ok(ev) => {
+                                if ev.level < level {
+                                    continue;
+                                }
+                                if node.as_deref().is_some_and(|n| n != ev.node) {
+                                    continue;
+                                }
+                                if write_json_line(
+                                    &mut writer,
+                                    &IpcStreamEvent::Log {
+                                        ts: ev.ts_unix_ms,
+                                        node: ev.node,
+                                        level: ev.level,
+                                        line: ev.line,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
                 }
             }
         }
         IpcRequest::SubscribeXray { rate_limit_per_sec } => {
-            if let Some(cap) = rate_limit_per_sec {
-                ctx.wiretap.set_rate_limit(cap);
-            }
+            // [CANTON-NOTE: DEFENSIVE] RT-026: isolate `rate_limit_per_sec` per subscriber task
+            // instead of mutating the global `ctx.wiretap` rate limiter for all subscribers.
+            let local_cap = rate_limit_per_sec.filter(|&c| c > 0);
+            let mut window_start = Instant::now();
+            let mut sent_in_window = 0u32;
             let mut sub = ctx.wiretap.subscribe();
             backfill_recent_xray_from_nodes(&ctx).await;
             for existing in ctx.wiretap.recent(64) {
@@ -465,6 +508,8 @@ pub(super) async fn handle_ipc_client(ctx: Arc<EngineContext>, stream: tokio::ne
             }
             loop {
                 tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
                     eof_res = lines.next_line() => {
                         match eof_res {
                             Ok(None) | Err(_) => break,
@@ -474,6 +519,16 @@ pub(super) async fn handle_ipc_client(ctx: Arc<EngineContext>, stream: tokio::ne
                     recv_res = sub.receiver.recv() => {
                         match recv_res {
                             Ok(ev) => {
+                                if let Some(cap) = local_cap {
+                                    if window_start.elapsed() >= Duration::from_secs(1) {
+                                        window_start = Instant::now();
+                                        sent_in_window = 0;
+                                    }
+                                    if sent_in_window >= cap {
+                                        continue;
+                                    }
+                                    sent_in_window = sent_in_window.saturating_add(1);
+                                }
                                 if write_json_line(&mut writer, &IpcStreamEvent::Xray { data: ev })
                                     .await
                                     .is_err()

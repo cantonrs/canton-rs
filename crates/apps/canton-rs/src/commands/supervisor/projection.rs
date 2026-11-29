@@ -1,7 +1,7 @@
 //! Party-scoped ledger projection normalization (`norm`), structural tree diff, and `V-A2`
 //! witness invariant verification (`S-DX-005`).
 //!
-//! [CANTON-NOTE: SEMANTICS] Mirrors the formal normalization spec in `doc/devkit-feature-adoption/README.md`:
+//! [CANTON-NOTE: SEMANTICS] Mirrors the formal normalization spec in `doc/features/20261122-devkit-feature-adoption/README.md`:
 //! deletes implementation-volatile fields (`offset`, `updateId`, `recordTime`, `commandId`,
 //! `workflowId`, `synchronizerId`, `traceContext`, node numbers), α-renames contract IDs scenario-wide
 //! as `c0, c1, ...`, maps party fingerprints `<hint>::<fp>` to logical party names, preserves `packageId`
@@ -420,6 +420,137 @@ fn build_event_tree(
         attach_frame(&mut stack, &mut roots, finished);
     }
     Ok(roots)
+}
+
+/// Raw display event tree node preserving literal contract IDs, party IDs, and node IDs
+/// for local inspection UIs (`S-ECO-004`) while sharing [`build_event_tree`]'s hierarchy rules.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RawEventTreeNode {
+    pub node_id: u64,
+    pub last_descendant_node_id: u64,
+    pub kind: String,
+    pub contract_id: String,
+    pub template_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice_argument: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exercise_result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_argument: Option<Value>,
+    pub signatories: Vec<String>,
+    pub observers: Vec<String>,
+    pub acting_parties: Vec<String>,
+    pub witness_parties: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consuming: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<RawEventTreeNode>,
+}
+
+fn raw_party_list(body: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    if let Some(arr) = body.get(key).and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                set.insert(s.to_string());
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn attach_raw_frame(
+    stack: &mut [(u64, RawEventTreeNode)],
+    roots: &mut Vec<RawEventTreeNode>,
+    node: RawEventTreeNode,
+) {
+    if let Some((_, parent)) = stack.last_mut() {
+        parent.children.push(node);
+    } else {
+        roots.push(node);
+    }
+}
+
+/// Reconstructs the parent-child `Created`/`Exercised`/`Archived` event hierarchy using
+/// `nodeId` and `lastDescendantNodeId` without α-renaming contract IDs or party IDs (`S-ECO-004`).
+pub(crate) fn build_raw_event_tree(raw_events: &[Value]) -> Vec<RawEventTreeNode> {
+    let mut roots: Vec<RawEventTreeNode> = Vec::new();
+    let mut stack: Vec<(u64, RawEventTreeNode)> = Vec::new();
+    for ev in raw_events {
+        let Some(outer) = ev.as_object() else {
+            continue;
+        };
+        let (kind, body_val) = if let Some(b) = outer.get("CreatedEvent") {
+            ("Created", b)
+        } else if let Some(b) = outer.get("ExercisedEvent") {
+            ("Exercised", b)
+        } else if let Some(b) = outer.get("ArchivedEvent") {
+            ("Archived", b)
+        } else {
+            continue;
+        };
+        let Some(body) = body_val.as_object() else {
+            continue;
+        };
+        let node_id = parse_u64_field(body, "nodeId").unwrap_or(0);
+        let last_desc = parse_u64_field(body, "lastDescendantNodeId").unwrap_or(node_id);
+        let contract_id = body
+            .get("contractId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let template_id = canonical_identifier(body.get("templateId")).unwrap_or_default();
+        let interface_id = body
+            .get("interfaceId")
+            .filter(|v| !v.is_null())
+            .and_then(|v| canonical_identifier(Some(v)).ok())
+            .filter(|s| !s.is_empty());
+        let choice = body
+            .get("choice")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let node = RawEventTreeNode {
+            node_id,
+            last_descendant_node_id: last_desc,
+            kind: kind.to_string(),
+            contract_id,
+            template_id,
+            interface_id,
+            choice,
+            choice_argument: body.get("choiceArgument").cloned(),
+            exercise_result: body.get("exerciseResult").cloned(),
+            create_argument: body.get("createArgument").cloned(),
+            signatories: raw_party_list(body, "signatories"),
+            observers: raw_party_list(body, "observers"),
+            acting_parties: raw_party_list(body, "actingParties"),
+            witness_parties: raw_party_list(body, "witnessParties"),
+            consuming: body.get("consuming").and_then(Value::as_bool),
+            children: Vec::new(),
+        };
+        while let Some(&(parent_last_desc, _)) = stack.last() {
+            if node_id <= parent_last_desc {
+                break;
+            }
+            if let Some((_, finished)) = stack.pop() {
+                attach_raw_frame(&mut stack, &mut roots, finished);
+            }
+        }
+        if node.kind == "Exercised" && last_desc > node_id {
+            stack.push((last_desc, node));
+        } else {
+            attach_raw_frame(&mut stack, &mut roots, node);
+        }
+    }
+    while let Some((_, finished)) = stack.pop() {
+        attach_raw_frame(&mut stack, &mut roots, finished);
+    }
+    roots
 }
 
 /// Applies `norm` deterministically across a full [`ScenarioCapture`].

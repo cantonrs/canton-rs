@@ -15,6 +15,7 @@ pub mod log_rotate;
 pub mod manifest;
 pub mod metrics;
 pub mod observability;
+pub mod plan_gate;
 pub mod probe;
 pub mod proc_sampler;
 pub mod process;
@@ -27,6 +28,7 @@ pub mod snapshot;
 pub mod status;
 pub mod topology;
 pub mod tui;
+pub mod tx_explain;
 pub mod wiretap;
 
 use std::collections::BTreeMap;

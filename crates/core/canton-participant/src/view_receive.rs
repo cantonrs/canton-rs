@@ -51,11 +51,26 @@ pub struct DecryptedViews {
     pub physical_synchronizer_id: String,
 }
 
-/// Decrypts the content of an envelope that holds an `EncryptedMultipleViewsMessage`.
+/// Decrypts the content of an envelope that holds an `EncryptedMultipleViewsMessage`, bounding Zstd decompression by [`crate::sequencing_wire::MAX_DECOMPRESSED_BYTES`].
 pub fn decrypt_views(
     envelope_content: &[u8],
     encryption_fingerprint: &str,
     encryption_secret: &[u8; 32],
+) -> Result<DecryptedViews, ReceiveError> {
+    decrypt_views_within(
+        envelope_content,
+        encryption_fingerprint,
+        encryption_secret,
+        crate::sequencing_wire::MAX_DECOMPRESSED_BYTES,
+    )
+}
+
+/// Decrypts the content of an envelope that holds an `EncryptedMultipleViewsMessage`, bounding Zstd decompression by `max_request_size`.
+pub fn decrypt_views_within(
+    envelope_content: &[u8],
+    encryption_fingerprint: &str,
+    encryption_secret: &[u8; 32],
+    max_request_size: usize,
 ) -> Result<DecryptedViews, ReceiveError> {
     let (inner, _version) =
         unversioned(envelope_content).ok_or(ReceiveError::NotAnEncryptedViewMessage)?;
@@ -84,9 +99,9 @@ pub fn decrypt_views(
     let compressed = aes_gcm_decrypt(&randomness, &compressed_view_trees)
         .ok_or(ReceiveError::ViewsDoNotDecrypt)?;
     // [CANTON-NOTE: SEMANTICS] Bounded as Canton bounds it (`EncryptedViewMessage.decryptWithRandomness`: `MaxBytesToDecompress` of the
-    // synchronizer's `maxRequestSize`), with the envelope readers' fixed bound (`sequencing_wire::MAX_DECOMPRESSED_BYTES`).
-    let uncompressed =
-        crate::sequencing_wire::decompress(&compressed).ok_or(ReceiveError::NotDecompressible)?;
+    // synchronizer's dynamic `maxRequestSize`).
+    let uncompressed = crate::sequencing_wire::decompress_within(&compressed, max_request_size)
+        .map_err(|_| ReceiveError::NotDecompressible)?;
     let trees = canton_proto::depth::decode::<UncompressedViewTrees>(uncompressed.as_slice())
         .map_err(|e| ReceiveError::Malformed(format!("UncompressedViewTrees: {e}")))?;
     let view_trees = trees
@@ -149,9 +164,21 @@ fn salt_of(salt: Option<canton_proto::com::digitalasset::canton::crypto::v30::Sa
     salt.map(|s| s.salt).unwrap_or_default()
 }
 
+/// Maximum Merkle tree nesting depth permitted across `BlindableNode::Unblinded` chains (`RT-031`).
+pub const MAX_MERKLE_DEPTH: usize = 128;
+
+fn decode_bounded<M: Message + Default + prost::Name>(bytes: &[u8]) -> Result<M, ReceiveError> {
+    canton_proto::depth::decode::<M>(bytes).map_err(|e| ReceiveError::Malformed(e.to_string()))
+}
+
 /// The hash of a node as the tree states it (`None` for an absent node).
-fn node_hash(node: &BlindableNode, kind: Kind) -> Result<Vec<u8>, ReceiveError> {
+fn node_hash(node: &BlindableNode, kind: Kind, depth: usize) -> Result<Vec<u8>, ReceiveError> {
     let malformed = |what: &str| ReceiveError::Malformed(what.to_string());
+    if depth >= MAX_MERKLE_DEPTH {
+        return Err(malformed(&format!(
+            "merkle tree nesting exceeds maximum depth {MAX_MERKLE_DEPTH}"
+        )));
+    }
     match node
         .blinded_or_not
         .as_ref()
@@ -160,77 +187,58 @@ fn node_hash(node: &BlindableNode, kind: Kind) -> Result<Vec<u8>, ReceiveError> 
         BlindedOrNot::BlindedHash(hash) => Ok(hash.clone()),
         BlindedOrNot::Unblinded(bytes) => {
             let (data, _) = unversioned(bytes).ok_or_else(|| malformed("an unversioned node"))?;
-            let decode_err = |e: prost::DecodeError| ReceiveError::Malformed(e.to_string());
             Ok(match kind {
                 Kind::SubmitterMetadata => leaf_hash(
                     5,
-                    &salt_of(
-                        SubmitterMetadata::decode(data.as_slice())
-                            .map_err(decode_err)?
-                            .salt,
-                    ),
+                    &salt_of(decode_bounded::<SubmitterMetadata>(data.as_slice())?.salt),
                     bytes,
                 ),
                 Kind::CommonMetadata => leaf_hash(
                     6,
-                    &salt_of(
-                        CommonMetadata::decode(data.as_slice())
-                            .map_err(decode_err)?
-                            .salt,
-                    ),
+                    &salt_of(decode_bounded::<CommonMetadata>(data.as_slice())?.salt),
                     bytes,
                 ),
                 Kind::ParticipantMetadata => leaf_hash(
                     7,
-                    &salt_of(
-                        ParticipantMetadata::decode(data.as_slice())
-                            .map_err(decode_err)?
-                            .salt,
-                    ),
+                    &salt_of(decode_bounded::<ParticipantMetadata>(data.as_slice())?.salt),
                     bytes,
                 ),
                 Kind::ViewCommonData => leaf_hash(
                     8,
-                    &salt_of(
-                        ViewCommonData::decode(data.as_slice())
-                            .map_err(decode_err)?
-                            .salt,
-                    ),
+                    &salt_of(decode_bounded::<ViewCommonData>(data.as_slice())?.salt),
                     bytes,
                 ),
                 Kind::ViewParticipantData => leaf_hash(
                     9,
-                    &salt_of(
-                        ViewParticipantData::decode(data.as_slice())
-                            .map_err(decode_err)?
-                            .salt,
-                    ),
+                    &salt_of(decode_bounded::<ViewParticipantData>(data.as_slice())?.salt),
                     bytes,
                 ),
                 Kind::View => {
-                    let view = ViewNode::decode(data.as_slice()).map_err(decode_err)?;
+                    let view = decode_bounded::<ViewNode>(data.as_slice())?;
                     let mut children = vec![
                         node_hash(
                             view.view_common_data
                                 .as_ref()
                                 .ok_or_else(|| malformed("a view without common data"))?,
                             Kind::ViewCommonData,
+                            depth + 1,
                         )?,
                         node_hash(
                             view.view_participant_data
                                 .as_ref()
                                 .ok_or_else(|| malformed("a view without participant data"))?,
                             Kind::ViewParticipantData,
+                            depth + 1,
                         )?,
                     ];
-                    if let Some(h) = seq_hash(view.subviews.as_ref())? {
+                    if let Some(h) = seq_hash(view.subviews.as_ref(), depth + 1)? {
                         children.push(h);
                     }
                     let refs: Vec<&[u8]> = children.iter().map(Vec::as_slice).collect();
                     inner_hash(&refs)
                 }
                 Kind::SeqElement => {
-                    let e = MerkleSeqElement::decode(data.as_slice()).map_err(decode_err)?;
+                    let e = decode_bounded::<MerkleSeqElement>(data.as_slice())?;
                     let mut children = Vec::new();
                     for (child, k) in [
                         (e.first.as_ref(), Kind::SeqElement),
@@ -238,7 +246,7 @@ fn node_hash(node: &BlindableNode, kind: Kind) -> Result<Vec<u8>, ReceiveError> 
                         (e.data.as_ref(), Kind::View),
                     ] {
                         if let Some(c) = child {
-                            children.push(node_hash(c, k)?);
+                            children.push(node_hash(c, k, depth + 1)?);
                         }
                     }
                     let refs: Vec<&[u8]> = children.iter().map(Vec::as_slice).collect();
@@ -249,10 +257,10 @@ fn node_hash(node: &BlindableNode, kind: Kind) -> Result<Vec<u8>, ReceiveError> 
     }
 }
 
-fn seq_hash(seq: Option<&MerkleSeq>) -> Result<Option<Vec<u8>>, ReceiveError> {
+fn seq_hash(seq: Option<&MerkleSeq>, depth: usize) -> Result<Option<Vec<u8>>, ReceiveError> {
     match seq.and_then(|s| s.root_or_empty.as_ref()) {
         None => Ok(None),
-        Some(root) => node_hash(root, Kind::SeqElement).map(Some),
+        Some(root) => node_hash(root, Kind::SeqElement, depth).map(Some),
     }
 }
 
@@ -265,21 +273,24 @@ pub fn recompute_root_hash(tree: &GenTransactionTree) -> Result<Vec<u8>, Receive
                 .as_ref()
                 .ok_or_else(|| missing("submitter metadata"))?,
             Kind::SubmitterMetadata,
+            0,
         )?,
         node_hash(
             tree.common_metadata
                 .as_ref()
                 .ok_or_else(|| missing("common metadata"))?,
             Kind::CommonMetadata,
+            0,
         )?,
         node_hash(
             tree.participant_metadata
                 .as_ref()
                 .ok_or_else(|| missing("participant metadata"))?,
             Kind::ParticipantMetadata,
+            0,
         )?,
     ];
-    if let Some(h) = seq_hash(tree.root_views.as_ref())? {
+    if let Some(h) = seq_hash(tree.root_views.as_ref(), 0)? {
         children.push(h);
     }
     let refs: Vec<&[u8]> = children.iter().map(Vec::as_slice).collect();
@@ -306,10 +317,11 @@ pub fn revealed_views(tree: &GenTransactionTree) -> Result<Vec<RevealedView>, Re
     fn walk_seq(
         seq: Option<&MerkleSeq>,
         ancestors: &[Vec<bool>],
+        depth: usize,
         out: &mut Vec<RevealedView>,
     ) -> Result<(), ReceiveError> {
         if let Some(root) = seq.and_then(|s| s.root_or_empty.as_ref()) {
-            walk_element(root, &mut Vec::new(), ancestors, out)?;
+            walk_element(root, &mut Vec::new(), ancestors, depth, out)?;
         }
         Ok(())
     }
@@ -317,23 +329,28 @@ pub fn revealed_views(tree: &GenTransactionTree) -> Result<Vec<RevealedView>, Re
         node: &BlindableNode,
         path_from_root: &mut Vec<bool>,
         ancestors: &[Vec<bool>],
+        depth: usize,
         out: &mut Vec<RevealedView>,
     ) -> Result<(), ReceiveError> {
+        if depth >= MAX_MERKLE_DEPTH {
+            return Err(ReceiveError::Malformed(format!(
+                "merkle tree nesting exceeds maximum depth {MAX_MERKLE_DEPTH}"
+            )));
+        }
         let Some(BlindedOrNot::Unblinded(bytes)) = node.blinded_or_not.as_ref() else {
             return Ok(());
         };
         let (data, _) = unversioned(bytes)
             .ok_or_else(|| ReceiveError::Malformed("an unversioned sequence element".into()))?;
-        let e = MerkleSeqElement::decode(data.as_slice())
-            .map_err(|e| ReceiveError::Malformed(e.to_string()))?;
+        let e = decode_bounded::<MerkleSeqElement>(data.as_slice())?;
         if let Some(first) = &e.first {
             path_from_root.push(false);
-            walk_element(first, path_from_root, ancestors, out)?;
+            walk_element(first, path_from_root, ancestors, depth + 1, out)?;
             path_from_root.pop();
         }
         if let Some(second) = &e.second {
             path_from_root.push(true);
-            walk_element(second, path_from_root, ancestors, out)?;
+            walk_element(second, path_from_root, ancestors, depth + 1, out)?;
             path_from_root.pop();
         }
         let Some(view_node) = e.data.as_ref() else {
@@ -344,8 +361,7 @@ pub fn revealed_views(tree: &GenTransactionTree) -> Result<Vec<RevealedView>, Re
         };
         let (vdata, _) = unversioned(view_bytes)
             .ok_or_else(|| ReceiveError::Malformed("an unversioned view".into()))?;
-        let view = ViewNode::decode(vdata.as_slice())
-            .map_err(|e| ReceiveError::Malformed(e.to_string()))?;
+        let view = decode_bounded::<ViewNode>(vdata.as_slice())?;
         // the position is the path from the view to the root of its sequence, then the parents' (innermost first)
         let mut position = vec![path_from_root.iter().rev().copied().collect::<Vec<bool>>()];
         position.extend_from_slice(ancestors);
@@ -363,11 +379,9 @@ pub fn revealed_views(tree: &GenTransactionTree) -> Result<Vec<RevealedView>, Re
             let (vpd_data, _) = unversioned(vpd)
                 .ok_or_else(|| ReceiveError::Malformed("participant data".into()))?;
             out.push(RevealedView {
-                view_hash: node_hash(view_node, Kind::View)?,
-                common_data: ViewCommonData::decode(vcd_data.as_slice())
-                    .map_err(|e| ReceiveError::Malformed(e.to_string()))?,
-                participant_data: ViewParticipantData::decode(vpd_data.as_slice())
-                    .map_err(|e| ReceiveError::Malformed(e.to_string()))?,
+                view_hash: node_hash(view_node, Kind::View, depth)?,
+                common_data: decode_bounded::<ViewCommonData>(vcd_data.as_slice())?,
+                participant_data: decode_bounded::<ViewParticipantData>(vpd_data.as_slice())?,
                 position: position.clone(),
                 has_subviews: view
                     .subviews
@@ -376,10 +390,10 @@ pub fn revealed_views(tree: &GenTransactionTree) -> Result<Vec<RevealedView>, Re
             });
         }
         // views below this one (revealed or not, the walk only reports the revealed ones)
-        walk_seq(view.subviews.as_ref(), &position, out)
+        walk_seq(view.subviews.as_ref(), &position, depth + 1, out)
     }
     let mut out = Vec::new();
-    walk_seq(tree.root_views.as_ref(), &[], &mut out)?;
+    walk_seq(tree.root_views.as_ref(), &[], 0, &mut out)?;
     Ok(out)
 }
 
@@ -392,10 +406,11 @@ pub fn informee_views(tree: &GenTransactionTree) -> Result<Vec<InformeeView>, Re
     fn walk_seq(
         seq: Option<&MerkleSeq>,
         ancestors: &[Vec<bool>],
+        depth: usize,
         out: &mut Vec<InformeeView>,
     ) -> Result<(), ReceiveError> {
         if let Some(root) = seq.and_then(|s| s.root_or_empty.as_ref()) {
-            walk_element(root, &mut Vec::new(), ancestors, out)?;
+            walk_element(root, &mut Vec::new(), ancestors, depth, out)?;
         }
         Ok(())
     }
@@ -403,23 +418,28 @@ pub fn informee_views(tree: &GenTransactionTree) -> Result<Vec<InformeeView>, Re
         node: &BlindableNode,
         path_from_root: &mut Vec<bool>,
         ancestors: &[Vec<bool>],
+        depth: usize,
         out: &mut Vec<InformeeView>,
     ) -> Result<(), ReceiveError> {
+        if depth >= MAX_MERKLE_DEPTH {
+            return Err(ReceiveError::Malformed(format!(
+                "merkle tree nesting exceeds maximum depth {MAX_MERKLE_DEPTH}"
+            )));
+        }
         let Some(BlindedOrNot::Unblinded(bytes)) = node.blinded_or_not.as_ref() else {
             return Ok(());
         };
         let (data, _) = unversioned(bytes)
             .ok_or_else(|| ReceiveError::Malformed("an unversioned sequence element".into()))?;
-        let e = MerkleSeqElement::decode(data.as_slice())
-            .map_err(|e| ReceiveError::Malformed(e.to_string()))?;
+        let e = decode_bounded::<MerkleSeqElement>(data.as_slice())?;
         if let Some(first) = &e.first {
             path_from_root.push(false);
-            walk_element(first, path_from_root, ancestors, out)?;
+            walk_element(first, path_from_root, ancestors, depth + 1, out)?;
             path_from_root.pop();
         }
         if let Some(second) = &e.second {
             path_from_root.push(true);
-            walk_element(second, path_from_root, ancestors, out)?;
+            walk_element(second, path_from_root, ancestors, depth + 1, out)?;
             path_from_root.pop();
         }
         let Some(view_node) = e.data.as_ref() else {
@@ -430,8 +450,7 @@ pub fn informee_views(tree: &GenTransactionTree) -> Result<Vec<InformeeView>, Re
         };
         let (vdata, _) = unversioned(view_bytes)
             .ok_or_else(|| ReceiveError::Malformed("an unversioned view".into()))?;
-        let view = ViewNode::decode(vdata.as_slice())
-            .map_err(|e| ReceiveError::Malformed(e.to_string()))?;
+        let view = decode_bounded::<ViewNode>(vdata.as_slice())?;
         let mut position = vec![path_from_root.iter().rev().copied().collect::<Vec<bool>>()];
         position.extend_from_slice(ancestors);
         if let Some(BlindableNode {
@@ -442,14 +461,13 @@ pub fn informee_views(tree: &GenTransactionTree) -> Result<Vec<InformeeView>, Re
                 unversioned(vcd).ok_or_else(|| ReceiveError::Malformed("common data".into()))?;
             out.push((
                 position.clone(),
-                ViewCommonData::decode(vcd_data.as_slice())
-                    .map_err(|e| ReceiveError::Malformed(e.to_string()))?,
+                decode_bounded::<ViewCommonData>(vcd_data.as_slice())?,
             ));
         }
-        walk_seq(view.subviews.as_ref(), &position, out)
+        walk_seq(view.subviews.as_ref(), &position, depth + 1, out)
     }
     let mut out = Vec::new();
-    walk_seq(tree.root_views.as_ref(), &[], &mut out)?;
+    walk_seq(tree.root_views.as_ref(), &[], 0, &mut out)?;
     Ok(out)
 }
 
@@ -522,7 +540,7 @@ pub fn revealed_submitter_metadata(
     };
     let (data, _) = unversioned(bytes)
         .ok_or_else(|| ReceiveError::Malformed("unversioned submitter metadata".into()))?;
-    SubmitterMetadata::decode(data.as_slice()).map_err(|e| ReceiveError::Malformed(e.to_string()))
+    decode_bounded::<SubmitterMetadata>(data.as_slice())
 }
 
 /// The participant metadata the tree reveals (the ledger time and the **preparation time**, which the contract discriminators of
@@ -540,7 +558,7 @@ pub fn revealed_participant_metadata(
     };
     let (data, _) = unversioned(bytes)
         .ok_or_else(|| ReceiveError::Malformed("unversioned participant metadata".into()))?;
-    ParticipantMetadata::decode(data.as_slice()).map_err(|e| ReceiveError::Malformed(e.to_string()))
+    decode_bounded::<ParticipantMetadata>(data.as_slice())
 }
 
 /// The common metadata the tree reveals (the uuid, synchronizer and mediator group of the request).
@@ -553,5 +571,5 @@ pub fn revealed_common_metadata(tree: &GenTransactionTree) -> Result<CommonMetad
     };
     let (data, _) = unversioned(bytes)
         .ok_or_else(|| ReceiveError::Malformed("unversioned common metadata".into()))?;
-    CommonMetadata::decode(data.as_slice()).map_err(|e| ReceiveError::Malformed(e.to_string()))
+    decode_bounded::<CommonMetadata>(data.as_slice())
 }

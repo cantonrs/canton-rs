@@ -530,7 +530,6 @@ pub fn receive_replay(
     let worker = {
         let results = std::sync::Arc::clone(&results);
         let progress = std::sync::Arc::clone(&progress);
-        let parties = parties.clone();
         std::thread::spawn(move || {
             // the record time of p1's last committed transaction
             let last_record = std::cell::Cell::new(None::<i64>);

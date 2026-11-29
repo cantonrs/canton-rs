@@ -11,9 +11,11 @@ use std::path::Path;
 use serde_json::{json, Value as Json};
 
 use super::client::{
-    rfc3339_offset, unique_command_id, ActiveContract, DisclosedContract, TokenClient,
+    now_unix_micros, parse_rfc3339_micros, rfc3339_offset, unique_command_id, ActiveContract,
+    DisclosedContract, TokenClient,
 };
 use super::decimal::DamlDecimal;
+use super::preapproval::find_active_amulet_preapproval;
 
 pub const FLT_AMULET_RULES: &str = "#splice-amulet:Splice.AmuletRules:AmuletRules";
 pub const FLT_OPEN_ROUND: &str = "#splice-amulet:Splice.Round:OpenMiningRound";
@@ -24,6 +26,8 @@ pub const FLT_EXT_CONFIG_STATE: &str =
 pub const FLT_LOCKED_AMULET: &str = "#splice-amulet:Splice.Amulet:LockedAmulet";
 pub const FLT_AMULET_XFER_INST: &str =
     "#splice-amulet:Splice.AmuletTransferInstruction:AmuletTransferInstruction";
+pub const FLT_TRANSFER_PREAPPROVAL: &str = "#splice-amulet:Splice.AmuletRules:TransferPreapproval";
+pub const FLT_FEATURED_APP_RIGHT: &str = "#splice-amulet:Splice.Amulet:FeaturedAppRight";
 
 /// Resolved Amulet factory & disclosure context for V2 transfers and instruction lifecycle choices.
 #[derive(Clone, Debug)]
@@ -31,6 +35,7 @@ pub struct AmuletContext {
     pub context_values: BTreeMap<String, Json>,
     pub disclosed: Vec<DisclosedContract>,
     pub external_rules_cid: Option<String>,
+    pub transfer_kind: String,
 }
 
 /// Executes `token faucet <party> <amount>` via `AmuletRules_DevNet_Tap`.
@@ -108,7 +113,7 @@ pub fn amulet_transfer_factory_context(
         "ExternalPartyAmuletRules",
     )?;
     let rules = find_single_active(client, &reader, FLT_AMULET_RULES, "AmuletRules")?;
-    let round = find_single_active(client, &reader, FLT_OPEN_ROUND, "OpenMiningRound")?;
+    let round = find_active_open_round(client, Some(admin_dso), sender)?;
     let ext_cfg = find_single_active(
         client,
         &reader,
@@ -130,17 +135,45 @@ pub fn amulet_transfer_factory_context(
         json!({ "tag": "AV_ContractId", "value": rules.contract_id }),
     );
 
-    let disclosed = vec![
+    let mut disclosed = vec![
         to_disclosed(&ext_rules),
         to_disclosed(&rules),
         to_disclosed(&round),
         to_disclosed(&ext_cfg),
     ];
 
+    // [CANTON-NOTE: SEMANTICS] Mirror Splice 0.10.1 Scan transfer-factory selection:
+    // `self` when sender == receiver, else `direct` if an active strictly non-expired
+    // (`expiresAt > now`) `TransferPreapproval` exists for `receiver`, else `offer`.
+    let transfer_kind = if sender == receiver {
+        "self".to_string()
+    } else if let Some(preapproval) =
+        find_active_amulet_preapproval(client, receiver, Some(admin_dso), now_unix_micros())?
+    {
+        context_values.insert(
+            "transfer-preapproval".to_string(),
+            json!({ "tag": "AV_ContractId", "value": preapproval.contract_id }),
+        );
+        disclosed.push(to_disclosed(&preapproval));
+        if let Some(provider) = preapproval.create_argument["provider"].as_str() {
+            if let Some(far) = find_featured_app_right(client, provider, &reader)? {
+                context_values.insert(
+                    "featured-app-right".to_string(),
+                    json!({ "tag": "AV_ContractId", "value": far.contract_id }),
+                );
+                disclosed.push(to_disclosed(&far));
+            }
+        }
+        "direct".to_string()
+    } else {
+        "offer".to_string()
+    };
+
     Ok(AmuletContext {
         context_values,
         disclosed,
         external_rules_cid: Some(ext_rules.contract_id),
+        transfer_kind,
     })
 }
 
@@ -168,7 +201,7 @@ pub fn amulet_instruction_context(
 
     let reader = find_reader_party(client, admin_dso, actor)?;
     let rules = find_single_active(client, &reader, FLT_AMULET_RULES, "AmuletRules")?;
-    let round = find_single_active(client, &reader, FLT_OPEN_ROUND, "OpenMiningRound")?;
+    let round = find_active_open_round(client, admin_dso, actor)?;
     let ext_cfg = find_single_active(
         client,
         &reader,
@@ -223,6 +256,7 @@ pub fn amulet_instruction_context(
         context_values,
         disclosed,
         external_rules_cid: None,
+        transfer_kind: "offer".to_string(),
     })
 }
 
@@ -260,7 +294,7 @@ fn resolve_rules_and_round(
     }
     let reader = find_reader_party(client, dso_hint, receiver)?;
     let rules = find_single_active(client, &reader, FLT_AMULET_RULES, "AmuletRules")?;
-    let round = find_single_active(client, &reader, FLT_OPEN_ROUND, "OpenMiningRound")?;
+    let round = find_active_open_round(client, dso_hint, receiver)?;
     Ok((to_disclosed(&rules), to_disclosed(&round)))
 }
 
@@ -304,7 +338,12 @@ fn try_scan_transfer_factory(
         .as_str()
         .map(String::from)
         .ok_or_else(|| format!("missing factoryId from Scan transfer-factory: {res}"))?;
-    let ctx = parse_scan_choice_context(&res["choiceContext"], Some(factory_id))?;
+    let default_kind = if sender == receiver { "self" } else { "offer" };
+    let transfer_kind = res["transferKind"]
+        .as_str()
+        .unwrap_or(default_kind)
+        .to_string();
+    let ctx = parse_scan_choice_context(&res["choiceContext"], Some(factory_id), transfer_kind)?;
     Ok(Some(ctx))
 }
 
@@ -319,7 +358,7 @@ fn try_scan_instruction_context(
     let path =
         format!("/registry/transfer-instruction/v1/{instruction_cid}/choice-contexts/{verb}");
     let res = call_scan_registry(scan, &path, &json!({ "excludeDebugFields": false }))?;
-    let ctx = parse_scan_choice_context(&res, None)?;
+    let ctx = parse_scan_choice_context(&res, None, "offer".to_string())?;
     Ok(Some(ctx))
 }
 
@@ -367,6 +406,7 @@ fn call_scan_registry(
 fn parse_scan_choice_context(
     ctx_obj: &Json,
     external_rules_cid: Option<String>,
+    transfer_kind: String,
 ) -> Result<AmuletContext, String> {
     let mut context_values = BTreeMap::new();
     if let Some(map) = ctx_obj["choiceContextData"]["values"].as_object() {
@@ -398,10 +438,17 @@ fn parse_scan_choice_context(
             });
         }
     }
+    let resolved_kind =
+        if transfer_kind == "offer" && context_values.contains_key("transfer-preapproval") {
+            "direct".to_string()
+        } else {
+            transfer_kind
+        };
     Ok(AmuletContext {
         context_values,
         disclosed,
         external_rules_cid,
+        transfer_kind: resolved_kind,
     })
 }
 
@@ -471,7 +518,105 @@ fn find_single_active(
         .ok_or_else(|| format!("active {label} contract not found on ledger"))
 }
 
-fn to_disclosed(c: &ActiveContract) -> DisclosedContract {
+pub(super) fn find_optional_active(
+    client: &TokenClient,
+    dso_hint: Option<&str>,
+    template_filter: &str,
+) -> Result<Option<ActiveContract>, String> {
+    let mut parties = Vec::new();
+    if let Some(hint) = dso_hint {
+        if let Ok(resolved) = client.resolve_party(hint) {
+            parties.push(resolved);
+        }
+    }
+    for p in client.readable_parties()? {
+        if !parties.contains(&p) {
+            parties.push(p);
+        }
+    }
+    if parties.is_empty() {
+        return Ok(None);
+    }
+    match client.active_template_contracts(&parties, template_filter, true) {
+        Ok(rows) => Ok(rows.into_iter().next()),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Selects the latest `OpenMiningRound` that is already open (`opensAt <= now`), matching Scan rules.
+pub(super) fn find_active_open_round(
+    client: &TokenClient,
+    dso_hint: Option<&str>,
+    fallback: &str,
+) -> Result<ActiveContract, String> {
+    let reader = find_reader_party(client, dso_hint, fallback)?;
+    let mut parties = Vec::new();
+    let readable = client.readable_parties()?;
+    if !client.has_explicit_token() || readable.iter().any(|rp| rp == &reader) {
+        parties.push(reader);
+    }
+    for p in readable {
+        if !parties.contains(&p) {
+            parties.push(p);
+        }
+    }
+    let rows = client.active_template_contracts(&parties, FLT_OPEN_ROUND, true)?;
+    if rows.is_empty() {
+        return Err("active OpenMiningRound contract not found on ledger".to_string());
+    }
+    let now = now_unix_micros();
+    let round_num = |c: &ActiveContract| -> i64 {
+        c.create_argument["round"]["number"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .or_else(|| c.create_argument["round"]["number"].as_i64())
+            .unwrap_or(0)
+    };
+    let opens_at = |c: &ActiveContract| -> Option<i64> {
+        c.create_argument["opensAt"]
+            .as_str()
+            .and_then(parse_rfc3339_micros)
+    };
+    let mut opened: Vec<(i64, ActiveContract)> = rows
+        .iter()
+        .filter(|c| opens_at(c).is_some_and(|o| o <= now))
+        .map(|c| (round_num(c), c.clone()))
+        .collect();
+    if !opened.is_empty() {
+        opened.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.contract_id.cmp(&b.1.contract_id))
+        });
+        return Ok(opened.remove(0).1);
+    }
+    let mut all: Vec<(i64, ActiveContract)> =
+        rows.into_iter().map(|c| (round_num(&c), c)).collect();
+    all.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.contract_id.cmp(&b.1.contract_id))
+    });
+    Ok(all.remove(0).1)
+}
+
+fn find_featured_app_right(
+    client: &TokenClient,
+    provider: &str,
+    reader: &str,
+) -> Result<Option<ActiveContract>, String> {
+    let mut parties = vec![reader.to_string()];
+    if !parties.iter().any(|p| p == provider) {
+        parties.push(provider.to_string());
+    }
+    let rows = match client.active_template_contracts(&parties, FLT_FEATURED_APP_RIGHT, true) {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    Ok(rows
+        .into_iter()
+        .find(|c| c.create_argument["provider"].as_str() == Some(provider)))
+}
+
+pub(super) fn to_disclosed(c: &ActiveContract) -> DisclosedContract {
     DisclosedContract {
         contract_id: c.contract_id.clone(),
         template_id: c.template_id.clone(),

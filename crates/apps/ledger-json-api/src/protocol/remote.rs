@@ -4,7 +4,10 @@ use canton_participant::node::SharedNode;
 use std::sync::Mutex;
 
 impl NodeCommitter {
-    pub fn show_remote_transactions_in(&self, service: std::sync::Arc<ExecutionService>) {
+    pub fn show_remote_transactions_in(
+        &self,
+        service: std::sync::Arc<ExecutionService>,
+    ) -> Result<(), String> {
         // Hold a Weak reference so `on_remote` never creates a reference cycle preventing `into_node()`.
         let node = std::sync::Arc::downgrade(&self.node);
         let recorder = std::sync::Arc::clone(&self.recorder);
@@ -21,11 +24,13 @@ impl NodeCommitter {
                 crate::protocol_late::settle(&late_service, fate, applied)
             }));
         }
-        // P-13: what the node applied before this service showed it (before a restart, or before this handler was set) is shown first
-        let unshown = self.node.take_unshown().unwrap_or_else(|e| {
-            crate::diag::diag_eprintln!("the transactions not shown yet could not be read: {e}");
-            Vec::new()
-        });
+        // P-13: what the node applied before this service showed it (before a restart, or before this handler was set) is shown first.
+        // [CANTON-NOTE: INVARIANT] Fail closed on `take_unshown` / `applied_shown` persistence
+        // errors so startup aborts instead of silently dropping unshown transactions (U-67-R1-F3).
+        let unshown = self
+            .node
+            .take_unshown()
+            .map_err(|e| format!("the transactions not shown yet could not be read: {e}"))?;
         for tx in unshown {
             let request_id = tx.request_id;
             if let Err(e) = service.apply_remote(remote_applied(&node, &recorder, tx)) {
@@ -34,11 +39,9 @@ impl NodeCommitter {
                 );
                 continue;
             }
-            if let Err(e) = self.node.applied_shown(request_id) {
-                crate::diag::diag_eprintln!(
-                    "transaction {request_id} could not be marked shown: {e}"
-                );
-            }
+            self.node
+                .applied_shown(request_id)
+                .map_err(|e| format!("transaction {request_id} could not be marked shown: {e}"))?;
         }
         self.node.on_remote(Box::new(move |tx| {
             let applied = remote_applied(&node, &recorder, tx);
@@ -46,6 +49,7 @@ impl NodeCommitter {
                 format!("a transaction of another participant could not be shown: {e}")
             })
         }));
+        Ok(())
     }
 }
 
@@ -181,5 +185,125 @@ pub(super) fn remote_applied(
         consumed: tx.consumed,
         root_hash: (!tx.root_hash.is_empty()).then_some(tx.root_hash),
         events,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NodeCommitter;
+    use crate::service::ExecutionService;
+    use canton_participant::node::{Node, STORAGE_FAULT};
+    use canton_participant::state_store::{FileStore, StateStore};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "canton_rs_proto_remote_{label}_{}_{}_{}",
+            std::process::id(),
+            seq,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct ToggleContractsFailStore {
+        inner: Arc<FileStore>,
+        fail_contracts_append: AtomicBool,
+    }
+
+    impl StateStore for ToggleContractsFailStore {
+        fn read(&self, key: &str) -> Result<Option<String>, String> {
+            self.inner.read(key)
+        }
+
+        fn write(&self, key: &str, text: &str) -> Result<(), String> {
+            self.inner.write(key, text)
+        }
+
+        fn append(&self, key: &str, line: &str) -> Result<(), String> {
+            if key == "contracts.journal" && self.fail_contracts_append.load(Ordering::SeqCst) {
+                return Err("injected contracts.journal append failure".to_string());
+            }
+            self.inner.append(key, line)
+        }
+
+        fn create_new(&self, key: &str, text: &str) -> Result<bool, String> {
+            self.inner.create_new(key, text)
+        }
+
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+    }
+
+    #[test]
+    fn u67_r1_f3_show_remote_transactions_in_propagates_take_unshown_journal_failure() {
+        let dir = temp_dir("f3_unshown_fail");
+        let file_store = FileStore::new(&dir).unwrap();
+        let pkg = "aa".repeat(32);
+        file_store
+            .write(
+                "contracts.journal",
+                &format!("+\t00cid-f3\tdeadbeef\t{pkg}\tM\tT\talice\talice\n"),
+            )
+            .unwrap();
+        file_store
+            .write("applied.journal", "A\t42\t00cid-f3\t\t-\t1220aa\t\n")
+            .unwrap();
+
+        let store = Arc::new(ToggleContractsFailStore {
+            inner: file_store,
+            fail_contracts_append: AtomicBool::new(false),
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let config = canton_sequencer_server::new_synchronizer_with_groups("f3sync", "f3", 1);
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(canton_sequencer_server::serve(address, config))
+                .unwrap();
+        });
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(address).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let url = format!("http://{address}");
+        let node = Node::connect_with_opt_dar(
+            &url,
+            "f3-node",
+            None,
+            Some(Arc::clone(&store) as Arc<dyn StateStore>),
+        )
+        .expect("connect node");
+        let committer = NodeCommitter::new(node, "sample-contract", Duration::from_secs(5));
+
+        store.fail_contracts_append.store(true, Ordering::SeqCst);
+        let err = committer
+            .show_remote_transactions_in(Arc::new(ExecutionService::new()))
+            .expect_err("show_remote_transactions_in must fail closed when take_unshown fails");
+        assert!(
+            err.contains("the transactions not shown yet could not be read")
+                && err.contains(STORAGE_FAULT)
+                && err.contains("injected contracts.journal append failure"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -130,12 +130,27 @@ pub fn view_type_of(envelope_content: &[u8]) -> Option<ViewType> {
     }
 }
 
-/// Decrypts an envelope that holds a reassignment's encrypted view. `None` if the envelope is not one (a transaction's view, anything
-/// else); `Some(Err)` if it is one this participant should read but cannot.
+/// Decrypts an envelope that holds a reassignment's encrypted view, bounded by [`crate::sequencing_wire::MAX_DECOMPRESSED_BYTES`].
+/// `None` if the envelope is not one (a transaction's view, anything else); `Some(Err)` if it is one this participant should read but cannot.
 pub fn decrypt(
     envelope_content: &[u8],
     encryption_fingerprint: &str,
     encryption_secret: &[u8; 32],
+) -> Option<Result<Received, String>> {
+    decrypt_within(
+        envelope_content,
+        encryption_fingerprint,
+        encryption_secret,
+        crate::sequencing_wire::MAX_DECOMPRESSED_BYTES,
+    )
+}
+
+/// Like [`decrypt`], bounding view Zstd decompression by the synchronizer's dynamic `max_request_size`.
+pub fn decrypt_within(
+    envelope_content: &[u8],
+    encryption_fingerprint: &str,
+    encryption_secret: &[u8; 32],
+    max_request_size: usize,
 ) -> Option<Result<Received, String>> {
     let (inner, _) = unversioned(envelope_content)?;
     let Some(SomeEnvelopeContent::EncryptedMultipleViewsMessage(message)) =
@@ -160,8 +175,8 @@ pub fn decrypt(
             .ok_or("the session key does not decrypt")?;
         let compressed = aes_gcm_decrypt(&randomness, &message.compressed_view_trees)
             .ok_or("the view does not decrypt")?;
-        let uncompressed = crate::sequencing_wire::decompress(&compressed)
-            .ok_or("the view does not decompress")?;
+        let uncompressed = crate::sequencing_wire::decompress_within(&compressed, max_request_size)
+            .map_err(|_| "the view does not decompress")?;
         let trees = canton_proto::depth::decode::<UncompressedViewTrees>(uncompressed.as_slice())
             .map_err(|e| format!("UncompressedViewTrees: {e}"))?;
         let [bytes] = trees.view_trees.as_slice() else {
@@ -298,6 +313,13 @@ pub fn decide_with_phase7(
             r.common.synchronizer
         ));
     }
+    // [CANTON-NOTE: SEMANTICS] `ProtocolProcessor.scala:1123` -> `RecipientsValidator.scala:52,187,248-294`
+    // (`computeInactivePartyPositions`, `ViewTree.scala:68-69`): any stakeholder without an active host on this
+    // synchronizer fails recipient validation with `WrongRecipients` -> `Malformed` (`LOCAL_VERDICT_MALFORMED_PAYLOAD`,
+    // empty `confirming_parties`) for ALL participants, reassigning or not (fail-closed audit A6 / FO-F5).
+    if let Err(why) = check_stakeholders_hosted(r, ctx.hosts_of) {
+        return malformed(why);
+    }
     let parties: Vec<String> = r
         .common
         .confirming_parties()
@@ -316,16 +338,14 @@ pub fn decide_with_phase7(
     let stakeholders_res = check_stakeholders(r);
     let vetting_res = check_packages_vetted(r, ctx.engine, ctx.hosts_of, ctx.vetted_of);
     let submitter_res = check_submitter(&r.common, ctx.hosts_of);
-    let stakeholders_hosted_res = check_stakeholders_hosted(r, ctx.hosts_of);
     let rid_res = check_reassignment_id(r);
     // [CANTON-NOTE: SEMANTICS] `ReassignmentProcessingSteps.scala:614-649` (`checkPhase7Validations`):
-    // Phase 7 checks ONLY common validation errors (model conformance, signature/auth, submitter, stakeholder hosting, reassignment id),
+    // Phase 7 checks ONLY common validation errors (model conformance, signature/auth, submitter, reassignment id),
     // NOT Phase 3 activeness conflicts and NOT `ReassigningParticipantValidationResult` (e.g. stored unassignment mismatch).
     let phase7_valid = auth_res.is_ok()
         && stakeholders_res.is_ok()
         && vetting_res.is_ok()
         && submitter_res.is_ok()
-        && stakeholders_hosted_res.is_ok()
         && rid_res.is_ok();
 
     // [CANTON-NOTE: SEMANTICS] `ReassignmentProcessingSteps.scala:468-483`: non-reassigning participants respond `LocalAbstain`
@@ -343,8 +363,8 @@ pub fn decide_with_phase7(
 
     // [CANTON-NOTE: SEMANTICS] `ReassignmentProcessingSteps.scala:530-564`, `AssignmentValidation.scala:74-105`: Phase 3 rejection priority
     // order for reassigning participants is: model conformance (Malformed) -> completed assignment (`AssignmentCompleted`, LocalReject) ->
-    // activeness conflict (LocalReject) -> submitter check (LocalReject) -> stakeholder hosting check (LocalReject) -> reassignment id check
-    // (LocalReject) -> stored unassignment mismatch (LocalReject) -> missing stored unassignment (`UnassignmentDataNotFound`, LocalAbstain).
+    // activeness conflict (LocalReject) -> submitter check (LocalReject) -> reassignment id check (LocalReject) -> stored unassignment
+    // mismatch (LocalReject) -> missing stored unassignment (`UnassignmentDataNotFound`, LocalAbstain).
     // Every `LocalReject` outranks `LocalAbstain`.
     if let Err(why) = auth_res {
         return malformed(why);
@@ -402,13 +422,6 @@ pub fn decide_with_phase7(
         }
     }
     if let Err(why) = submitter_res {
-        return DecideOutcome {
-            decision: answer(Outcome::Reject(why), parties),
-            phase7_valid: false,
-            is_reassigning: true,
-        };
-    }
-    if let Err(why) = stakeholders_hosted_res {
         return DecideOutcome {
             decision: answer(Outcome::Reject(why), parties),
             phase7_valid: false,
@@ -551,8 +564,9 @@ fn check_packages_vetted(
     Ok(())
 }
 
-/// `[CANTON-NOTE: SEMANTICS]` Every stakeholder of a reassigned contract must have at least one active host on this
-/// synchronizer when topology is followed (fail-closed audit A6).
+/// `[CANTON-NOTE: SEMANTICS]` `RecipientsValidator.scala:52,187,248-294` (`computeInactivePartyPositions`):
+/// every stakeholder of a reassigned contract must have at least one active host on this synchronizer when
+/// topology is followed; otherwise the request is discarded as `WrongRecipients` -> `Malformed` (fail-closed audit A6 / FO-F5).
 fn check_stakeholders_hosted(
     r: &Received,
     hosts_of: Option<&crate::view_validation::HostsOf>,
@@ -564,7 +578,7 @@ fn check_stakeholders_hosted(
         let hosted = hosts_of(stakeholder).is_some_and(|(_, hosts)| !hosts.is_empty());
         if !hosted {
             return Err(format!(
-                "REASSIGNMENT_VALIDATION_FAILED: StakeholderNotHosted: stakeholder {stakeholder} has no active hosts on {}",
+                "LOCAL_VERDICT_MALFORMED_PAYLOAD: WrongRecipients: stakeholder {stakeholder} has no active hosts on {}",
                 r.common.synchronizer
             ));
         }
@@ -584,6 +598,12 @@ fn check_reassignment_id(r: &Received) -> Result<(), String> {
                 .into(),
         );
     };
+    if src.is_empty() {
+        return Err(
+            "REASSIGNMENT_VALIDATION_FAILED: InconsistentReassignmentId: empty source synchronizer"
+                .into(),
+        );
+    }
     fn logical(psid: &str) -> &str {
         psid.rsplit_once("::").map_or(psid, |(l, _)| l)
     }
@@ -805,8 +825,117 @@ mod tests {
         let err_src = check_reassignment_id(&missing_src).expect_err("missing source must fail");
         assert!(err_src.contains("InconsistentReassignmentId"), "{err_src}");
 
+        let empty_src = minimal_assignment(Some(""), Some(100));
+        let err_empty = check_reassignment_id(&empty_src).expect_err("empty source must fail");
+        assert!(
+            err_empty.contains("InconsistentReassignmentId"),
+            "{err_empty}"
+        );
+
         let missing_ts = minimal_assignment(Some("sync-a::1220aa::37-0"), None);
         let err_ts = check_reassignment_id(&missing_ts).expect_err("missing ts must fail");
         assert!(err_ts.contains("InconsistentReassignmentId"), "{err_ts}");
+    }
+
+    /// FO-F4 (A2): wire-encoded `AssignmentCommonData` with empty/invalid `source_physical_synchronizer_id` or missing
+    /// `unassignment_ts` must fail at deserialization (`read_tree` / `read_received`) so BOTH reassigning and
+    /// non-reassigning participants answer `Outcome::Malformed` with empty `confirming_parties`.
+    #[test]
+    fn wire_assignment_missing_source_or_unassignment_ts_is_malformed_for_all_participants() {
+        use crate::confirmation_wire::Outcome;
+        use crate::merkle_wire::wire_salt;
+        use crate::topology_wire::versioned;
+        use canton_proto::com::digitalasset::canton::protocol::v30::{
+            blindable_node::BlindedOrNot, AssignmentCommonData, BlindableNode,
+            ReassignmentSubmitterMetadata, Stakeholders,
+        };
+        use canton_proto::com::digitalasset::canton::protocol::v31::AssignmentView;
+
+        let make_tree = |source_psid: &str, unassignment_ts: Option<prost_types::Timestamp>| {
+            let common = AssignmentCommonData {
+                salt: Some(wire_salt(&[1u8; 32])),
+                source_physical_synchronizer_id: source_psid.to_string(),
+                target_physical_synchronizer_id: "sync-b::1220bb::37-0".into(),
+                unassignment_ts,
+                stakeholders: Some(Stakeholders {
+                    all: vec!["alice::1220aa".into()],
+                    signatories: vec!["alice::1220aa".into()],
+                }),
+                uuid: "00000000-0000-0000-0000-000000000001".into(),
+                target_mediator_group: 0,
+                submitter_metadata: Some(ReassignmentSubmitterMetadata {
+                    submitter: "alice::1220aa".into(),
+                    submitting_participant_uid: "p1::1220aa".into(),
+                    command_id: "cmd".into(),
+                    submission_id: String::new(),
+                    user_id: "u".into(),
+                    workflow_id: String::new(),
+                }),
+                reassigning_participant_uids: vec!["p1::1220aa".into()],
+            };
+            let view = AssignmentView {
+                salt: Some(wire_salt(&[2u8; 32])),
+                contracts: Vec::new(),
+                reassignment_id: None,
+            };
+            ReassignmentViewTree {
+                common_data: versioned(common.encode_to_vec(), 30),
+                participant_data: Some(BlindableNode {
+                    blinded_or_not: Some(BlindedOrNot::Unblinded(versioned(
+                        view.encode_to_vec(),
+                        31,
+                    ))),
+                }),
+            }
+        };
+
+        let valid_ts = Some(prost_types::Timestamp {
+            seconds: 1_000,
+            nanos: 0,
+        });
+        let cases = [
+            ("empty source_psid", make_tree("", valid_ts)),
+            ("invalid source_psid", make_tree("not-a-psid", valid_ts)),
+            (
+                "missing unassignment_ts",
+                make_tree("sync-a::1220aa::37-0", None),
+            ),
+        ];
+        let ledger = crate::view_acs::Ledger::new();
+        let hosted = vec!["alice::1220aa".to_string(), "p1::1220aa".to_string()];
+        let verify = |_: &Signature, _: &[u8]| true;
+        for (label, tree) in cases {
+            let read_res = read_received(Kind::Assignment, &tree, None);
+            assert!(read_res.is_err(), "{label} must fail wire deserialization");
+            for (role, own_uid) in [
+                ("reassigning", Some("p1::1220aa")),
+                ("non-reassigning", Some("p2::1220bb")),
+            ] {
+                let ctx = ReassignmentContext {
+                    own_uid,
+                    ..Default::default()
+                };
+                let out = decide_with_phase7(
+                    &read_res,
+                    &[0u8; 32],
+                    "sync-b::1220bb::37-0",
+                    &hosted,
+                    &verify,
+                    &ledger,
+                    &ctx,
+                );
+                assert!(
+                    matches!(out.decision.outcome, Outcome::Malformed(_)),
+                    "{label} ({role}) must return Malformed, got {:?}",
+                    out.decision.outcome
+                );
+                assert!(
+                    out.decision.confirming_parties.is_empty(),
+                    "{label} ({role}) Malformed response must have empty confirming_parties, got {:?}",
+                    out.decision.confirming_parties
+                );
+                assert!(!out.phase7_valid);
+            }
+        }
     }
 }

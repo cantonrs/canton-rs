@@ -1,5 +1,6 @@
 //! Wallet operations: transfer preapprovals, taps, balances, transfer offers, traffic purchases and history.
 
+use lf_eval::scan_state::parse_micros;
 use lf_eval::typed_json::format_timestamp_trimmed;
 use serde_json::{json, Value as Json};
 
@@ -55,31 +56,57 @@ impl SpliceAppRuntime {
             .ok_or_else(|| SpliceAppError::Internal("missing transferPreapprovalCid result".into()))
     }
 
+    /// Look up the latest active, strictly non-expired (`expiresAt > now_micros`) `TransferPreapproval` for `receiver`.
+    ///
+    /// [CANTON-NOTE: INVARIANT] Consistent with `scan_api/registry.rs` (`NC-DG3-01`, `DG3-03`):
+    /// returns `NotFound` (`404`) if absent, cancelled, or expired (`expiresAt <= now_micros`).
     pub fn lookup_transfer_preapproval(&self, receiver: &str) -> Result<Json, SpliceAppError> {
         let receiver_party = self.resolve_party_or_user(receiver);
+        let mut best: Option<((i64, i64, String), Json)> = None;
         for c in self.find_contracts("Splice.AmuletRules:TransferPreapproval") {
             let payload = self.encoded_payload(c)?;
-            if payload["receiver"].as_str() == Some(receiver_party.as_str()) {
-                return Ok(json!({
-                    "transfer_preapproval": self.contract_json(c)?,
-                }));
+            if payload["receiver"].as_str() != Some(receiver_party.as_str()) {
+                continue;
+            }
+            let Some(expires_at) = payload["expiresAt"]
+                .as_str()
+                .and_then(|s| parse_micros(s).ok())
+            else {
+                continue;
+            };
+            if expires_at <= self.now_micros {
+                continue;
+            }
+            let valid_from = payload["validFrom"]
+                .as_str()
+                .and_then(|s| parse_micros(s).ok())
+                .unwrap_or(i64::MIN);
+            let rank = (valid_from, expires_at, c.contract_id.clone());
+            if best.as_ref().is_none_or(|(b_rank, _)| rank > *b_rank) {
+                best = Some((rank, self.contract_json(c)?));
             }
         }
-        Err(SpliceAppError::NotFound(format!(
-            "TransferPreapproval for {receiver_party} not found"
-        )))
+        match best {
+            Some((_, contract)) => Ok(json!({
+                "transfer_preapproval": contract,
+            })),
+            None => Err(SpliceAppError::NotFound(format!(
+                "TransferPreapproval for {receiver_party} not found"
+            ))),
+        }
     }
 
+    /// Cancel all active `TransferPreapproval` contracts for `receiver` (`DG3-03`).
     pub fn cancel_transfer_preapproval(
         &mut self,
         receiver: &str,
         actor_opt: Option<&str>,
     ) -> Result<(), SpliceAppError> {
         let receiver_party = self.resolve_party_or_user(receiver);
-        let (cid, provider_party) = self
+        let matches: Vec<(String, String)> = self
             .find_contracts("Splice.AmuletRules:TransferPreapproval")
             .into_iter()
-            .find_map(|c| {
+            .filter_map(|c| {
                 let p = self.encoded_payload(c).ok()?;
                 if p["receiver"].as_str() == Some(receiver_party.as_str()) {
                     Some((c.contract_id.clone(), p["provider"].as_str()?.to_string()))
@@ -87,22 +114,26 @@ impl SpliceAppRuntime {
                     None
                 }
             })
-            .ok_or_else(|| {
-                SpliceAppError::NotFound(format!(
-                    "TransferPreapproval for {receiver_party} not found"
-                ))
-            })?;
-        let actor = match actor_opt {
-            Some(a) => self.resolve_or_allocate_party(a)?,
-            None => provider_party,
+            .collect();
+        if matches.is_empty() {
+            return Err(SpliceAppError::NotFound(format!(
+                "TransferPreapproval for {receiver_party} not found"
+            )));
+        }
+        let resolved_actor = match actor_opt {
+            Some(a) => Some(self.resolve_or_allocate_party(a)?),
+            None => None,
         };
-        self.run_exercise(
-            &[actor.as_str()],
-            &cid,
-            "TransferPreapproval_Cancel",
-            &json!({ "p": actor }),
-            "validator-cancel-transfer-preapproval",
-        )?;
+        for (cid, provider_party) in matches {
+            let actor = resolved_actor.as_deref().unwrap_or(provider_party.as_str());
+            self.run_exercise(
+                &[actor],
+                &cid,
+                "TransferPreapproval_Cancel",
+                &json!({ "p": actor }),
+                "validator-cancel-transfer-preapproval",
+            )?;
+        }
         Ok(())
     }
 

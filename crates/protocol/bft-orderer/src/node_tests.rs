@@ -3,6 +3,7 @@ use crate::consensus::{
     block_hash_of_evidence, commit_message, pre_prepare_message, prepare_message,
 };
 use crate::wire::verify_message_signature;
+use prost::Message;
 
 /// The keys of `names` as the cluster signs: node i has the seed `[i + 1; 32]` and the fingerprint `fp-<name>`.
 fn keys_of(names: &[String]) -> KeyLookup {
@@ -191,7 +192,8 @@ fn a_leader_with_an_available_batch_proposes_it_without_waiting_for_the_empty_bl
             signature: None,
         }],
         epoch_number: 3,
-    });
+    })
+    .unwrap();
     let sent = node.tick(20, 20_000);
     let proposal = sent
         .iter()
@@ -958,5 +960,365 @@ fn one_node_cannot_fill_the_queue_of_future_epochs() {
         c.nodes[0].future.len(),
         crate::fair_queue::CONSENSUS_QUEUE_PER_NODE_QUOTA + 1,
         "b's quota is full, c still has room"
+    );
+}
+
+#[test]
+fn rt030_pending_proofs_rejects_past_cap_with_queue_full() {
+    let mut c = Cluster::new(&["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"], info());
+    let node = &mut c.nodes[0];
+    for i in 0..MAX_PENDING_PROOFS {
+        let mut batch_id = vec![0u8; 34];
+        batch_id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        node.queue_proof(bft::ProofOfAvailability {
+            batch_id,
+            acks: Vec::new(),
+            epoch_number: 3,
+        })
+        .expect("within MAX_PENDING_PROOFS");
+    }
+    assert_eq!(node.pending_proofs_len(), MAX_PENDING_PROOFS);
+    let err = node
+        .queue_proof(bft::ProofOfAvailability {
+            batch_id: vec![9; 34],
+            acks: Vec::new(),
+            epoch_number: 3,
+        })
+        .expect_err("MAX_PENDING_PROOFS + 1 must be rejected");
+    assert_eq!(
+        err,
+        ProofQueueFull {
+            queued: MAX_PENDING_PROOFS,
+            limit: MAX_PENDING_PROOFS,
+        }
+    );
+    assert_eq!(node.pending_proofs_len(), MAX_PENDING_PROOFS);
+}
+
+#[test]
+fn rt030_buffered_events_bounded_and_preserves_protocol_events_under_drop_flood() {
+    let mut c = Cluster::new(&["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"], info());
+    let node = &mut c.nodes[0];
+    let bad = bft::SignedMessage {
+        message: vec![0xff, 0x00, 0x01],
+        from: "SEQ::b".into(),
+        signature: None,
+    };
+    for _ in 0..(MAX_BUFFERED_EVENTS + 2_000) {
+        let _ = node.on_message(bad.clone(), 0, 0);
+    }
+    assert_eq!(node.buffered_events_len(), MAX_BUFFERED_EVENTS);
+    let events = node.take_events();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::EpochStarted { epoch: 3, .. })),
+        "diagnostic Dropped flood must not displace protocol EpochStarted event"
+    );
+}
+
+#[test]
+fn rt033_single_byzantine_node_cannot_forge_new_view_quorum() {
+    let mut c = Cluster::new(&["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"], info());
+    let first_block = c.nodes[0].epoch().segments[0].slots[0];
+    let evil_name = c.nodes[0]
+        .leader_in_view(0, 1)
+        .expect("segment 0 has a view-1 leader");
+    let evil_idx = c.names.iter().position(|n| n == &evil_name).unwrap();
+    let victim_idx = (evil_idx + 1) % c.names.len();
+    // Evil view-1 leader signs 3 ViewChange messages with inner `vc.from` spoofed as 3 distinct nodes
+    // while outer `SignedMessage.from` is always `evil_name`.
+    let mut forged_vcs = Vec::new();
+    for victim in &c.names[..3] {
+        let vc = bft::ConsensusMessage {
+            block_metadata: Some(bft::BlockMetadata {
+                epoch_number: 3,
+                block_number: first_block,
+            }),
+            view_number: 1,
+            from: victim.clone(),
+            message: Some(bft::consensus_message::Message::ViewChange(
+                bft::ViewChange {
+                    consensus_certs: Vec::new(),
+                },
+            )),
+        };
+        forged_vcs.push(signed_by(&c, evil_idx, &vc));
+    }
+    let slots = c.nodes[0].epoch().segments[0].slots.clone();
+    let empty_pps: Vec<bft::SignedMessage> = slots
+        .iter()
+        .map(|&block| {
+            let pp = crate::consensus::pre_prepare_message(
+                3,
+                block,
+                1,
+                &evil_name,
+                bft::OrderingBlock { proofs: Vec::new() },
+                bft::CanonicalCommitSet {
+                    canonical_commits: Vec::new(),
+                },
+            );
+            signed_by(&c, evil_idx, &pp)
+        })
+        .collect();
+    let forged_nv = bft::ConsensusMessage {
+        block_metadata: Some(bft::BlockMetadata {
+            epoch_number: 3,
+            block_number: first_block,
+        }),
+        view_number: 1,
+        from: evil_name,
+        message: Some(bft::consensus_message::Message::NewView(bft::NewView {
+            view_changes: forged_vcs,
+            pre_prepares: empty_pps,
+        })),
+    };
+    let signed_nv = signed_by(&c, evil_idx, &forged_nv);
+    let _ = c.nodes[victim_idx].on_message(signed_nv, 100, 100_000);
+    assert_eq!(
+        c.nodes[victim_idx].segments[0].view, 0,
+        "honest node must reject spoofed NewView and remain in view 0"
+    );
+    let events = c.nodes[victim_idx].take_events();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Dropped(msg) if msg.contains("signed as"))),
+        "expected spoofed sender rejection, got {events:?}"
+    );
+}
+
+#[test]
+fn rt033_poisoned_view_change_certificate_cannot_stall_honest_leader() {
+    let mut c = Cluster::new(&["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"], info());
+    for node in &mut c.nodes {
+        node.set_view_change_timeout(2_000, 0);
+    }
+    let first_block = c.nodes[0].epoch().segments[0].slots[0];
+    let orig_leader = c.nodes[0].epoch().segments[0].original_leader.clone();
+    let orig_idx = c.names.iter().position(|n| n == &orig_leader).unwrap();
+    let view1_leader = c.nodes[0].leader_in_view(0, 1).unwrap();
+    let view1_idx = c.names.iter().position(|n| n == &view1_leader).unwrap();
+    let evil_idx = (0..c.names.len())
+        .find(|&i| i != orig_idx && i != view1_idx)
+        .unwrap();
+    let evil_name = c.names[evil_idx].clone();
+
+    // Evil node sends a ViewChange for view 1 containing a forged CommitCertificate
+    // with view_number = i64::MAX and invalid commits, PLUS a distant future view-change (view = 999).
+    let fake_pp = crate::consensus::pre_prepare_message(
+        3,
+        first_block,
+        i64::MAX,
+        &evil_name,
+        bft::OrderingBlock { proofs: Vec::new() },
+        bft::CanonicalCommitSet {
+            canonical_commits: Vec::new(),
+        },
+    );
+    let poisoned_vc = bft::ConsensusMessage {
+        block_metadata: Some(bft::BlockMetadata {
+            epoch_number: 3,
+            block_number: first_block,
+        }),
+        view_number: 1,
+        from: evil_name.clone(),
+        message: Some(bft::consensus_message::Message::ViewChange(
+            bft::ViewChange {
+                consensus_certs: vec![bft::ConsensusCertificate {
+                    certificate: Some(bft::consensus_certificate::Certificate::CommitCertificate(
+                        bft::CommitCertificate {
+                            pre_prepare: Some(signed_by(&c, evil_idx, &fake_pp)),
+                            commits: Vec::new(),
+                        },
+                    )),
+                }],
+            },
+        )),
+    };
+    let distant_vc = bft::ConsensusMessage {
+        block_metadata: Some(bft::BlockMetadata {
+            epoch_number: 3,
+            block_number: first_block,
+        }),
+        view_number: 999,
+        from: evil_name.clone(),
+        message: Some(bft::consensus_message::Message::ViewChange(
+            bft::ViewChange {
+                consensus_certs: Vec::new(),
+            },
+        )),
+    };
+    // Inject poisoned + distant ViewChanges into honest view-1 leader and peers BEFORE honest view change.
+    let signed_poisoned = signed_by(&c, evil_idx, &poisoned_vc);
+    let signed_distant = signed_by(&c, evil_idx, &distant_vc);
+    for target in 0..c.names.len() {
+        if target == orig_idx || target == evil_idx {
+            continue;
+        }
+        let _ = c.nodes[target].on_message(signed_poisoned.clone(), 500, 500_000);
+        let _ = c.nodes[target].on_message(signed_distant.clone(), 500, 500_000);
+        assert!(
+            !c.nodes[target].segments[0].view_changes.contains_key(&999),
+            "distant future view must be dropped"
+        );
+        assert!(
+            c.nodes[target].segments[0]
+                .view_changes
+                .get(&1)
+                .is_none_or(|vc_state| !vc_state.view_changes.contains_key(&evil_name)),
+            "poisoned ViewChange with invalid certificate must be dropped before storage"
+        );
+    }
+    // Now kill original leader of segment 0 and run the cluster: honest view-1 leader must complete view 1 cleanly!
+    c.dead[orig_idx] = true;
+    c.run(4_000);
+    let events = c.nodes[view1_idx].take_events();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::ViewChangeCompleted {
+                epoch: 3,
+                first_block: fb,
+                view: 1,
+            } if *fb == first_block
+        )),
+        "honest leader {view1_leader} must complete view 1 change without being stalled by poisoned ViewChange: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::BlockOrdered {
+                epoch: 3,
+                block,
+                ..
+            } if *block == first_block
+        )),
+        "segment 0 first block must order in epoch 3 after view change: {events:?}"
+    );
+}
+
+#[test]
+fn rt033_verify_certificate_rejects_proposal_sender_and_view_mismatch() {
+    let c = Cluster::new(&["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"], info());
+    let leader = &c.nodes[0];
+    let block = 60;
+    // 1. proposal.from != pp.from (inner says SEQ::a, signed by SEQ::b).
+    let spoofed_pp = signed_by(
+        &c,
+        1,
+        &crate::consensus::pre_prepare_message(
+            3,
+            block,
+            0,
+            "SEQ::a",
+            bft::OrderingBlock { proofs: Vec::new() },
+            bft::CanonicalCommitSet {
+                canonical_commits: Vec::new(),
+            },
+        ),
+    );
+    let spoofed_hash = crate::consensus::block_hash_of_evidence(&spoofed_pp.message).unwrap();
+    let prepares = |view: i64, hash: Vec<u8>| -> Vec<bft::SignedMessage> {
+        [0, 1, 2]
+            .into_iter()
+            .map(|i| {
+                signed_by(
+                    &c,
+                    i,
+                    &prepare_message(3, block, view, &c.names[i], hash.clone()),
+                )
+            })
+            .collect()
+    };
+    let bad_sender_cert = bft::ConsensusCertificate {
+        certificate: Some(bft::consensus_certificate::Certificate::PrepareCertificate(
+            bft::PrepareCertificate {
+                pre_prepare: Some(spoofed_pp),
+                prepares: prepares(0, spoofed_hash),
+            },
+        )),
+    };
+    let err = leader
+        .verify_certificate(&bad_sender_cert, 1)
+        .expect_err("proposal.from != pp.from must be rejected");
+    assert!(err.contains("signed as"), "{err}");
+
+    // 2. vote.view_number (0) < proposal.view_number (2) must be rejected.
+    let future_view_pp = signed_by(
+        &c,
+        0,
+        &crate::consensus::pre_prepare_message(
+            3,
+            block,
+            2,
+            "SEQ::a",
+            bft::OrderingBlock { proofs: Vec::new() },
+            bft::CanonicalCommitSet {
+                canonical_commits: Vec::new(),
+            },
+        ),
+    );
+    let future_hash = crate::consensus::block_hash_of_evidence(&future_view_pp.message).unwrap();
+    let mismatched_view_cert = bft::ConsensusCertificate {
+        certificate: Some(bft::consensus_certificate::Certificate::PrepareCertificate(
+            bft::PrepareCertificate {
+                pre_prepare: Some(future_view_pp),
+                prepares: prepares(0, future_hash),
+            },
+        )),
+    };
+    let err = leader
+        .verify_certificate(&mismatched_view_cert, 3)
+        .expect_err("vote.view_number < proposal.view_number must be rejected");
+    assert!(err.contains("precede pre-prepare view"), "{err}");
+}
+
+#[test]
+fn rt031_start_group_bomb_rejected_safely_in_bft_orderer() {
+    use canton_proto::com::digitalasset::canton::version::v1::{
+        untyped_versioned_message::Wrapper, UntypedVersionedMessage,
+    };
+    let mut bomb = Vec::with_capacity(40_000);
+    let start_tag = (999u64 << 3) | 3;
+    let end_tag = (999u64 << 3) | 4;
+    for _ in 0..10_000 {
+        prost::encoding::encode_varint(start_tag, &mut bomb);
+    }
+    for _ in 0..10_000 {
+        prost::encoding::encode_varint(end_tag, &mut bomb);
+    }
+
+    // 1. Raw StartGroup bomb in outer UntypedVersionedMessage is rejected before prost::decode.
+    let err = unwrap_versioned(&bomb, 30)
+        .expect_err("10k-deep StartGroup bomb must fail unwrap_versioned cleanly");
+    assert!(
+        matches!(err, crate::wire::UnwrapError::Undecodable(_)),
+        "unexpected error: {err:?}"
+    );
+
+    // 2. StartGroup bomb inside a valid version-30 UntypedVersionedMessage is rejected cleanly
+    //    by both verify::decode_consensus and ConsensusNode::on_message without stack overflow.
+    let wrapped = UntypedVersionedMessage {
+        wrapper: Some(Wrapper::Data(bomb)),
+        version: 30,
+    }
+    .encode_to_vec();
+    let signed = bft::SignedMessage {
+        message: wrapped,
+        from: "SEQ::a".into(),
+        signature: None,
+    };
+    assert!(
+        crate::verify::decode_consensus(&signed).is_none(),
+        "decode_consensus must reject 10k-deep StartGroup bomb"
+    );
+
+    let mut c = Cluster::new(&["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"], info());
+    let out = c.nodes[0].on_message(signed, 10, 10_000);
+    assert!(
+        out.is_empty(),
+        "ConsensusNode::on_message must drop 10k-deep StartGroup bomb cleanly"
     );
 }

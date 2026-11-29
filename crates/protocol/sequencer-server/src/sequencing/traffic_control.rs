@@ -62,7 +62,12 @@ impl Sequencer {
     pub(super) fn journal_traffic(&self, member: &str) {
         if let Some(journal) = self.inner.journal.get() {
             for line in self.inner.traffic.journal_lines(member) {
-                journal.write(&line);
+                if let Err(err) = journal.write(&line) {
+                    crate::diag::diag_eprintln!(
+                        "JOURNAL write failed for traffic state of {member}: {err}"
+                    );
+                    break;
+                }
             }
         }
     }

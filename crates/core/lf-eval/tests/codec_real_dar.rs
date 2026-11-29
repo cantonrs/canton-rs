@@ -94,11 +94,15 @@ fn wire_round_trip_restores_labels_and_matches_the_positional_encoding() {
 #[test]
 fn encode_follows_schema_order_not_value_order() {
     let schema = template_schema();
-    let Value::Record { tycon, mut fields } = holding_value(10) else {
+    let mut val = holding_value(10);
+    let Value::Record { tycon, fields } = &mut val else {
         unreachable!()
     };
     fields.reverse();
-    let shuffled = Value::Record { tycon, fields };
+    let shuffled = Value::Record {
+        tycon: tycon.clone(),
+        fields: std::mem::take(fields),
+    };
     assert_eq!(
         schema.encode(&shuffled).unwrap(),
         schema.encode(&holding_value(10)).unwrap()
@@ -285,30 +289,39 @@ fn json_numeric_garbage_and_lossy_scale_are_rejected() {
 fn encode_rejects_values_that_do_not_fit_the_schema() {
     let schema = template_schema();
 
-    let Value::Record { tycon, mut fields } = holding_value(10) else {
+    let mut val = holding_value(10);
+    let Value::Record { tycon, fields } = &mut val else {
         unreachable!()
     };
     fields.push(("extra".into(), Value::Unit));
     assert!(matches!(
         schema
-            .encode(&Value::Record { tycon, fields })
+            .encode(&Value::Record {
+                tycon: tycon.clone(),
+                fields: std::mem::take(fields),
+            })
             .unwrap_err(),
         CodecError::UnknownField { field, .. } if field == "extra"
     ));
 
-    let Value::Record { tycon, mut fields } = holding_value(10) else {
+    let mut val = holding_value(10);
+    let Value::Record { tycon, fields } = &mut val else {
         unreachable!()
     };
     fields.retain(|(name, _)| name != "owner");
     assert!(matches!(
         schema
-            .encode(&Value::Record { tycon, fields })
+            .encode(&Value::Record {
+                tycon: tycon.clone(),
+                fields: std::mem::take(fields),
+            })
             .unwrap_err(),
         CodecError::MissingField { field, .. } if field == "owner"
     ));
 
     // Wrong numeric scale in the evaluator value (a model bug, not user input).
-    let Value::Record { tycon, mut fields } = holding_value(10) else {
+    let mut val = holding_value(10);
+    let Value::Record { tycon, fields } = &mut val else {
         unreachable!()
     };
     fields.last_mut().unwrap().1 = Value::Numeric {
@@ -316,7 +329,12 @@ fn encode_rejects_values_that_do_not_fit_the_schema() {
         scale: 2,
     };
     assert!(matches!(
-        schema.encode(&Value::Record { tycon, fields }).unwrap_err(),
+        schema
+            .encode(&Value::Record {
+                tycon: tycon.clone(),
+                fields: std::mem::take(fields),
+            })
+            .unwrap_err(),
         CodecError::NumericScale { scale: 10, .. }
     ));
 

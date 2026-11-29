@@ -29,6 +29,21 @@ pub fn submit_async(service: &ExecutionService, req: &HttpRequest) -> HttpRespon
     submit_inner(service, req, false, true)
 }
 
+/// Parses `packageIdSelectionPreference` from a v2 commands/prepare JSON object (`S-DIAG-002`).
+pub(crate) fn parse_package_selection_preference(cmds: &Json) -> Vec<String> {
+    cmds.get("packageIdSelectionPreference")
+        .and_then(Json::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Json::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Runs a dry-run interpretation for `/v2/interactive-submission/prepare` and reverts all ledger state mutations.
 pub(crate) fn dry_run_prepare_commands(
     service: &ExecutionService,
@@ -66,6 +81,12 @@ pub(crate) fn dry_run_prepare_commands(
             json!([]),
         ));
     }
+    // [CANTON-NOTE: INVARIANT] Enter `packageIdSelectionPreference` BEFORE `preprocess` so
+    // `parse_template` -> `v2_package_id_for_name` resolves `#package-name` according to the
+    // request's preference list and cleans up on drop (`S-DIAG-002`, `DG2-02`).
+    let _pref_guard = crate::service::enter_package_selection_preference(
+        parse_package_selection_preference(cmds),
+    );
     let mut parsed = Vec::new();
     for c in &commands {
         parsed.push(preprocess(service, c)?);
@@ -149,6 +170,12 @@ pub(super) fn submit_inner(
         return resp;
     }
 
+    // [CANTON-NOTE: INVARIANT] Enter `packageIdSelectionPreference` BEFORE `preprocess` so
+    // `parse_template` -> `v2_package_id_for_name` honors caller preferences throughout both
+    // preprocessing and execution, and restores prior thread-local state on drop (`S-DIAG-002`).
+    let _pref_guard = crate::service::enter_package_selection_preference(
+        parse_package_selection_preference(cmds),
+    );
     // [CANTON-NOTE: SEMANTICS] Canton preprocesses every command of a submission (template, fields, choice) before it
     // interprets any: an unknown template in the second command is reported even if the first would fail its `ensure`.
     let mut parsed = Vec::new();
@@ -904,6 +931,11 @@ pub(super) fn contract_from_journal(
             let json_payload =
                 crate::payload_schema::typed_only_contract_json(service, &template_id, &hc.payload)
                     .unwrap_or_else(|| value_json(&hc.payload));
+            let contract_key_hash = service.compute_contract_key_hash_b64(
+                &hc.package_id,
+                &hc.template_id,
+                hc.key.as_ref(),
+            );
             let mut gc = GenericContract {
                 contract_id: hc.contract_id.clone(),
                 package_id: hc.package_id.clone(),
@@ -914,10 +946,10 @@ pub(super) fn contract_from_journal(
                 observers: hc.observers.clone(),
                 witness_parties: hc.signatories.clone(),
                 active: hc.active,
-                key_value: None,
+                key_value: hc.key.clone(),
                 created_at_micros: crate::clock::now_micros(),
                 created_event_blob: String::new(),
-                contract_key_hash: String::new(),
+                contract_key_hash,
                 key_maintainers: Vec::new(),
                 creation_seq: 0,
             };

@@ -7,6 +7,7 @@
 //! the registered member's `sequencer-auth` key); a missing variable panics. Compiled only with the `sequencer-tests` feature:
 //! `scripts/verify-sequencer-connect.sh`.
 #![cfg(feature = "sequencer-tests")]
+#![allow(clippy::unwrap_used, reason = "integration test")]
 
 use canton_participant::sequencer_connect::{ConnectError, SequencerConnect};
 
@@ -608,7 +609,7 @@ fn the_state_hash_of_the_official_sequencer_is_the_hash_of_the_transactions_it_s
         transactions.len()
     );
     // control: another order is another hash
-    let mut reversed = transactions.clone();
+    let mut reversed = transactions;
     reversed.reverse();
     assert_ne!(
         hash,
@@ -646,7 +647,7 @@ fn identity_transactions_without_a_trust_certificate_or_with_a_bad_signature_are
     );
     // a certificate for another participant than the one that registers
     let other = ParticipantIdentity::generate("r-other");
-    let mut mixed = all.clone();
+    let mut mixed = all;
     mixed[2] = other.onboarding_transactions(&synchronizer_uid())[2].clone();
     let why = refused(
         client()
@@ -2302,8 +2303,8 @@ fn rust_creates_sample(
         name: vec!["AssetHolding".into()],
         arg: LfValue::Record(vec![
             LfValue::Party(erin.clone()),
-            LfValue::Party(owner.clone()),
-            LfValue::Party(alice.clone()),
+            LfValue::Party(owner),
+            LfValue::Party(alice),
             LfValue::Text("USD".into()),
             LfValue::Numeric(format!(
                 "{amount}{}",
@@ -2314,7 +2315,7 @@ fn rust_creates_sample(
         // a contract whose recorded stakeholders omit the observer the arguments name: the view does not describe what the engine
         // computes from the arguments
         stakeholders: if wrong_stakeholders {
-            [erin.clone()].into()
+            [erin].into()
         } else {
             stakeholders.iter().cloned().collect()
         },
@@ -2344,7 +2345,7 @@ fn rust_creates_sample(
     // threshold 2. p1 reconstructs the view and compares it hash for hash, so this is not optional. Informees and confirmers are
     // sorted by party id.
     let admin = r.uid();
-    let mut informees = stakeholders.clone();
+    let mut informees = stakeholders;
     informees.push(admin.clone());
     informees.sort();
     informees.dedup();
@@ -2604,7 +2605,7 @@ fn rust_creates_keyed_pact(
         arg: LfValue::Record(vec![
             LfValue::Party(erin.clone()),
             LfValue::Party(erin.clone()),
-            LfValue::Party(alice.clone()),
+            LfValue::Party(alice),
             LfValue::Text(tag.into()),
         ]),
         signatories: signatories.iter().cloned().collect(),
@@ -2628,7 +2629,7 @@ fn rust_creates_keyed_pact(
         KeyResolutionWithMaintainers {
             key: Some(GlobalKey {
                 template_id: Identifier {
-                    package_id: package_id.clone(),
+                    package_id,
                     module_name: vec!["Keyed".into()],
                     name: vec!["KeyedPact".into()],
                 }
@@ -2646,7 +2647,7 @@ fn rust_creates_keyed_pact(
                     key_hash.to_vec()
                 },
             }),
-            maintainers: vec![erin.clone()],
+            maintainers: vec![erin],
             contract_ids: vec![],
         }
     };
@@ -2677,7 +2678,7 @@ fn rust_creates_keyed_pact(
     // threshold 2. p1 reconstructs the view and compares it hash for hash, so this is not optional. Informees and confirmers are
     // sorted by party id.
     let admin = r.uid();
-    let mut informees = stakeholders.clone();
+    let mut informees = stakeholders;
     informees.push(admin.clone());
     informees.sort();
     informees.dedup();
@@ -3530,11 +3531,7 @@ fn rust_receives_an_exercise_from_p1(
     let contract_id = line.rsplit('=').next().unwrap().trim().to_string();
     assert_ne!(contract_id, "?", "{line}");
     // then exercises `choice` on it as the bank
-    let actor = if actor_is_owner {
-        erin.clone()
-    } else {
-        alice.clone()
-    };
+    let actor = if actor_is_owner { erin.clone() } else { alice };
     // `SplitTransfer` creates a holding owned by the recipient, who has to authorize it: the command acts as the recipient too
     let actor = match (choice, new_owner) {
         ("SplitTransfer", Some(args)) => format!("{actor}+{}", args.split(',').nth(1).unwrap()),
@@ -3715,7 +3712,6 @@ fn the_rust_participant_replays_an_exercise_p1_submitted_and_confirms_it() {
                     )
                 })
                 .collect(),
-            exhaustive_keys: Vec::new(),
         }
     );
     assert!(
@@ -3968,7 +3964,7 @@ fn the_rust_engine_refuses_a_transfer_whose_created_contract_is_not_what_the_eng
     // (its signatories now differ from what the arguments give only if the stated ones are not updated: they are the old ones)
     assert!(check_exercise_view(&engine, &other_owner, &common).is_err());
     // a contract id that was not derived from this view: the exercise view at another position
-    let mut elsewhere = view.clone();
+    let mut elsewhere = view;
     elsewhere.position = vec![vec![true]];
     assert_eq!(
         check_exercise_view(&engine, &elsewhere, &common).unwrap_err(),
@@ -4338,7 +4334,7 @@ fn r16_official_p1_parent_and_subview_informees_verified_under_topology() {
     let sync_info = c.synchronizer_id().expect("synchronizer id");
 
     let chain_engine = vc::Engine::load(std::path::Path::new(&var("CANTON_RS_CHAIN_DAR"))).unwrap();
-    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("CANTON_RS_MEMBER_M1"));
+    let mediator_keys = signing_keys_of(&mut c, r, &token, &var("CANTON_RS_MEMBER_M1"));
     let mut config = runtime_config(
         r,
         &got.party,
@@ -4561,7 +4557,7 @@ fn the_rust_engine_refuses_a_subview_that_does_not_check_out() {
         N::ContractIdDiffers
     );
     // the view's informees do not cover the stakeholders of the contract it creates
-    let mut fewer = view.clone();
+    let mut fewer = view;
     fewer.common_data.informees.retain(|i| i != &got.party);
     assert!(matches!(
         check_view(&engine, &fewer, &common).unwrap_err(),
@@ -4827,7 +4823,7 @@ fn the_rust_participant_refuses_to_use_a_contract_twice_or_before_it_exists() {
     assert!(l.resolve(create_time, true).unwrap());
     // the same creation again: the contract exists
     assert_eq!(
-        l.begin(create_time + 1, create_effects.clone()),
+        l.begin(create_time + 1, create_effects),
         Err(Conflict::ContractAlreadyExists(id.clone()))
     );
     // two exercises at once: the second finds the contract locked by the first
@@ -4846,9 +4842,9 @@ fn the_rust_participant_refuses_to_use_a_contract_twice_or_before_it_exists() {
     assert!(l.resolve(settle_time + 2, true).unwrap());
     // the settle played again after its approval: the contract is archived, and by which request
     assert_eq!(
-        l.begin(settle_time + 3, settle_effects.clone()),
+        l.begin(settle_time + 3, settle_effects),
         Err(Conflict::ArchivedContract {
-            id: id.clone(),
+            id,
             by_request: settle_time + 2
         })
     );
@@ -4884,7 +4880,7 @@ fn the_rust_participant_refuses_to_use_a_contract_twice_or_before_it_exists() {
         )
         .unwrap()]
     ));
-    let mut tampered = signed.clone();
+    let mut tampered = signed;
     *tampered.last_mut().unwrap() ^= 1;
     assert!(!canton_participant::view_acs::mediator_signed(
         &event.envelope_signatures[i],
@@ -6373,7 +6369,7 @@ fn rust_sends_a_root_view_to_p1(
     );
     let admin = r.uid();
     let mut informees: Vec<String> = parties.iter().map(|p| p.to_string()).collect();
-    informees.push(alice.clone());
+    informees.push(alice);
     informees.push(admin.clone());
     informees.sort();
     informees.dedup();
@@ -6516,7 +6512,7 @@ fn rust_sends_a_root_view_to_p1(
         ),
     )
     .expect("the sequencer accepts the responses");
-    (request_id, full.root_hash.clone())
+    (request_id, full.root_hash)
 }
 
 /// The participant data of a consuming `Settle` of the contract `created`, exercised by `erin`.
@@ -6735,7 +6731,7 @@ fn the_discriminator_of_a_contract_created_inside_an_exercise_comes_from_a_seed_
         check_discriminators(&view, prepared - 1),
         Err(N::DiscriminatorDiffers { .. })
     ));
-    let mut other_seed = view.clone();
+    let mut other_seed = view;
     let Some(Description::Exercise(e)) = other_seed
         .participant_data
         .action_description
@@ -7516,7 +7512,7 @@ fn the_quorums_of_the_views_p1_makes_are_the_ones_the_receiver_derives_from_thei
     );
     assert_quorums_checked(&view, &admin);
     // dropping the second quorum of the transfer is not the view its contents give
-    let mut without_second = view.clone();
+    let mut without_second = view;
     without_second.common_data.quorums.pop();
     assert!(matches!(
         canton_participant::view_conformance::check_quorums(&without_second, Some(&admin)),
@@ -8964,7 +8960,7 @@ fn the_official_mediator_approves_a_create_and_a_settle_the_submit_module_built(
         module: vec!["AssetHolding".into()],
         name: vec!["AssetHolding".into()],
         signatories: vec![erin.clone()],
-        stakeholders: vec![erin.clone(), alice.clone()],
+        stakeholders: vec![erin.clone(), alice],
     };
     let now = c
         .sequencer_time(&r.member(), &synchronizer, Some(&token))
@@ -8977,11 +8973,11 @@ fn the_official_mediator_approves_a_create_and_a_settle_the_submit_module_built(
             "Settle",
             canton_participant::contract_wire::LfValue::Record(vec![]),
             true,
-            &[erin.clone()],
+            std::slice::from_ref(&erin),
             vec![],
         )],
         &[p1, me],
-        &[erin.clone()],
+        std::slice::from_ref(&erin),
         &unique("settle"),
         now,
         None,
@@ -9128,10 +9124,10 @@ fn the_official_participant_confirms_an_exercise_that_creates_a_contract() {
                 &stored,
                 "Transfer",
                 canton_participant::contract_wire::LfValue::Record(vec![
-                    canton_participant::contract_wire::LfValue::Party(erin.clone()),
+                    canton_participant::contract_wire::LfValue::Party(erin),
                 ]),
                 true,
-                &[gwen.clone()],
+                std::slice::from_ref(&gwen),
                 vec![1],
             ),
             canton_participant::view_tree::Action::Create(
@@ -9149,7 +9145,7 @@ fn the_official_participant_confirms_an_exercise_that_creates_a_contract() {
             ),
         ],
         &[p1, me],
-        &[gwen.clone()],
+        std::slice::from_ref(&gwen),
         &unique("xfer-transfer"),
         now,
         Some(&plan),
@@ -9281,7 +9277,7 @@ fn the_official_participant_confirms_a_nested_exercise_in_one_view() {
                         ),
                     ]),
                     false,
-                    &[gwen.clone()],
+                    std::slice::from_ref(&gwen),
                     vec![1],
                 ),
                 exercise_node(
@@ -9289,12 +9285,12 @@ fn the_official_participant_confirms_a_nested_exercise_in_one_view() {
                     "Touch",
                     canton_participant::contract_wire::LfValue::Record(vec![]),
                     touch_consumes,
-                    &[gwen.clone()],
+                    std::slice::from_ref(&gwen),
                     vec![],
                 ),
             ],
             &[p1.clone(), me.clone()],
-            &[gwen.clone()],
+            std::slice::from_ref(&gwen),
             &unique("nested-run"),
             at,
             None,
@@ -9519,7 +9515,7 @@ fn the_official_participant_confirms_a_subtree_with_a_fetch_and_a_nested_create(
                         LfValue::ContractId(touched.contract_id_hex.clone()),
                     ]),
                     false,
-                    &[gwen.clone()],
+                    std::slice::from_ref(&gwen),
                     vec![1, 2, 4],
                 ),
                 canton_participant::view_tree::Action::Fetch {
@@ -9532,14 +9528,14 @@ fn the_official_participant_confirms_a_subtree_with_a_fetch_and_a_nested_create(
                     "Touch",
                     LfValue::Record(vec![]),
                     touch_consumes,
-                    &[gwen.clone()],
+                    std::slice::from_ref(&gwen),
                     vec![3],
                 ),
                 new_contract(&receipt_name, &receipt_arg, &receipt_hash, &both),
                 new_contract(&log_name, &log_arg, &log_hash, &log_signatories),
             ],
             &[p1.clone(), me.clone()],
-            &[gwen.clone()],
+            std::slice::from_ref(&gwen),
             &unique("tree-run"),
             at,
             None,
@@ -9693,7 +9689,7 @@ fn the_rust_participant_confirms_a_tree_p1_submits_as_a_fetch_view_and_a_touch_v
         vc::check_fetch_view(&fetch_engine, &stranger),
         Err(vc::Nonconformance::ActionDiffers(_))
     ));
-    let mut consuming = fetch.clone();
+    let mut consuming = fetch;
     consuming.participant_data.core_inputs[0].consumed = true;
     assert!(matches!(
         vc::check_fetch_view(&fetch_engine, &consuming),
@@ -9948,7 +9944,7 @@ fn the_official_participant_confirms_a_subview_the_rust_participant_built() {
             tx,
             &[p1.clone(), me.clone()],
             &hosting,
-            &[gwen.clone()],
+            std::slice::from_ref(&gwen),
             &unique("subview-run"),
             at,
             None,
@@ -10149,7 +10145,7 @@ fn the_official_participant_confirms_a_third_level_subview_the_rust_participant_
             tx,
             &[p1.clone(), me.clone()],
             &hosting,
-            &[gwen.clone()],
+            std::slice::from_ref(&gwen),
             &unique("subview-run"),
             at,
             None,
@@ -10418,7 +10414,7 @@ fn the_official_participant_confirms_an_exercise_that_fetches_by_key_the_rust_pa
             t,
             &[p1.clone(), me.clone()],
             &hosting,
-            &[erin.clone()],
+            std::slice::from_ref(&erin),
             &unique("bykey-run"),
             at,
             None,
@@ -10547,7 +10543,7 @@ fn the_official_participant_confirms_an_exercise_through_an_interface_the_rust_p
             t,
             &[p1.clone(), me.clone()],
             &hosting,
-            &[erin.clone()],
+            std::slice::from_ref(&erin),
             &unique("iface-run"),
             at,
             None,
@@ -10578,7 +10574,6 @@ fn the_official_participant_confirms_an_exercise_through_an_interface_the_rust_p
 /// exercise are the recorded ones with the party ids swapped for parties this test hosts, and the times set to the request's ledger time.
 #[test]
 fn the_official_participant_confirms_a_splice_exercise_the_rust_participant_built() {
-    use canton_participant::contract_wire::LfValue;
     use canton_participant::submit::{build_create, Context, Create, Os, Peer, StoredContract};
     use canton_participant::value_forms::{forms, lf_form};
     use canton_participant::view_tree::{
@@ -11012,8 +11007,8 @@ fn the_official_participant_confirms_recorded_splice_transactions_the_rust_parti
         p == official_dso || p == official_sv || p == official_provider || p == official_user
     };
 
-    let mut send_create = |c: &mut SequencerConnect,
-                           event: &serde_json::Value|
+    let send_create = |c: &mut SequencerConnect,
+                       event: &serde_json::Value|
      -> Result<(StoredContract, lf_eval::Contract), String> {
         let template_id = event["template_id"].as_str().unwrap();
         let (package, local) = template_id.split_once(':').unwrap();
@@ -11193,11 +11188,14 @@ fn the_official_participant_confirms_recorded_splice_transactions_the_rust_parti
         // the transaction's ledger time on the replay's clock; the sequencer's time is the real one
         let at_real = now(&mut c);
         let at = lf_eval::scan_state::parse_micros(&effective).unwrap() + delta;
-        let attempt = (|| -> Result<(Transaction, Vec<usize>, BTreeMap<usize, lf_eval::Contract>), String> {
+        type ReplayAttempt = (Transaction, Vec<usize>, BTreeMap<usize, lf_eval::Contract>);
+        let attempt = (|| -> Result<ReplayAttempt, String> {
             let mut engine = lf_eval::Engine::new(&world);
             engine.set_time_micros(at);
             for (id, contract) in &state {
-                engine.import_contract(contract.clone()).map_err(|e| format!("import {id}: {e}"))?;
+                engine
+                    .import_contract(contract.clone())
+                    .map_err(|e| format!("import {id}: {e}"))?;
                 engine.disclose(id);
             }
             // every root command runs in the one engine session: the transaction has them as its roots, in order
@@ -11213,23 +11211,48 @@ fn the_official_participant_confirms_recorded_splice_transactions_the_rust_parti
                     let choice_types = types.choice(package, local, choice)?;
                     let mut known = ours.clone();
                     known.extend(made_here.clone());
-                    let json = render(&root_event["choice_argument"], &known, &effective, at).ok_or("the argument names a contract this test does not have")?;
+                    let json = render(&root_event["choice_argument"], &known, &effective, at)
+                        .ok_or("the argument names a contract this test does not have")?;
                     let argument = types.decode(&choice_types.argument, &json)?;
-                    let actors: Vec<String> = root_event["acting_parties"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().replace(&official_dso, &dso).replace(&official_sv, &sv).replace(&official_provider, &provider).replace(&official_user, &user)).collect();
+                    let actors: Vec<String> = root_event["acting_parties"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|p| {
+                            p.as_str()
+                                .unwrap()
+                                .replace(&official_dso, &dso)
+                                .replace(&official_sv, &sv)
+                                .replace(&official_provider, &provider)
+                                .replace(&official_user, &user)
+                        })
+                        .collect();
                     let actor_refs: Vec<&str> = actors.iter().map(String::as_str).collect();
-                    let created_before = engine.events().iter().filter(|e| matches!(e, lf_eval::EngineEvent::Create { .. })).count();
-                    engine.exercise_as(&actor_refs, &mine.contract_id_hex, choice, &argument).map_err(|e| format!("the engine refuses: {e}"))?;
+                    let created_before = engine
+                        .events()
+                        .iter()
+                        .filter(|e| matches!(e, lf_eval::EngineEvent::Create { .. }))
+                        .count();
+                    engine
+                        .exercise_as(&actor_refs, &mine.contract_id_hex, choice, &argument)
+                        .map_err(|e| format!("the engine refuses: {e}"))?;
                     // the recorded ids of what this root created, in event order, stand for the engine's ids of the same contracts
                     let engine_new: Vec<String> = engine
                         .events()
                         .iter()
                         .filter_map(|e| match e {
-                            lf_eval::EngineEvent::Create { contract_id, .. } => Some(contract_id.clone()),
+                            lf_eval::EngineEvent::Create { contract_id, .. } => {
+                                Some(contract_id.clone())
+                            }
                             _ => None,
                         })
                         .skip(created_before)
                         .collect();
-                    fn official_creates(id: &str, events: &serde_json::Map<String, serde_json::Value>, out: &mut Vec<String>) {
+                    fn official_creates(
+                        id: &str,
+                        events: &serde_json::Map<String, serde_json::Value>,
+                        out: &mut Vec<String>,
+                    ) {
                         let e = &events[id];
                         if e["event_type"] == "created_event" {
                             out.push(e["contract_id"].as_str().unwrap().to_string());
@@ -11239,11 +11262,23 @@ fn the_official_participant_confirms_recorded_splice_transactions_the_rust_parti
                         }
                     }
                     let mut official_new = Vec::new();
-                    official_creates(root_event["event_id"].as_str().unwrap(), events, &mut official_new);
+                    official_creates(
+                        root_event["event_id"].as_str().unwrap(),
+                        events,
+                        &mut official_new,
+                    );
                     for (official, engine_id) in official_new.into_iter().zip(engine_new) {
                         made_here.insert(
                             official,
-                            StoredContract { contract_id_hex: engine_id, instance: Vec::new(), package_id: String::new(), module: Vec::new(), name: Vec::new(), signatories: Vec::new(), stakeholders: Vec::new() },
+                            StoredContract {
+                                contract_id_hex: engine_id,
+                                instance: Vec::new(),
+                                package_id: String::new(),
+                                module: Vec::new(),
+                                name: Vec::new(),
+                                signatories: Vec::new(),
+                                stakeholders: Vec::new(),
+                            },
                         );
                     }
                     Ok(())
@@ -11253,7 +11288,11 @@ fn the_official_participant_confirms_recorded_splice_transactions_the_rust_parti
                     // a later root that needs what an earlier root of the same transaction created cannot be built yet (the builder promises
                     // no ids): the transaction is sent with the roots that ran
                     Err(why) if executed > 0 => {
-                        eprintln!("SPLICE REPLAY {label}: root {} cut: {}", executed + 1, why.chars().take(300).collect::<String>());
+                        eprintln!(
+                            "SPLICE REPLAY {label}: root {} cut: {}",
+                            executed + 1,
+                            why.chars().take(300).collect::<String>()
+                        );
                         break;
                     }
                     Err(e) => return Err(e),
@@ -11265,12 +11304,17 @@ fn the_official_participant_confirms_recorded_splice_transactions_the_rust_parti
             let mut open: Vec<usize> = Vec::new();
             let mut created_contracts: BTreeMap<usize, lf_eval::Contract> = BTreeMap::new();
             let mut temp_ids: BTreeMap<String, usize> = BTreeMap::new();
-            let stored_of = |id: &str, temp_ids: &BTreeMap<String, usize>, created: &BTreeMap<usize, lf_eval::Contract>| -> Result<StoredContract, String> {
+            let stored_of = |id: &str,
+                             temp_ids: &BTreeMap<String, usize>,
+                             created: &BTreeMap<usize, lf_eval::Contract>|
+             -> Result<StoredContract, String> {
                 if let Some(c) = ours_by_id.get(id) {
                     return Ok(c.clone());
                 }
                 // a contract this transaction creates: its instance is known once the first build has made it
-                let node = temp_ids.get(id).ok_or_else(|| format!("{id} is a contract this test did not create"))?;
+                let node = temp_ids
+                    .get(id)
+                    .ok_or_else(|| format!("{id} is a contract this test did not create"))?;
                 let c = &created[node];
                 let (module, name) = c.template_id.split_once(':').unwrap();
                 let mut stakeholders = c.signatories.clone();
@@ -11289,13 +11333,26 @@ fn the_official_participant_confirms_recorded_splice_transactions_the_rust_parti
             };
             for event in &journal {
                 let depth = match event {
-                    lf_eval::EngineEvent::Create { depth, .. } | lf_eval::EngineEvent::Exercise { depth, .. } | lf_eval::EngineEvent::Fetch { depth, .. } => *depth,
+                    lf_eval::EngineEvent::Create { depth, .. }
+                    | lf_eval::EngineEvent::Exercise { depth, .. }
+                    | lf_eval::EngineEvent::Fetch { depth, .. } => *depth,
                 };
                 open.truncate(depth);
                 let node = match event {
-                    lf_eval::EngineEvent::Exercise { contract_id, choice, consuming, actors, argument, interface_id, .. } => {
+                    lf_eval::EngineEvent::Exercise {
+                        contract_id,
+                        choice,
+                        consuming,
+                        actors,
+                        argument,
+                        interface_id,
+                        ..
+                    } => {
                         let contract = stored_of(contract_id, &temp_ids, &created_contracts)?;
-                        let (p, l) = (contract.package_id.clone(), format!("{}:{}", contract.module.join("."), contract.name.join(".")));
+                        let (p, l) = (
+                            contract.package_id.clone(),
+                            format!("{}:{}", contract.module.join("."), contract.name.join(".")),
+                        );
                         let ct = match interface_id {
                             None => types.choice(&p, &l, choice)?,
                             Some(id) => {
@@ -11314,9 +11371,21 @@ fn the_official_participant_confirms_recorded_splice_transactions_the_rust_parti
                             children: Vec::new(),
                         }
                     }
-                    lf_eval::EngineEvent::Fetch { contract_id, authorizers, interface_id, .. } => Action::Fetch { contract: stored_of(contract_id, &temp_ids, &created_contracts)?, actors: authorizers.clone(), interface_id: interface_id.clone() },
+                    lf_eval::EngineEvent::Fetch {
+                        contract_id,
+                        authorizers,
+                        interface_id,
+                        ..
+                    } => Action::Fetch {
+                        contract: stored_of(contract_id, &temp_ids, &created_contracts)?,
+                        actors: authorizers.clone(),
+                        interface_id: interface_id.clone(),
+                    },
                     lf_eval::EngineEvent::Create { contract_id, .. } => {
-                        let contract = engine.contract(contract_id).ok_or("a created contract the engine does not know")?.clone();
+                        let contract = engine
+                            .contract(contract_id)
+                            .ok_or("a created contract the engine does not know")?
+                            .clone();
                         let ty = types.template(&contract.package_id, &contract.template_id)?;
                         let (arg, hash_arg) = forms(&types, &ty, &contract.payload)?;
                         let (module, name) = contract.template_id.split_once(':').unwrap();
@@ -11333,8 +11402,8 @@ fn the_official_participant_confirms_recorded_splice_transactions_the_rust_parti
                             hash_arg,
                             signatories: contract.signatories.clone(),
                             stakeholders,
-                        key: None,
-});
+                            key: None,
+                        });
                         temp_ids.insert(contract_id.clone(), nodes.len());
                         created_contracts.insert(nodes.len(), contract);
                         node
@@ -11353,29 +11422,56 @@ fn the_official_participant_confirms_recorded_splice_transactions_the_rust_parti
             }
             for node in &nodes {
                 let parties: Vec<&String> = match node {
-                    Action::Create(c) => c.signatories.iter().chain(c.stakeholders.iter()).collect(),
-                    Action::Exercise { actors, contract, .. } => actors.iter().chain(contract.stakeholders.iter()).collect(),
-                    Action::Fetch { actors, contract, .. } => actors.iter().chain(contract.stakeholders.iter()).collect(),
+                    Action::Create(c) => {
+                        c.signatories.iter().chain(c.stakeholders.iter()).collect()
+                    }
+                    Action::Exercise {
+                        actors, contract, ..
+                    } => actors.iter().chain(contract.stakeholders.iter()).collect(),
+                    Action::Fetch {
+                        actors, contract, ..
+                    } => actors.iter().chain(contract.stakeholders.iter()).collect(),
                     Action::Lookup(k, _) => k.maintainers.iter().collect(),
                     Action::Rollback { .. } => Vec::new(),
                 };
-                if parties.iter().any(|p| **p != dso && **p != sv && **p != provider && **p != user) {
+                if parties
+                    .iter()
+                    .any(|p| **p != dso && **p != sv && **p != provider && **p != user)
+                {
                     return Err("a party that is not hosted".into());
                 }
             }
             let consumed: Vec<usize> = journal
                 .iter()
-                .enumerate()
-                .filter_map(|(_, e)| match e {
-                    lf_eval::EngineEvent::Exercise { consuming: true, .. } => Some(0),
+                .filter_map(|e| match e {
+                    lf_eval::EngineEvent::Exercise {
+                        consuming: true, ..
+                    } => Some(0),
                     _ => None,
                 })
                 .collect();
-            let roots: Vec<usize> = journal.iter().enumerate().filter_map(|(i, e)| match e { lf_eval::EngineEvent::Create { depth: 0, .. } | lf_eval::EngineEvent::Exercise { depth: 0, .. } | lf_eval::EngineEvent::Fetch { depth: 0, .. } => Some(i), _ => None }).collect();
-            Ok((Transaction { nodes, roots, keys: Vec::new(), temp_ids,
-package_preference: Default::default(),
-ledger_time: None,
-}, consumed, created_contracts))
+            let roots: Vec<usize> = journal
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| match e {
+                    lf_eval::EngineEvent::Create { depth: 0, .. }
+                    | lf_eval::EngineEvent::Exercise { depth: 0, .. }
+                    | lf_eval::EngineEvent::Fetch { depth: 0, .. } => Some(i),
+                    _ => None,
+                })
+                .collect();
+            Ok((
+                Transaction {
+                    nodes,
+                    roots,
+                    keys: Vec::new(),
+                    temp_ids,
+                    package_preference: Default::default(),
+                    ledger_time: None,
+                },
+                consumed,
+                created_contracts,
+            ))
         })();
         let (tx, _, created_contracts) = match attempt {
             Ok(t) => t,
@@ -11920,7 +12016,7 @@ fn the_official_participant_confirms_a_rename_of_a_keyed_contract_the_rust_parti
             t,
             &[p1.clone(), me.clone()],
             &hosting,
-            &[erin.clone()],
+            std::slice::from_ref(&erin),
             &unique("rename-run"),
             at,
             None,
@@ -12126,7 +12222,7 @@ fn the_official_participant_confirms_an_exercise_that_looks_a_key_up_the_rust_pa
             t,
             &[p1.clone(), me.clone()],
             &hosting,
-            &[erin.clone()],
+            std::slice::from_ref(&erin),
             &unique("lookup-run"),
             at,
             None,
@@ -12240,15 +12336,10 @@ fn the_official_participant_confirms_an_exercise_that_looks_a_key_up_the_rust_pa
 #[test]
 fn the_official_participant_confirms_an_exercise_whose_try_block_rolled_back_a_create_the_rust_participant_built(
 ) {
-    use canton_participant::contract_id::HashValue;
     use canton_participant::contract_wire::LfValue;
-    use canton_participant::submit::{
-        build_create, Context, Create, NewKey, Os, Peer, StoredContract,
-    };
+    use canton_participant::submit::{build_create, Context, Create, Os, Peer, StoredContract};
     use canton_participant::value_forms::forms;
-    use canton_participant::view_tree::{
-        build_transaction, view_positions, Action, KeyUse, Transaction,
-    };
+    use canton_participant::view_tree::{build_transaction, view_positions, Action, Transaction};
     let package_id = var("CANTON_RS_LOOKUP_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-lookup"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
@@ -12277,20 +12368,6 @@ fn the_official_participant_confirms_an_exercise_whose_try_block_rolled_back_a_c
     let value = lf_eval::Value::Record {
         tycon: Some("Lookup:Scratch".into()),
         fields: vec![("owner".into(), lf_eval::Value::Party(erin.clone()))],
-    };
-    let key_hash = |name: &str| HashValue::Record {
-        module: vec!["DA".into(), "Types".into()],
-        name: vec!["Tuple2".into()],
-        fields: vec![
-            ("_1".into(), HashValue::Party(erin.clone())),
-            ("_2".into(), HashValue::Text(name.into())),
-        ],
-    };
-    let key_value = |name: &str| {
-        LfValue::Record(vec![
-            LfValue::Party(erin.clone()),
-            LfValue::Text(name.into()),
-        ])
     };
     let now = |c: &mut SequencerConnect| {
         c.sequencer_time(&r.member(), &synchronizer, Some(&token))
@@ -12368,7 +12445,7 @@ fn the_official_participant_confirms_an_exercise_whose_try_block_rolled_back_a_c
             t,
             &[p1.clone(), me.clone()],
             &hosting,
-            &[erin.clone()],
+            std::slice::from_ref(&erin),
             &unique("rollback-run"),
             at,
             None,
@@ -12548,7 +12625,7 @@ fn the_official_participant_confirms_a_view_inside_a_rollback_the_rust_participa
             tx,
             &[p1.clone(), me.clone()],
             &hosting,
-            &[gwen.clone()],
+            std::slice::from_ref(&gwen),
             &unique("subview-run"),
             at,
             None,
@@ -12723,7 +12800,7 @@ fn the_official_participant_confirms_a_fetch_through_an_interface_the_rust_parti
             tx,
             &[p1.clone(), me.clone()],
             &hosting,
-            &[gwen.clone()],
+            std::slice::from_ref(&gwen),
             &unique("subview-run"),
             at,
             None,
@@ -12757,15 +12834,10 @@ fn the_official_participant_confirms_a_fetch_through_an_interface_the_rust_parti
 #[test]
 fn the_official_participant_confirms_a_create_that_comes_after_a_rollback_the_rust_participant_built(
 ) {
-    use canton_participant::contract_id::HashValue;
     use canton_participant::contract_wire::LfValue;
-    use canton_participant::submit::{
-        build_create, Context, Create, NewKey, Os, Peer, StoredContract,
-    };
+    use canton_participant::submit::{build_create, Context, Create, Os, Peer, StoredContract};
     use canton_participant::value_forms::forms;
-    use canton_participant::view_tree::{
-        build_transaction, view_positions, Action, KeyUse, Transaction,
-    };
+    use canton_participant::view_tree::{build_transaction, view_positions, Action, Transaction};
     let package_id = var("CANTON_RS_LOOKUP_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-rbseq"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
@@ -12794,20 +12866,6 @@ fn the_official_participant_confirms_a_create_that_comes_after_a_rollback_the_ru
     let value = lf_eval::Value::Record {
         tycon: Some("Lookup:Scratch".into()),
         fields: vec![("owner".into(), lf_eval::Value::Party(erin.clone()))],
-    };
-    let key_hash = |name: &str| HashValue::Record {
-        module: vec!["DA".into(), "Types".into()],
-        name: vec!["Tuple2".into()],
-        fields: vec![
-            ("_1".into(), HashValue::Party(erin.clone())),
-            ("_2".into(), HashValue::Text(name.into())),
-        ],
-    };
-    let key_value = |name: &str| {
-        LfValue::Record(vec![
-            LfValue::Party(erin.clone()),
-            LfValue::Text(name.into()),
-        ])
     };
     let now = |c: &mut SequencerConnect| {
         c.sequencer_time(&r.member(), &synchronizer, Some(&token))
@@ -12901,7 +12959,7 @@ fn the_official_participant_confirms_a_create_that_comes_after_a_rollback_the_ru
             t,
             &[p1.clone(), me.clone()],
             &hosting,
-            &[erin.clone()],
+            std::slice::from_ref(&erin),
             &unique("rollback-run"),
             at,
             None,
@@ -12970,7 +13028,7 @@ fn the_official_participant_confirms_an_interface_of_another_package_the_rust_pa
             .unwrap()
             .unwrap()
     };
-    let mut create = |c: &mut SequencerConnect, template: &str| -> StoredContract {
+    let create = |c: &mut SequencerConnect, template: &str| -> StoredContract {
         let value = lf_eval::Value::Record {
             tycon: Some(format!("XIface:{template}")),
             fields: vec![("owner".into(), lf_eval::Value::Party(erin.clone()))],
@@ -13024,7 +13082,7 @@ fn the_official_participant_confirms_an_interface_of_another_package_the_rust_pa
             t,
             &[p1.clone(), me.clone()],
             &hosting,
-            &[erin.clone()],
+            std::slice::from_ref(&erin),
             &unique("xiface-run"),
             at,
             None,
@@ -13054,7 +13112,7 @@ fn the_official_participant_confirms_an_interface_of_another_package_the_rust_pa
     // the driver's choice fetches the gadget through the foreign interface (a node of the same view)
     let peek = one(vec![
         Action::Exercise {
-            contract: driver.clone(),
+            contract: driver,
             choice: "Peek".into(),
             argument: Some(LfValue::Record(vec![LfValue::ContractId(
                 gadget.contract_id_hex.clone(),
@@ -13266,7 +13324,7 @@ fn the_official_participant_confirms_a_parent_view_that_states_the_key_of_its_su
             name: vec!["Tuple2".into()],
             fields: vec![
                 ("_1".into(), HashValue::Party(dave.clone())),
-                ("_2".into(), HashValue::Text(tag.clone())),
+                ("_2".into(), HashValue::Text(tag)),
             ],
         },
         maintainers: vec![dave.clone()],
@@ -13318,7 +13376,7 @@ fn the_official_participant_confirms_a_parent_view_that_states_the_key_of_its_su
             t,
             &[p1.clone(), me.clone(), p2.clone()],
             &hosting,
-            &[erin.clone()],
+            std::slice::from_ref(&erin),
             &unique("keysub-run"),
             at,
             None,
@@ -14174,6 +14232,11 @@ fn build_sample_create_envelopes_for(
     }
 }
 
+struct DifferentialSubmission<'a> {
+    envelopes: &'a [(Vec<String>, Vec<u8>)],
+    max_sequencing_time_micros: i64,
+}
+
 fn send_and_receive_runtime_steps(
     r: &canton_participant::topology_wire::ParticipantIdentity,
     c: &mut SequencerConnect,
@@ -14181,8 +14244,7 @@ fn send_and_receive_runtime_steps(
     runtime: &mut rt::Runtime,
     mut observer: Option<&mut rt::Runtime>,
     cursor: &mut i64,
-    envelopes: &[(Vec<String>, Vec<u8>)],
-    max_sequencing_time_micros: i64,
+    submission: DifferentialSubmission<'_>,
 ) -> (i64, rt::Step, Option<rt::Step>) {
     use canton_participant::sequencing_wire as sw;
     let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
@@ -14190,8 +14252,8 @@ fn send_and_receive_runtime_steps(
     let req = sw::submission_request_to_groups(
         &r.member(),
         &message_id,
-        envelopes,
-        max_sequencing_time_micros,
+        submission.envelopes,
+        submission.max_sequencing_time_micros,
     );
     c.send_async(
         &r.member(),
@@ -14442,8 +14504,10 @@ fn mutated_requests_match_official_p1_verdicts() {
         &mut runtime,
         Some(&mut observer_rt),
         &mut cursor,
-        &valid.envelopes,
-        valid.max_sequencing_time_micros,
+        DifferentialSubmission {
+            envelopes: &valid.envelopes,
+            max_sequencing_time_micros: valid.max_sequencing_time_micros,
+        },
     );
     assert_eq!(valid_step.to_send.len(), 1, "{:#?}", valid_step.notes);
     assert_eq!(valid_step.to_send[0].decision().outcome, Outcome::Approve);
@@ -14503,8 +14567,10 @@ fn mutated_requests_match_official_p1_verdicts() {
         &mut runtime,
         Some(&mut observer_rt),
         &mut cursor,
-        &valid.envelopes,
-        now_replay + 60_000_000,
+        DifferentialSubmission {
+            envelopes: &valid.envelopes,
+            max_sequencing_time_micros: now_replay + 60_000_000,
+        },
     );
     assert_eq!(replay_step.to_send.len(), 1, "{:#?}", replay_step.notes);
     let (r_replay_code, r_replay_mal) =
@@ -14597,8 +14663,10 @@ fn mutated_requests_match_official_p1_verdicts() {
         &mut runtime,
         None,
         &mut cursor,
-        &bad_time.envelopes,
-        bad_time.max_sequencing_time_micros,
+        DifferentialSubmission {
+            envelopes: &bad_time.envelopes,
+            max_sequencing_time_micros: bad_time.max_sequencing_time_micros,
+        },
     );
     let time_decision = time_step.to_send[0].decision();
     let (rust_time_code, rust_time_mal) = extract_rust_verdict_code(&time_decision.outcome);
@@ -14663,8 +14731,10 @@ fn mutated_requests_match_official_p1_verdicts() {
             &mut runtime,
             None,
             &mut cursor,
-            &built.envelopes,
-            built.max_sequencing_time_micros,
+            DifferentialSubmission {
+                envelopes: &built.envelopes,
+                max_sequencing_time_micros: built.max_sequencing_time_micros,
+            },
         );
         let decision = step.to_send[0].decision();
         let (rust_code, rust_malformed) = extract_rust_verdict_code(&decision.outcome);
@@ -14735,8 +14805,10 @@ fn mutated_requests_match_official_p1_verdicts() {
         &mut runtime,
         None,
         &mut cursor,
-        &valid_fiona.envelopes,
-        valid_fiona.max_sequencing_time_micros,
+        DifferentialSubmission {
+            envelopes: &valid_fiona.envelopes,
+            max_sequencing_time_micros: valid_fiona.max_sequencing_time_micros,
+        },
     );
     assert_eq!(
         fiona_valid_step.to_send[0].decision().outcome,
@@ -14783,8 +14855,10 @@ fn mutated_requests_match_official_p1_verdicts() {
         &mut runtime,
         None,
         &mut cursor,
-        &valid_fiona.envelopes,
-        now_fiona_replay + 60_000_000,
+        DifferentialSubmission {
+            envelopes: &valid_fiona.envelopes,
+            max_sequencing_time_micros: now_fiona_replay + 60_000_000,
+        },
     );
     let fiona_replay_dec = fiona_replay_step.to_send[0].decision();
     let (r_fiona_replay_code, r_fiona_replay_mal) =
@@ -14871,8 +14945,10 @@ fn mutated_requests_match_official_p1_verdicts() {
             &mut runtime,
             None,
             &mut cursor,
-            &built.envelopes,
-            built.max_sequencing_time_micros,
+            DifferentialSubmission {
+                envelopes: &built.envelopes,
+                max_sequencing_time_micros: built.max_sequencing_time_micros,
+            },
         );
         let decision = step.to_send[0].decision();
         let (rust_code, rust_malformed) = extract_rust_verdict_code(&decision.outcome);

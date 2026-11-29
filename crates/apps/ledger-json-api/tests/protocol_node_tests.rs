@@ -552,7 +552,9 @@ fn tracking_service(node: Node, tracking: Duration) -> Arc<ExecutionService> {
     svc.load_dar(&dar()).expect("load sample dar");
     let committer = NodeCommitter::new(node, "sample-contract", Duration::from_secs(20))
         .with_tracking_timeout(tracking);
-    committer.show_remote_transactions_in(Arc::clone(&svc));
+    committer
+        .show_remote_transactions_in(Arc::clone(&svc))
+        .expect("show remote transactions");
     svc.set_committer(Arc::new(committer));
     svc
 }
@@ -1003,12 +1005,11 @@ fn querynkey_dar() -> PathBuf {
 }
 
 fn texts(value: Option<ValueBox>) -> Vec<String> {
-    match value {
+    match &value {
         Some(ValueBox(lf_eval::Value::List(list))) => list
-            .to_vec()
-            .into_iter()
+            .iter()
             .map(|v| match v {
-                lf_eval::Value::Text(t) => t,
+                lf_eval::Value::Text(t) => t.clone(),
                 other => panic!("a note is text, got {other:?}"),
             })
             .collect(),

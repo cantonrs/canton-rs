@@ -11,11 +11,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Args;
 use serde_json::{json, Value as Json};
+use sha2::{Digest, Sha256};
 
 use crate::commands::exit_code::{exit_with_message, EXIT_PREFLIGHT};
 use crate::commands::json_http::{call_with_token, error_cause};
-use crate::commands::supervisor::creds::resolve_dev_auth_token;
+use crate::commands::supervisor::creds::{
+    resolve_dev_auth_token, resolve_explicit_token, ExplicitTokenArgs,
+};
 use crate::commands::supervisor::query::resolve_endpoint;
+use crate::commands::supervisor::registry::{
+    instances_root, is_protected_state_dir, resolve_target_state_dir,
+};
 
 /// Output format for `canton-rs token` commands.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -29,39 +35,47 @@ pub enum OutputFormat {
 #[derive(Args, Clone, Debug, Default)]
 pub struct ConnArgs {
     /// Target `canton-rs daemon` instance name (`S-DX-002` registry).
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub name: Option<String>,
 
     /// Explicit instance state directory (alternative to `--name`).
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub state_dir: Option<PathBuf>,
 
     /// Participant service name inside the daemon instance.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub participant: Option<String>,
 
     /// Explicit JSON Ledger API v2 base URL (e.g. `http://127.0.0.1:22975`).
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub url: Option<String>,
 
-    /// Explicit Bearer JWT token (auto-signed via S-DX-007 when omitted against `--dev-auth` instances).
-    #[arg(long)]
+    /// Explicit Bearer JWT token (auto-signed via dev auth when omitted against `--dev-auth` instances).
+    #[arg(long, global = true, conflicts_with_all = ["token_env", "token_file"])]
     pub token: Option<String>,
 
+    /// Read Bearer JWT token from the named environment variable.
+    #[arg(long, global = true, conflicts_with_all = ["token", "token_file"])]
+    pub token_env: Option<String>,
+
+    /// Read Bearer JWT token from a file path.
+    #[arg(long, global = true, conflicts_with_all = ["token", "token_env"])]
+    pub token_file: Option<PathBuf>,
+
     /// Ledger API userId (`sub`) for commands and dev-JWT signing.
-    #[arg(long, default_value = "participant_admin")]
+    #[arg(long, global = true, default_value = "participant_admin")]
     pub user: String,
 
     /// Optional Splice Scan base URL (e.g. `http://127.0.0.1:25012/api/scan`) for Amulet lookups.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub scan_url: Option<String>,
 
     /// Optional synchronizer ID override for submissions.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub synchronizer: Option<String>,
 
     /// Output format (`text` or `json`).
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
 }
 
@@ -146,6 +160,7 @@ pub struct TokenClient {
     granted_parties: RefCell<BTreeSet<String>>,
     pub user_id: String,
     pub synchronizer: Option<String>,
+    pub state_dir: PathBuf,
 }
 
 impl TokenClient {
@@ -160,8 +175,16 @@ impl TokenClient {
         let ledger =
             HttpTarget::parse(&ep.base_url).map_err(|e| exit_with_message(EXIT_PREFLIGHT, e))?;
 
-        let (token, dev_admin_token) = if let Some(ref explicit) = conn.token {
-            (Some(explicit.clone()), None)
+        let explicit_token = if let Some(ref explicit) = conn.token {
+            Some(explicit.clone())
+        } else {
+            resolve_explicit_token(&ExplicitTokenArgs {
+                token_env: conn.token_env.as_deref(),
+                token_file: conn.token_file.as_deref(),
+            })?
+        };
+        let (token, dev_admin_token) = if let Some(explicit) = explicit_token {
+            (Some(explicit), None)
         } else if conn.url.is_none() {
             match resolve_dev_auth_token(
                 conn.name.as_deref(),
@@ -186,6 +209,8 @@ impl TokenClient {
             None => None,
         };
 
+        let state_dir = resolve_token_state_dir(conn, &ep.base_url)?;
+
         Ok(Self {
             ledger,
             scan,
@@ -194,6 +219,7 @@ impl TokenClient {
             granted_parties: RefCell::new(BTreeSet::new()),
             user_id: conn.user.clone(),
             synchronizer: conn.synchronizer.clone(),
+            state_dir,
         })
     }
 
@@ -536,6 +562,81 @@ impl TokenClient {
         Ok(out)
     }
 
+    /// Allocates a new local party on the participant via `POST /v2/parties`.
+    pub fn allocate_party(&self, hint: &str) -> Result<String, String> {
+        let trimmed = hint.trim();
+        if trimmed.is_empty() {
+            return Err("party hint cannot be empty".to_string());
+        }
+        let mut payload = json!({
+            "partyIdHint": trimmed,
+            "identityProviderId": ""
+        });
+        if let Some(ref sync) = self.synchronizer {
+            payload["synchronizerId"] = Json::String(sync.clone());
+        }
+        let full = self.ledger.full_path("/v2/parties");
+        let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+        let bearer = self.dev_admin_token.as_deref().or(self.token.as_deref());
+        let (status, body) = call_with_token(
+            &self.ledger.host,
+            self.ledger.port,
+            "POST",
+            &full,
+            Some((&bytes, "application/json")),
+            bearer,
+        )?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "POST {full} failed with HTTP {status}: {}",
+                error_cause(&body)
+            ));
+        }
+        body["partyDetails"]["party"]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| format!("POST /v2/parties returned no partyDetails.party: {body}"))
+    }
+
+    /// Idempotently resolves an existing party by hint/ID or allocates it once (`DG3-05`).
+    ///
+    /// Returns `(party_id, reused)`.
+    pub fn ensure_party(&self, hint: &str) -> Result<(String, bool), String> {
+        let trimmed = hint.trim();
+        if trimmed.is_empty() {
+            return Err("party hint cannot be empty".to_string());
+        }
+        let parties = self.list_parties()?;
+        if trimmed.contains("::") {
+            if parties.iter().any(|p| p == trimmed) {
+                return Ok((trimmed.to_string(), true));
+            }
+            return Err(format!("party '{trimmed}' not found on ledger"));
+        }
+        let prefix = format!("{trimmed}::");
+        let matches: Vec<String> = parties
+            .into_iter()
+            .filter(|p| p == trimmed || p.starts_with(&prefix))
+            .collect();
+        if let Some(existing) = matches.first() {
+            return Ok((existing.clone(), true));
+        }
+        let allocated = self.allocate_party(trimmed)?;
+        Ok((allocated, false))
+    }
+
+    /// Returns the configured or first connected synchronizer ID, when available.
+    pub fn connected_synchronizer_id(&self) -> Option<String> {
+        if let Some(ref sync) = self.synchronizer {
+            return Some(sync.clone());
+        }
+        let res = self.get_json("/v2/state/connected-synchronizers").ok()?;
+        let arr = res["connectedSynchronizers"].as_array()?;
+        arr.first()
+            .and_then(|s| s["synchronizerId"].as_str())
+            .map(String::from)
+    }
+
     /// Fetches the current ledger end offset via `GET /v2/state/ledger-end`.
     pub fn ledger_end(&self) -> Result<u64, String> {
         let res = self.get_json("/v2/state/ledger-end")?;
@@ -830,7 +931,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-fn percent_encode_segment(raw: &str) -> String {
+pub(crate) fn percent_encode_segment(raw: &str) -> String {
     raw.bytes()
         .flat_map(|b| {
             if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -840,4 +941,109 @@ fn percent_encode_segment(raw: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Returns current wall-clock UTC time in microseconds since Unix epoch.
+pub fn now_unix_micros() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+}
+
+/// Parses an RFC3339 timestamp string into UTC microseconds since Unix epoch.
+pub fn parse_rfc3339_micros(raw: &str) -> Option<i64> {
+    lf_eval::scan_state::parse_micros(raw).ok()
+}
+
+/// Formats UTC microseconds since Unix epoch as canonical trimmed RFC3339.
+pub fn rfc3339_from_micros(micros: i64) -> String {
+    lf_eval::typed_json::format_timestamp_trimmed(micros)
+}
+
+/// Resolves a writable, non-protected state directory for token preset & local preapproval files.
+///
+/// [CANTON-NOTE: INVARIANT] Never writes into the protected `canton-rs-state` directory (`INV-4`).
+pub fn resolve_token_state_dir(conn: &ConnArgs, base_url: &str) -> Result<PathBuf, String> {
+    if conn.name.is_some() || conn.state_dir.is_some() {
+        let dir = resolve_target_state_dir(conn.name.as_deref(), conn.state_dir.as_deref())?;
+        if is_protected_state_dir(&dir) {
+            return Err(exit_with_message(
+                EXIT_PREFLIGHT,
+                format!(
+                    "refusing to store token preset state in protected directory {}",
+                    dir.display()
+                ),
+            ));
+        }
+        return Ok(dir);
+    }
+    let digest = Sha256::digest(base_url.as_bytes());
+    let slug = &hex::encode(digest)[..16];
+    let root =
+        instances_root().unwrap_or_else(|_| std::env::temp_dir().join("canton-rs-token-state"));
+    Ok(root.join("token-url").join(slug))
+}
+
+/// Searches ancestor directories (and git worktree common root if `.git` is a file) for `rel_path`.
+pub fn find_repo_file_by_rel(rel_path: &str) -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("CANTON_RS_DAR_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            if let Some(fname) = Path::new(rel_path).file_name() {
+                let direct = Path::new(trimmed).join(fname);
+                if direct.is_file() {
+                    return Some(direct);
+                }
+            }
+            let joined = Path::new(trimmed).join(rel_path);
+            if joined.is_file() {
+                return Some(joined);
+            }
+        }
+    }
+    let mut dir = std::env::current_dir().ok()?;
+    for _ in 0..8 {
+        let candidate = dir.join(rel_path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        let dot_git = dir.join(".git");
+        if dot_git.is_file() {
+            if let Ok(content) = fs::read_to_string(&dot_git) {
+                if let Some(gitdir_raw) = content
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("gitdir:"))
+                {
+                    let gitdir_path = PathBuf::from(gitdir_raw.trim());
+                    let resolved_gitdir = if gitdir_path.is_absolute() {
+                        gitdir_path
+                    } else {
+                        dir.join(gitdir_path)
+                    };
+                    // Typical worktree layout: <main_repo>/.git/worktrees/<worktree_name>
+                    if let Some(main_repo) = resolved_gitdir
+                        .parent()
+                        .and_then(Path::parent)
+                        .and_then(Path::parent)
+                    {
+                        let main_candidate = main_repo.join(rel_path);
+                        if main_candidate.is_file() {
+                            return Some(main_candidate);
+                        }
+                    }
+                }
+            }
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    None
+}
+
+/// Computes lowercase hex SHA-256 of a file without modifying it (`INV-4`).
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("cannot read '{}' for SHA-256: {e}", path.display()))?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
 }

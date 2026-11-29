@@ -16,7 +16,11 @@ impl<'a> Machine<'a> {
     /// the choice root, a `Block` binding/body, an `EmbedExpr` body, or `Kont::Run`.
     #[inline(never)]
     pub(super) fn step_run(&mut self, expr: Expr) -> Result<(), EvalError> {
+        let outer_loc = expr.location;
         let expr = self.resolve_interned_expr(expr)?;
+        if crate::trace::is_trace_active() {
+            self.record_location(expr.location.as_ref().or(outer_loc.as_ref()));
+        }
         match expr.sum {
             Some(expr::Sum::Update(upd)) => self.step_update(*upd),
             // Not syntactically an Update (e.g. `when b u`, a `Val`, an application):

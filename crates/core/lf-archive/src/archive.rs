@@ -1,11 +1,15 @@
 //! ZIP archive extraction, security limit enforcement, and DAR package resolution.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::path::Path;
+use std::sync::Arc;
 use zip::ZipArchive;
 
-use crate::decode::{decode_dalf_with, load_dalf_with, resolve_metadata, resolve_modules};
+use crate::decode::{
+    decode_dalf_with, extract_module_surfaces, load_dalf_shared_with,
+    load_dalf_shared_with_payload, load_dalf_with, resolve_metadata, resolve_modules,
+};
 use crate::error::{DarError, ManifestError};
 use crate::manifest::Manifest;
 use crate::proto::daml_lf_2::Package;
@@ -15,6 +19,44 @@ pub const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Maximum allowable cumulative uncompressed bytes for the entire archive (2 GiB).
 pub const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Maximum allowable number of ZIP entries in a DAR archive (RT-003).
+pub const MAX_ZIP_ENTRIES: usize = 4096;
+
+/// Tighter per-entry decompression ceiling for untrusted network DAR uploads (64 MiB, RT-003).
+pub const UPLOAD_MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Tighter cumulative decompression ceiling for untrusted network DAR uploads (256 MiB, RT-003).
+pub const UPLOAD_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Configurable ZIP extraction security limits for DAR parsing (AT-A01, RT-003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DarLimits {
+    pub max_entry_bytes: u64,
+    pub max_total_bytes: u64,
+    pub max_entries: usize,
+}
+
+impl Default for DarLimits {
+    fn default() -> Self {
+        Self {
+            max_entry_bytes: MAX_ENTRY_BYTES,
+            max_total_bytes: MAX_TOTAL_BYTES,
+            max_entries: MAX_ZIP_ENTRIES,
+        }
+    }
+}
+
+impl DarLimits {
+    /// Tighter decompression budget for untrusted HTTP/Admin DAR upload & validation paths (RT-003).
+    pub const fn upload() -> Self {
+        Self {
+            max_entry_bytes: UPLOAD_MAX_ENTRY_BYTES,
+            max_total_bytes: UPLOAD_MAX_TOTAL_BYTES,
+            max_entries: MAX_ZIP_ENTRIES,
+        }
+    }
+}
 
 /// Manifest relative path inside JAR/DAR archive.
 pub const MANIFEST_PATH: &str = "META-INF/MANIFEST.MF";
@@ -101,21 +143,32 @@ pub fn validate_entry_path(name: &str) -> Result<(), DarError> {
 /// Reads an entry's decompressed bytes with strict per-entry and cumulative budget limits (AT-A01).
 pub fn read_entry_bounded<R: Read>(
     entry_name: &str,
+    reader: R,
+    total_decompressed: &mut u64,
+) -> Result<Vec<u8>, DarError> {
+    read_entry_bounded_with(entry_name, reader, total_decompressed, DarLimits::default())
+}
+
+/// Reads an entry's decompressed bytes enforcing explicit [`DarLimits`] (AT-A01, RT-003).
+pub fn read_entry_bounded_with<R: Read>(
+    entry_name: &str,
     mut reader: R,
     total_decompressed: &mut u64,
+    limits: DarLimits,
 ) -> Result<Vec<u8>, DarError> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
 
     loop {
+        let remaining_entry = limits.max_entry_bytes.saturating_sub(buf.len() as u64);
         let bytes_to_read = chunk
             .len()
-            .min((MAX_ENTRY_BYTES - buf.len() as u64 + 1) as usize);
+            .min(usize::try_from(remaining_entry.saturating_add(1)).unwrap_or(chunk.len()));
         if bytes_to_read == 0 {
             return Err(DarError::EntryTooLarge {
                 entry: entry_name.to_string(),
                 size: buf.len() as u64 + 1,
-                limit: MAX_ENTRY_BYTES,
+                limit: limits.max_entry_bytes,
             });
         }
 
@@ -124,18 +177,18 @@ pub fn read_entry_bounded<R: Read>(
             break;
         }
 
-        if (buf.len() as u64) + (n as u64) > MAX_ENTRY_BYTES {
+        if (buf.len() as u64) + (n as u64) > limits.max_entry_bytes {
             return Err(DarError::EntryTooLarge {
                 entry: entry_name.to_string(),
                 size: (buf.len() as u64) + (n as u64),
-                limit: MAX_ENTRY_BYTES,
+                limit: limits.max_entry_bytes,
             });
         }
 
-        if *total_decompressed + (n as u64) > MAX_TOTAL_BYTES {
+        if *total_decompressed + (n as u64) > limits.max_total_bytes {
             return Err(DarError::ArchiveTooLarge {
                 total: *total_decompressed + (n as u64),
-                limit: MAX_TOTAL_BYTES,
+                limit: limits.max_total_bytes,
             });
         }
 
@@ -176,6 +229,72 @@ pub struct LoadedDar {
     pub package_versions: HashMap<String, String>,
     /// The manifest `Dalfs` list as written, kept so the upload check can see an empty header.
     pub manifest_dalfs: Vec<String>,
+}
+
+/// Parsed archive whose decoded Daml-LF2 packages are shared via [`Arc<Package>`] backed by the
+/// SHA-256-verified package cache (`M-008`, `RT-003`).
+///
+/// [CANTON-NOTE: INVARIANT] Every entry in `packages` is keyed by its verified SHA-256 package ID
+/// from `decode_dalf_envelope`. Common dependencies (`daml-prim`, `daml-stdlib`, shared interfaces)
+/// share a single decoded `Arc<Package>` across DARs, `ExecutionService`, `Node`, and `ViewConformance`.
+#[derive(Clone)]
+pub struct SharedLoadedDar {
+    pub archive: DarArchive,
+    pub packages: BTreeMap<String, Arc<Package>>,
+    /// Daml-LF language version string (e.g. `"2.1"`, `"2.3"`, `"2.dev"`) per package id.
+    pub package_versions: BTreeMap<String, String>,
+    /// The manifest `Dalfs` list as written, kept so the upload check can see an empty header.
+    pub manifest_dalfs: Vec<String>,
+}
+
+impl SharedLoadedDar {
+    /// Materializes a legacy owned [`LoadedDar`] for compatibility callers and test doubles.
+    pub fn to_loaded_dar(&self) -> LoadedDar {
+        LoadedDar {
+            archive: self.archive.clone(),
+            packages: self
+                .packages
+                .iter()
+                .map(|(k, v)| (k.clone(), (**v).clone()))
+                .collect(),
+            package_versions: self
+                .package_versions
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            manifest_dalfs: self.manifest_dalfs.clone(),
+        }
+    }
+}
+
+/// Upload-level checks for [`SharedLoadedDar`] without cloning package ASTs (`S-GUARD-004`, `M-008`).
+pub fn check_shared_dar_for_upload(
+    dar: &SharedLoadedDar,
+    known: &HashSet<String>,
+) -> Result<(), DarError> {
+    if dar.manifest_dalfs.is_empty() {
+        return Err(DarError::EmptyDalfsList);
+    }
+    let missing = missing_dependencies_shared(dar, known);
+    if let Some(first) = missing.first() {
+        return Err(DarError::MissingDependency(first.clone()));
+    }
+    crate::typecheck::check_shared_packages_with_versions(&dar.packages, &dar.package_versions)
+        .map_err(|e| DarError::Validation(e.to_string()))?;
+    Ok(())
+}
+
+/// Package ids that a [`SharedLoadedDar`]'s packages refer to but neither the DAR nor `known` provides.
+pub fn missing_dependencies_shared(dar: &SharedLoadedDar, known: &HashSet<String>) -> Vec<String> {
+    let mut missing: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (id, package) in &dar.packages {
+        for dep in referenced_package_ids(id, package) {
+            if !dar.packages.contains_key(&dep) && !known.contains(&dep) {
+                missing.insert(dep);
+            }
+        }
+    }
+    missing.into_iter().collect()
 }
 
 /// Upload-level checks the JVM applies on top of a loadable archive (S-GUARD-004). `known` is the set of package
@@ -262,6 +381,12 @@ fn parse_loaded_dar_with<R: Read + Seek>(
     allow_dev: bool,
 ) -> Result<LoadedDar, DarError> {
     let mut zip = ZipArchive::new(reader)?;
+    if zip.len() > MAX_ZIP_ENTRIES {
+        return Err(DarError::TooManyEntries {
+            count: zip.len(),
+            limit: MAX_ZIP_ENTRIES,
+        });
+    }
     let mut total_decompressed: u64 = 0;
 
     // Pass 1: Path traversal validation across all entry names, declared size ceilings, and locate entries
@@ -403,6 +528,288 @@ fn parse_loaded_dar_with<R: Read + Seek>(
     })
 }
 
+struct SharedDalfIdentity {
+    info: DalfInfo,
+    package: Arc<Package>,
+    lf_version: String,
+    payload: Option<Vec<u8>>,
+}
+
+fn identity_from_shared_dalf(
+    name: &str,
+    bytes: &[u8],
+    is_main: bool,
+    allow_dev: bool,
+    collect_payload: bool,
+) -> Result<SharedDalfIdentity, DarError> {
+    let (loaded, payload) = if collect_payload {
+        let (loaded, payload) = load_dalf_shared_with_payload(bytes, allow_dev)?;
+        (loaded, Some(payload))
+    } else {
+        (load_dalf_shared_with(bytes, allow_dev)?, None)
+    };
+    let (package_name, package_version) = resolve_metadata(&loaded.package)?;
+    let modules = resolve_modules(&loaded.package)?;
+    let info = DalfInfo {
+        name: name.to_string(),
+        package_id: loaded.package_id,
+        is_main,
+        package_name,
+        package_version,
+        modules,
+    };
+    Ok(SharedDalfIdentity {
+        info,
+        package: loaded.package,
+        lf_version: loaded.lf_version,
+        payload,
+    })
+}
+
+/// Opens a DAR and shares every verified decoded LF package AST via [`Arc<Package>`] (M-008).
+pub fn parse_shared_dar<R: Read + Seek>(reader: R) -> Result<SharedLoadedDar, DarError> {
+    parse_shared_dar_with_limits(reader, DarLimits::default(), false)
+}
+
+/// Like [`parse_shared_dar`], permitting Daml-LF `2.dev`.
+pub fn parse_shared_dar_allow_dev<R: Read + Seek>(reader: R) -> Result<SharedLoadedDar, DarError> {
+    parse_shared_dar_with_limits(reader, DarLimits::default(), true)
+}
+
+/// Opens a DAR enforcing explicit [`DarLimits`] and sharing verified [`Arc<Package>`] ASTs.
+pub fn parse_shared_dar_with_limits<R: Read + Seek>(
+    reader: R,
+    limits: DarLimits,
+    allow_dev: bool,
+) -> Result<SharedLoadedDar, DarError> {
+    let (dar, _) = parse_shared_dar_inner(reader, limits, allow_dev, false)?;
+    Ok(dar)
+}
+
+/// Opens a DAR under [`DarLimits::upload()`] and returns both the [`SharedLoadedDar`] and all
+/// verified `(package_id, ArchivePayload bytes)` pairs in a single ZIP extraction pass (RT-003, M-008).
+#[allow(
+    clippy::type_complexity,
+    reason = "single-pass upload parser returns both SharedLoadedDar and raw payload list"
+)]
+pub fn parse_shared_dar_for_upload_with_payloads<R: Read + Seek>(
+    reader: R,
+) -> Result<(SharedLoadedDar, Vec<(String, Vec<u8>)>), DarError> {
+    parse_shared_dar_inner(reader, DarLimits::upload(), false, true)
+}
+
+/// Opens a DAR under explicit [`DarLimits`] and returns both the [`SharedLoadedDar`] and all
+/// verified `(package_id, ArchivePayload bytes)` pairs in a single ZIP extraction pass.
+#[allow(
+    clippy::type_complexity,
+    reason = "single-pass DAR parser returns both SharedLoadedDar and raw payload list"
+)]
+pub fn parse_shared_dar_with_payloads<R: Read + Seek>(
+    reader: R,
+    limits: DarLimits,
+    allow_dev: bool,
+) -> Result<(SharedLoadedDar, Vec<(String, Vec<u8>)>), DarError> {
+    parse_shared_dar_inner(reader, limits, allow_dev, true)
+}
+
+#[allow(
+    clippy::type_complexity,
+    reason = "internal single-pass DAR extraction returns SharedLoadedDar plus optional payloads"
+)]
+fn parse_shared_dar_inner<R: Read + Seek>(
+    reader: R,
+    limits: DarLimits,
+    allow_dev: bool,
+    collect_payloads: bool,
+) -> Result<(SharedLoadedDar, Vec<(String, Vec<u8>)>), DarError> {
+    let mut zip = ZipArchive::new(reader)?;
+    if zip.len() > limits.max_entries {
+        return Err(DarError::TooManyEntries {
+            count: zip.len(),
+            limit: limits.max_entries,
+        });
+    }
+    let mut total_decompressed: u64 = 0;
+
+    // Pass 1: Path traversal validation, declared size ceilings, and locate manifest/DALFs.
+    let mut manifest_idx: Option<usize> = None;
+    let mut dalf_indices: HashMap<String, usize> = HashMap::new();
+    let mut total_declared_size: u64 = 0;
+
+    for i in 0..zip.len() {
+        let entry = zip.by_index_raw(i)?;
+        let name = entry.name().to_string();
+
+        validate_entry_path(&name)?;
+
+        let entry_size = entry.size();
+        if entry_size > limits.max_entry_bytes {
+            return Err(DarError::EntryTooLarge {
+                entry: name,
+                size: entry_size,
+                limit: limits.max_entry_bytes,
+            });
+        }
+
+        total_declared_size = total_declared_size.saturating_add(entry_size);
+        if total_declared_size > limits.max_total_bytes {
+            return Err(DarError::ArchiveTooLarge {
+                total: total_declared_size,
+                limit: limits.max_total_bytes,
+            });
+        }
+
+        if name == MANIFEST_PATH {
+            manifest_idx = Some(i);
+        } else if name.ends_with(".dalf") {
+            dalf_indices.insert(name, i);
+        }
+    }
+
+    // Pass 2: Extract and parse manifest.
+    let manifest_idx = manifest_idx.ok_or(DarError::Manifest(ManifestError::MissingManifest))?;
+    let manifest_bytes = {
+        let entry = zip.by_index(manifest_idx)?;
+        read_entry_bounded_with(MANIFEST_PATH, entry, &mut total_decompressed, limits)?
+    };
+    let manifest = Manifest::parse(&manifest_bytes)?;
+
+    // Pass 3: Locate and decode main DALF once (reusing verified Arc<Package> cache).
+    let main_dalf_name = manifest.main_dalf.clone();
+    let main_dalf_idx = dalf_indices
+        .get(&main_dalf_name)
+        .copied()
+        .ok_or_else(|| DarError::MainDalfNotFound(main_dalf_name.clone()))?;
+    let main_dalf_bytes = {
+        let entry = zip.by_index(main_dalf_idx)?;
+        read_entry_bounded_with(&main_dalf_name, entry, &mut total_decompressed, limits)?
+    };
+
+    let mut packages: BTreeMap<String, Arc<Package>> = BTreeMap::new();
+    let mut package_versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut payloads: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut dalfs = Vec::new();
+    let mut processed = HashSet::new();
+
+    let SharedDalfIdentity {
+        info: main_info,
+        package: main_package,
+        lf_version: main_lf_ver,
+        payload: main_payload,
+    } = identity_from_shared_dalf(
+        &main_dalf_name,
+        &main_dalf_bytes,
+        true,
+        allow_dev,
+        collect_payloads,
+    )?;
+    let main_module_surfaces = extract_module_surfaces(&main_package)?;
+    let main_package_id = main_info.package_id.clone();
+    let main_package_name = main_info.package_name.clone();
+    let main_package_version = main_info.package_version.clone();
+    let main_modules = main_info.modules.clone();
+    if let Some(p) = main_payload {
+        payloads.push((main_package_id.clone(), p));
+    }
+    package_versions.insert(main_package_id.clone(), main_lf_ver.clone());
+    packages.insert(main_package_id.clone(), main_package);
+    dalfs.push(main_info);
+    processed.insert(main_dalf_name.clone());
+
+    // Pass 4: Extract dependencies declared in manifest.
+    for dep_name in &manifest.dalfs {
+        if processed.contains(dep_name) {
+            continue;
+        }
+        let dep_idx = *dalf_indices
+            .get(dep_name)
+            .ok_or_else(|| DarError::ManifestDalfNotFound(dep_name.clone()))?;
+        let dep_bytes = {
+            let entry = zip.by_index(dep_idx)?;
+            read_entry_bounded_with(dep_name, entry, &mut total_decompressed, limits)?
+        };
+        let SharedDalfIdentity {
+            info,
+            package,
+            lf_version: lf_ver,
+            payload: dep_payload,
+        } = identity_from_shared_dalf(dep_name, &dep_bytes, false, allow_dev, collect_payloads)?;
+        if let Some(p) = dep_payload {
+            payloads.push((info.package_id.clone(), p));
+        }
+        package_versions.insert(info.package_id.clone(), lf_ver);
+        packages.insert(info.package_id.clone(), package);
+        dalfs.push(info);
+        processed.insert(dep_name.clone());
+    }
+
+    // Pass 5: Include any remaining unreferenced .dalf packages in deterministic order.
+    let mut sorted_dalfs: Vec<_> = dalf_indices.keys().cloned().collect();
+    sorted_dalfs.sort();
+    for dalf_name in sorted_dalfs {
+        if processed.contains(&dalf_name) {
+            continue;
+        }
+        let idx = dalf_indices[&dalf_name];
+        let dep_bytes = {
+            let entry = zip.by_index(idx)?;
+            read_entry_bounded_with(&dalf_name, entry, &mut total_decompressed, limits)?
+        };
+        let SharedDalfIdentity {
+            info,
+            package,
+            lf_version: lf_ver,
+            payload: dep_payload,
+        } = identity_from_shared_dalf(&dalf_name, &dep_bytes, false, allow_dev, collect_payloads)?;
+        if let Some(p) = dep_payload {
+            payloads.push((info.package_id.clone(), p));
+        }
+        package_versions.insert(info.package_id.clone(), lf_ver);
+        packages.insert(info.package_id.clone(), package);
+        dalfs.push(info);
+        processed.insert(dalf_name);
+    }
+
+    if dalfs.is_empty() {
+        return Err(DarError::EmptyArchive);
+    }
+
+    Ok((
+        SharedLoadedDar {
+            archive: DarArchive {
+                main_dalf_name,
+                main_package_id,
+                lf_version: main_lf_ver,
+                package_name: main_package_name,
+                package_version: main_package_version,
+                manifest_name: manifest.name,
+                manifest_version: manifest.version,
+                dalfs,
+                modules: main_modules,
+                module_surfaces: main_module_surfaces,
+            },
+            packages,
+            package_versions,
+            manifest_dalfs: manifest.dalfs,
+        },
+        payloads,
+    ))
+}
+
+/// Parses a DAR archive from an open file path using the verified shared [`Arc<Package>`] cache (M-008).
+pub fn load_shared_dar_file<P: AsRef<Path>>(path: P) -> Result<SharedLoadedDar, DarError> {
+    let file = std::fs::File::open(path)?;
+    parse_shared_dar(file)
+}
+
+/// Like [`load_shared_dar_file`], permitting Daml-LF `2.dev`.
+pub fn load_shared_dar_file_allow_dev<P: AsRef<Path>>(
+    path: P,
+) -> Result<SharedLoadedDar, DarError> {
+    let file = std::fs::File::open(path)?;
+    parse_shared_dar_allow_dev(file)
+}
+
 /// Parses a DAR archive and its LF packages from an open file path.
 pub fn load_dar_file<P: AsRef<Path>>(path: P) -> Result<LoadedDar, DarError> {
     let file = std::fs::File::open(path)?;
@@ -444,7 +851,25 @@ pub fn dalf_payloads(dar: &[u8]) -> Result<Vec<(String, Vec<u8>)>, DarError> {
     reason = "protocol or ledger hook signature uses an inline composite type"
 )]
 pub fn dalf_entries(dar: &[u8]) -> Result<Vec<(String, Vec<u8>, Vec<u8>)>, DarError> {
+    dalf_entries_with_limits(dar, DarLimits::default())
+}
+
+/// Like [`dalf_entries`], enforcing explicit [`DarLimits`] (including `max_entries`, RT-003).
+#[allow(
+    clippy::type_complexity,
+    reason = "protocol or ledger hook signature uses an inline composite type"
+)]
+pub fn dalf_entries_with_limits(
+    dar: &[u8],
+    limits: DarLimits,
+) -> Result<Vec<(String, Vec<u8>, Vec<u8>)>, DarError> {
     let mut zip = ZipArchive::new(std::io::Cursor::new(dar))?;
+    if zip.len() > limits.max_entries {
+        return Err(DarError::TooManyEntries {
+            count: zip.len(),
+            limit: limits.max_entries,
+        });
+    }
     let mut total_decompressed: u64 = 0;
     let mut out = Vec::new();
     for i in 0..zip.len() {
@@ -454,9 +879,82 @@ pub fn dalf_entries(dar: &[u8]) -> Result<Vec<(String, Vec<u8>, Vec<u8>)>, DarEr
             continue;
         }
         let entry = zip.by_index(i)?;
-        let bytes = read_entry_bounded(&name, entry, &mut total_decompressed)?;
+        let bytes = read_entry_bounded_with(&name, entry, &mut total_decompressed, limits)?;
         let (archive, package_id) = crate::decode::decode_dalf_envelope(&bytes)?;
         out.push((package_id, bytes, archive.payload));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod rt003_tests {
+    use std::io::{Cursor, Write};
+
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    use super::*;
+
+    #[test]
+    fn rt003_rejects_zip_exceeding_max_entries() {
+        let mut buf = Vec::new();
+        {
+            let mut zip = ZipWriter::new(Cursor::new(&mut buf));
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for i in 0..=MAX_ZIP_ENTRIES {
+                zip.start_file(format!("e{i}.txt"), opts).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        assert!(matches!(
+            parse_loaded_dar(Cursor::new(&buf)),
+            Err(DarError::TooManyEntries {
+                count,
+                limit
+            }) if count == MAX_ZIP_ENTRIES + 1 && limit == MAX_ZIP_ENTRIES
+        ));
+        assert!(matches!(
+            parse_shared_dar_for_upload_with_payloads(Cursor::new(&buf)),
+            Err(DarError::TooManyEntries { .. })
+        ));
+        assert!(matches!(
+            dalf_entries(&buf),
+            Err(DarError::TooManyEntries { .. })
+        ));
+    }
+
+    #[test]
+    fn rt003_upload_ceiling_rejects_high_ratio_deflated_bomb_under_http_body_limit() {
+        let mut buf = Vec::new();
+        {
+            let mut zip = ZipWriter::new(Cursor::new(&mut buf));
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("META-INF/MANIFEST.MF", opts).unwrap();
+            zip.write_all(b"Manifest-Version: 1.0\r\nMain-Dalf: bomb.dalf\r\nDalfs: bomb.dalf\r\n")
+                .unwrap();
+            zip.start_file("bomb.dalf", opts).unwrap();
+            let zeroes = [0u8; 1024 * 1024];
+            for _ in 0..65 {
+                zip.write_all(&zeroes).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        assert!(
+            buf.len() < 1024 * 1024,
+            "compressed bomb should be < 1 MiB, got {}",
+            buf.len()
+        );
+        let err = parse_shared_dar_for_upload_with_payloads(Cursor::new(&buf))
+            .err()
+            .expect("upload parser must reject 65 MiB deflated bomb");
+        assert!(
+            matches!(
+                err,
+                DarError::EntryTooLarge { limit, .. } if limit == UPLOAD_MAX_ENTRY_BYTES
+            ),
+            "expected EntryTooLarge at UPLOAD_MAX_ENTRY_BYTES, got {err:?}"
+        );
+    }
 }

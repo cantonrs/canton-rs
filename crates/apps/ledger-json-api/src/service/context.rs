@@ -36,6 +36,31 @@ thread_local! {
     static PREPARE_TX_UUID: std::cell::RefCell<Option<(String, u64)>> = const { std::cell::RefCell::new(None) };
     pub(super) static DRY_RUN_COMMITS: std::cell::RefCell<Vec<TransactionCommit>> = const { std::cell::RefCell::new(Vec::new()) };
     static EXERCISE_BY_KEY_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Per-request `packageIdSelectionPreference` for `#package-name:Module:Entity` SCU resolution (`S-DIAG-002`).
+    static PACKAGE_ID_SELECTION_PREFERENCE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// RAII guard for per-request `packageIdSelectionPreference` (restores prior value on drop so
+/// pooled HTTP/gRPC worker threads never leak preferences across requests).
+pub(crate) struct PackagePreferenceGuard(Vec<String>);
+
+impl Drop for PackagePreferenceGuard {
+    fn drop(&mut self) {
+        let prev = std::mem::take(&mut self.0);
+        PACKAGE_ID_SELECTION_PREFERENCE.with(|p| *p.borrow_mut() = prev);
+    }
+}
+
+/// Sets the active thread's `packageIdSelectionPreference` until the returned guard is dropped.
+pub(crate) fn enter_package_selection_preference(prefs: Vec<String>) -> PackagePreferenceGuard {
+    let prev =
+        PACKAGE_ID_SELECTION_PREFERENCE.with(|p| std::mem::replace(&mut *p.borrow_mut(), prefs));
+    PackagePreferenceGuard(prev)
+}
+
+/// Returns the active thread's `packageIdSelectionPreference` (empty when unset).
+pub(crate) fn current_package_selection_preference() -> Vec<String> {
+    PACKAGE_ID_SELECTION_PREFERENCE.with(|p| p.borrow().clone())
 }
 
 /// RAII guard for per-request v2 disclosure, `readAs`, and V12 allocation mode.
@@ -306,6 +331,9 @@ pub(super) fn version_key(v: &str) -> Vec<u64> {
         .collect()
 }
 
+/// Maximum Daml-LF value nesting depth (`Value.MAXIMUM_NESTING = 100` in Canton 3.7.2).
+pub(crate) const MAX_VALUE_NESTING: usize = 100;
+
 /// [CANTON-NOTE: SEMANTICS] Translates a contract payload to the record of another version of its template (smart contract
 /// upgrade, measured on the node in AT-L08): fields the target has and the contract lacks become `None` (they must be
 /// `Optional`); fields the contract has and the target lacks must be `None` (a downgrade that would drop a value fails with
@@ -340,6 +368,364 @@ pub(crate) fn translate_payload(
         tycon: tycon.clone(),
         fields: out,
     })
+}
+
+/// Recursively translates a contract payload into `target_pkg_id`'s `local_template` (`Module:Entity`),
+/// enforcing Canton 3.7.2 `ValueTranslator` downgrade rules across nested Records, Optionals, Lists,
+/// Variants, Enums, TextMaps, and GenMaps up to [`MAX_VALUE_NESTING`] (`S-DIAG-002`, `DG2-03`, `DG2-06`).
+pub(crate) fn translate_payload_typed(
+    types: &lf_eval::typed_json::Types<'_>,
+    target_pkg_id: &str,
+    local_template: &str,
+    source: &lf_eval::Value,
+    fallback_fields: &[lf_archive::FieldDef],
+) -> Result<lf_eval::Value, String> {
+    let Ok(target_ty) = types.template(target_pkg_id, local_template) else {
+        return translate_payload(source, fallback_fields);
+    };
+    translate_value_recursive(types, source, &target_ty, "", 0)
+}
+
+fn join_field_path(prefix: &str, segment: &str) -> String {
+    if prefix.is_empty() {
+        segment.to_string()
+    } else {
+        format!("{prefix}.{segment}")
+    }
+}
+
+fn translate_value_recursive(
+    types: &lf_eval::typed_json::Types<'_>,
+    source: &lf_eval::Value,
+    target_ty: &lf_eval::typed_json::LfType,
+    path: &str,
+    depth: usize,
+) -> Result<lf_eval::Value, String> {
+    use lf_eval::typed_json::LfType;
+    use lf_eval::Value;
+
+    if depth > MAX_VALUE_NESTING {
+        return Err(format!(
+            "value nesting depth exceeded maximum of {MAX_VALUE_NESTING} at {path}"
+        ));
+    }
+
+    match target_ty {
+        LfType::Con { .. } => {
+            if let Ok(target_fields) = types.record_fields(target_ty) {
+                let Value::Record { tycon, fields } = source else {
+                    return Err(if path.is_empty() {
+                        "the contract payload is not a record".to_string()
+                    } else {
+                        format!("the field {path} is not a record")
+                    });
+                };
+                let mut out = Vec::with_capacity(target_fields.len());
+                for (fname, fty) in &target_fields {
+                    let child_path = join_field_path(path, fname);
+                    match fields.iter().find(|(n, _)| n == fname) {
+                        Some((_, v)) => {
+                            let translated =
+                                translate_value_recursive(types, v, fty, &child_path, depth + 1)?;
+                            out.push((fname.clone(), translated));
+                        }
+                        None if matches!(fty, LfType::Optional(_)) => {
+                            out.push((fname.clone(), Value::Optional(None)));
+                        }
+                        None => {
+                            return Err(format!("the new field {child_path} is not optional"));
+                        }
+                    }
+                }
+                for (n, v) in fields {
+                    if !target_fields.iter().any(|(tf, _)| tf == n)
+                        && !matches!(v, Value::Optional(None))
+                    {
+                        let child_path = join_field_path(path, n);
+                        return Err(format!(
+                            "the field {child_path} has a value the target version cannot hold"
+                        ));
+                    }
+                }
+                return Ok(Value::Record {
+                    tycon: tycon.clone(),
+                    fields: out,
+                });
+            }
+            if let Ok(ctors) = types.constructors(target_ty) {
+                match source {
+                    Value::Variant {
+                        tycon,
+                        constructor,
+                        rank,
+                        value,
+                    } => {
+                        let Some((_, arg_ty)) = ctors.iter().find(|(c, _)| c == constructor) else {
+                            let loc = if path.is_empty() {
+                                constructor.clone()
+                            } else {
+                                format!("{path}.{constructor}")
+                            };
+                            return Err(format!(
+                                "the variant constructor {loc} is not defined in the target version"
+                            ));
+                        };
+                        let child_path = join_field_path(path, constructor);
+                        let translated = translate_value_recursive(
+                            types,
+                            value,
+                            arg_ty,
+                            &child_path,
+                            depth + 1,
+                        )?;
+                        return Ok(Value::Variant {
+                            tycon: tycon.clone(),
+                            constructor: constructor.clone(),
+                            rank: *rank,
+                            value: Box::new(translated),
+                        });
+                    }
+                    Value::Enum { constructor, .. } => {
+                        if !ctors.iter().any(|(c, _)| c == constructor) {
+                            let loc = if path.is_empty() {
+                                constructor.clone()
+                            } else {
+                                format!("{path}.{constructor}")
+                            };
+                            return Err(format!(
+                                "the enum constructor {loc} is not defined in the target version"
+                            ));
+                        }
+                        return Ok(source.clone());
+                    }
+                    _ => {}
+                }
+            }
+            Ok(source.clone())
+        }
+        LfType::Optional(inner_ty) => match source {
+            Value::Optional(None) => Ok(Value::Optional(None)),
+            Value::Optional(Some(inner)) => {
+                let translated =
+                    translate_value_recursive(types, inner, inner_ty, path, depth + 1)?;
+                Ok(Value::Optional(Some(Box::new(translated))))
+            }
+            _ => Ok(source.clone()),
+        },
+        LfType::List(elem_ty) => match source {
+            Value::List(items) => {
+                let mut translated = Vec::with_capacity(items.len());
+                for (idx, elem) in items.iter().enumerate() {
+                    let elem_path = if path.is_empty() {
+                        format!("[{idx}]")
+                    } else {
+                        format!("{path}[{idx}]")
+                    };
+                    translated.push(translate_value_recursive(
+                        types,
+                        elem,
+                        elem_ty,
+                        &elem_path,
+                        depth + 1,
+                    )?);
+                }
+                Ok(Value::List(lf_eval::List::from(translated)))
+            }
+            _ => Ok(source.clone()),
+        },
+        LfType::TextMap(val_ty) => match source {
+            Value::Map(entries) => {
+                let mut translated = Vec::with_capacity(entries.len());
+                for (idx, (k, v)) in entries.iter().enumerate() {
+                    let key_label = match k {
+                        Value::Text(s) => s.clone(),
+                        _ => idx.to_string(),
+                    };
+                    let elem_path = if path.is_empty() {
+                        format!("[{key_label}]")
+                    } else {
+                        format!("{path}[{key_label}]")
+                    };
+                    let tv = translate_value_recursive(types, v, val_ty, &elem_path, depth + 1)?;
+                    translated.push((k.clone(), tv));
+                }
+                Ok(Value::Map(translated))
+            }
+            _ => Ok(source.clone()),
+        },
+        LfType::GenMap(key_ty, val_ty) => match source {
+            Value::Map(entries) => {
+                let mut translated = Vec::with_capacity(entries.len());
+                for (idx, (k, v)) in entries.iter().enumerate() {
+                    let k_path = if path.is_empty() {
+                        format!("[{idx}].key")
+                    } else {
+                        format!("{path}[{idx}].key")
+                    };
+                    let v_path = if path.is_empty() {
+                        format!("[{idx}].value")
+                    } else {
+                        format!("{path}[{idx}].value")
+                    };
+                    let tk = translate_value_recursive(types, k, key_ty, &k_path, depth + 1)?;
+                    let tv = translate_value_recursive(types, v, val_ty, &v_path, depth + 1)?;
+                    translated.push((tk, tv));
+                }
+                Ok(Value::Map(translated))
+            }
+            _ => Ok(source.clone()),
+        },
+        _ => Ok(source.clone()),
+    }
+}
+
+/// Collects all field paths (sorted deterministically) where downgrading `source` to
+/// `target_pkg_id`'s `local_template` would drop a non-`None` extra field (including nested
+/// records inside `Record`, `Optional`, `List`, `Variant`, `TextMap`, and `GenMap` up to
+/// [`MAX_VALUE_NESTING`]).
+pub(crate) fn find_downgrade_defined_optionals(
+    types: &lf_eval::typed_json::Types<'_>,
+    target_pkg_id: &str,
+    local_template: &str,
+    source: &lf_eval::Value,
+) -> Vec<String> {
+    let Ok(target_ty) = types.template(target_pkg_id, local_template) else {
+        return Vec::new();
+    };
+    let mut found = std::collections::BTreeSet::new();
+    collect_downgrade_defined_optionals(types, source, &target_ty, "", 0, &mut found);
+    found.into_iter().collect()
+}
+
+fn collect_downgrade_defined_optionals(
+    types: &lf_eval::typed_json::Types<'_>,
+    source: &lf_eval::Value,
+    target_ty: &lf_eval::typed_json::LfType,
+    path: &str,
+    depth: usize,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    use lf_eval::typed_json::LfType;
+    use lf_eval::Value;
+
+    if depth > MAX_VALUE_NESTING {
+        return;
+    }
+
+    match target_ty {
+        LfType::Con { .. } => {
+            if let Ok(target_fields) = types.record_fields(target_ty) {
+                let Value::Record { fields, .. } = source else {
+                    return;
+                };
+                for (fname, fty) in &target_fields {
+                    if let Some((_, v)) = fields.iter().find(|(n, _)| n == fname) {
+                        let child_path = join_field_path(path, fname);
+                        collect_downgrade_defined_optionals(
+                            types,
+                            v,
+                            fty,
+                            &child_path,
+                            depth + 1,
+                            out,
+                        );
+                    }
+                }
+                for (n, v) in fields {
+                    if !target_fields.iter().any(|(tf, _)| tf == n)
+                        && !matches!(v, Value::Optional(None))
+                    {
+                        out.insert(join_field_path(path, n));
+                    }
+                }
+                return;
+            }
+            if let Ok(ctors) = types.constructors(target_ty) {
+                if let Value::Variant {
+                    constructor, value, ..
+                } = source
+                {
+                    if let Some((_, arg_ty)) = ctors.iter().find(|(c, _)| c == constructor) {
+                        let child_path = join_field_path(path, constructor);
+                        collect_downgrade_defined_optionals(
+                            types,
+                            value,
+                            arg_ty,
+                            &child_path,
+                            depth + 1,
+                            out,
+                        );
+                    }
+                }
+            }
+        }
+        LfType::Optional(inner_ty) => {
+            if let Value::Optional(Some(inner)) = source {
+                collect_downgrade_defined_optionals(types, inner, inner_ty, path, depth + 1, out);
+            }
+        }
+        LfType::List(elem_ty) => {
+            if let Value::List(items) = source {
+                for (idx, elem) in items.iter().enumerate() {
+                    let elem_path = if path.is_empty() {
+                        format!("[{idx}]")
+                    } else {
+                        format!("{path}[{idx}]")
+                    };
+                    collect_downgrade_defined_optionals(
+                        types,
+                        elem,
+                        elem_ty,
+                        &elem_path,
+                        depth + 1,
+                        out,
+                    );
+                }
+            }
+        }
+        LfType::TextMap(val_ty) => {
+            if let Value::Map(entries) = source {
+                for (idx, (k, v)) in entries.iter().enumerate() {
+                    let key_label = match k {
+                        Value::Text(s) => s.clone(),
+                        _ => idx.to_string(),
+                    };
+                    let elem_path = if path.is_empty() {
+                        format!("[{key_label}]")
+                    } else {
+                        format!("{path}[{key_label}]")
+                    };
+                    collect_downgrade_defined_optionals(
+                        types,
+                        v,
+                        val_ty,
+                        &elem_path,
+                        depth + 1,
+                        out,
+                    );
+                }
+            }
+        }
+        LfType::GenMap(key_ty, val_ty) => {
+            if let Value::Map(entries) = source {
+                for (idx, (k, v)) in entries.iter().enumerate() {
+                    let k_path = if path.is_empty() {
+                        format!("[{idx}].key")
+                    } else {
+                        format!("{path}[{idx}].key")
+                    };
+                    let v_path = if path.is_empty() {
+                        format!("[{idx}].value")
+                    } else {
+                        format!("{path}[{idx}].value")
+                    };
+                    collect_downgrade_defined_optionals(types, k, key_ty, &k_path, depth + 1, out);
+                    collect_downgrade_defined_optionals(types, v, val_ty, &v_path, depth + 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 thread_local! {

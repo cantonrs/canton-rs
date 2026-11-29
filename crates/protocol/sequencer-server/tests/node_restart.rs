@@ -230,8 +230,11 @@ fn state_of_another_synchronizer_is_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// U-61 review R1-F3 (C3): when an operator revokes a boot package via `sync_vetted_packages`, restarting the node preserves the
-/// revocation (does not re-publish boot packages) AND uploading a different DAR afterwards does not resurrect the revoked boot package.
+/// U-61 review R1-F3 (C3) & U-61-R2-F4: when an operator partially revokes a boot package via
+/// `sync_vetted_packages` (leaving at least one vetted package so `vetted_package_ids.is_empty()`
+/// cannot mask the `vetted_serial_of` restart guard), restarting the node preserves the revocation
+/// WITHOUT increasing `vetted_serial_of` AND uploading a different DAR afterwards does not
+/// resurrect the revoked boot package.
 #[test]
 fn operator_unvetting_of_boot_package_survives_restart_and_subsequent_dar_upload() {
     let dir = std::env::temp_dir().join(format!("node-unvet-restart-{}", std::process::id()));
@@ -252,21 +255,48 @@ fn operator_unvetting_of_boot_package_survives_restart_and_subsequent_dar_upload
         Some(&dir),
     )
     .expect("node opens on first join");
-    let sample_pkg = lf_eval::World::open(&dar())
-        .expect("open sample dar")
-        .main_package_id()
-        .to_string();
+    let sample_world = lf_eval::World::open(&dar()).expect("open sample dar");
+    let sample_pkg = sample_world.main_package_id().to_string();
+    let kept_boot_pkgs: Vec<String> = sample_world
+        .package_ids()
+        .into_iter()
+        .filter(|id| id != &sample_pkg)
+        .collect();
+    assert!(
+        !kept_boot_pkgs.is_empty(),
+        "sample-contract.dar must carry dependency packages so partial unvetting keeps >= 1 vetted package"
+    );
+    let kept_pkg = kept_boot_pkgs[0].clone();
+    let uid = node.identity.uid();
     assert!(
         node.has_vetted(&sample_pkg),
         "first join must vet boot package {sample_pkg}"
     );
+    assert_eq!(
+        node.runtime.vetted_serial_of(&uid),
+        Some(1),
+        "first join publishes boot vetting at serial 1"
+    );
 
-    // Operator revokes all boot packages.
-    node.sync_vetted_packages(&[], timeout)
-        .expect("operator unvetting succeeds");
+    // Operator partially unvets only the main boot package, leaving dependency packages vetted so
+    // restarted `vetted_package_ids` is non-empty and exercises the `vetted_serial_of` restart guard.
+    node.sync_vetted_packages(&kept_boot_pkgs, timeout)
+        .expect("operator partial unvetting succeeds");
     assert!(
         !node.has_vetted(&sample_pkg),
-        "boot package must be unvetted after sync_vetted_packages(&[])"
+        "boot main package must be unvetted after partial sync_vetted_packages"
+    );
+    assert!(
+        node.has_vetted(&kept_pkg),
+        "kept boot dependency package {kept_pkg} must remain vetted"
+    );
+    let serial_before_restart = node
+        .runtime
+        .vetted_serial_of(&uid)
+        .expect("vetted serial before restart");
+    assert_eq!(
+        serial_before_restart, 2,
+        "partial unvetting must advance topology vetting serial to 2"
     );
     let refused_before_restart = node
         .submit_create(
@@ -299,6 +329,15 @@ fn operator_unvetting_of_boot_package_survives_restart_and_subsequent_dar_upload
         !restarted.has_vetted(&sample_pkg),
         "U-61 C3: restarting must not re-vet operator-revoked boot package {sample_pkg}"
     );
+    assert!(
+        restarted.has_vetted(&kept_pkg),
+        "kept boot dependency package {kept_pkg} must remain vetted after restart"
+    );
+    assert_eq!(
+        restarted.runtime.vetted_serial_of(&uid),
+        Some(serial_before_restart),
+        "U-61-R2-F4: restart must not broadcast a redundant VettedPackages transaction or bump serial"
+    );
     let refused_after_restart = restarted
         .submit_create(
             "sample-contract",
@@ -328,8 +367,17 @@ fn operator_unvetting_of_boot_package_survives_restart_and_subsequent_dar_upload
         "newly uploaded DAR main package {other_pkg} must be vetted"
     );
     assert!(
+        restarted.has_vetted(&kept_pkg),
+        "kept boot dependency package {kept_pkg} must still be vetted after uploading another DAR"
+    );
+    assert!(
         !restarted.has_vetted(&sample_pkg),
         "uploading another DAR after restart must not resurrect revoked boot package {sample_pkg}"
+    );
+    assert_eq!(
+        restarted.runtime.vetted_serial_of(&uid),
+        Some(serial_before_restart + 1),
+        "uploading another DAR must advance topology vetting serial by exactly 1"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

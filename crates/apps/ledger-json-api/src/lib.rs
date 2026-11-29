@@ -20,6 +20,7 @@ pub mod clock;
 pub mod cost_estimation;
 mod dedup;
 pub(crate) mod diag;
+pub mod diagnostics;
 pub mod exex;
 mod external_keys;
 pub mod history;
@@ -34,6 +35,7 @@ pub mod observability;
 pub mod official;
 #[cfg(feature = "protocol")]
 pub mod official_events;
+pub mod otel;
 pub mod payload_schema;
 mod prepared_cache;
 #[cfg(feature = "protocol")]
@@ -41,12 +43,15 @@ pub mod protocol;
 #[cfg(feature = "protocol")]
 mod protocol_late;
 pub mod service;
+pub mod sim_limits;
+pub mod sim_trace;
+pub mod simulate;
 pub mod snapshot;
 #[cfg(feature = "protocol")]
 pub mod status_details;
 pub mod store;
 pub mod store_pg;
-mod trace_context;
+pub mod trace_context;
 pub mod v2;
 pub mod v2_commands;
 pub mod v2_completions;
@@ -75,3 +80,5 @@ pub use ledger_v2::{
 pub use models::*;
 pub use node_builder::{CantonEmbeddedNode, CantonNodeBuilder};
 pub use service::{ApiError, DarPackageInfo, ExecutionService, PackagesResponse};
+pub use sim_trace::trace_node_instrumentation_count;
+pub use simulate::{simulate_interpretation_calls, SimulationReport};

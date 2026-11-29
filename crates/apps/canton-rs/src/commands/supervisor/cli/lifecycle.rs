@@ -35,7 +35,7 @@ use super::{
     StatusFormatArg, UpArgs, DEFAULT_STATE_DIR,
 };
 
-pub(super) fn resolve_spec_for_up(args: &UpArgs) -> Result<DaemonSpec, String> {
+pub(crate) fn resolve_spec_for_up(args: &UpArgs) -> Result<DaemonSpec, String> {
     let manifest_path = match (&args.file, &args.config) {
         (Some(f), _) => Some(f.clone()),
         (None, Some(_)) => None,
@@ -386,26 +386,29 @@ fn configure_dev_auth_for_up(
         return Ok(());
     }
 
-    let key_file = creds::ensure_dev_jwt_key(&spec.state_dir)?;
+    // [CANTON-NOTE: INVARIANT] RT-019: never generate `dev-jwt.key` unless `--dev-auth` was
+    // explicitly requested; otherwise unrelated loopback instances would auto-sign admin JWTs.
     if !requested_dev_auth {
         spec.dev_auth = false;
         return Ok(());
     }
 
-    spec.dev_auth = true;
+    let key_file = creds::ensure_dev_jwt_key(&spec.state_dir)?;
+
+    let mut any_participant_enabled = false;
     for svc in &mut spec.services {
         if svc.role != NodeRole::Participant {
             continue;
         }
-        let has_explicit_auth = svc.argv.iter().any(|a| {
-            a == "--auth-cert"
-                || a == "--jwt-hmac-secret"
-                || a == "--jwt-hmac-secret-file"
-                || a.starts_with("--auth-cert=")
-                || a.starts_with("--jwt-hmac-secret=")
-                || a.starts_with("--jwt-hmac-secret-file=")
-        });
+        let has_explicit_auth =
+            participant_has_explicit_auth(&svc.argv, spec.canton_conf.as_deref());
         if has_explicit_auth {
+            if !is_worker {
+                eprintln!(
+                    "WARN: skipping --dev-auth for participant '{}' because explicit auth (--auth-cert / --jwt-hmac-* / canton.conf auth-services) is already configured",
+                    svc.name
+                );
+            }
             continue;
         }
         svc.argv.extend([
@@ -422,8 +425,80 @@ fn configure_dev_auth_for_up(
                 participant_id_file: svc.state_dir.join(creds::PARTICIPANT_ID_FILE),
             });
         }
+        any_participant_enabled = true;
     }
+    spec.dev_auth = any_participant_enabled;
     Ok(())
+}
+
+/// Returns `true` if the participant already has explicit auth configured via CLI flags or
+/// `canton.conf` `auth-services` (`RT-019`, preventing silent downgrade from RS256/JWKS to HS256).
+fn participant_has_explicit_auth(argv: &[String], spec_canton_conf: Option<&Path>) -> bool {
+    let has_cli_flag = argv.iter().any(|a| {
+        a == "--auth-cert"
+            || a == "--jwt-hmac-secret"
+            || a == "--jwt-hmac-secret-file"
+            || a.starts_with("--auth-cert=")
+            || a.starts_with("--jwt-hmac-secret=")
+            || a.starts_with("--jwt-hmac-secret-file=")
+    });
+    if has_cli_flag {
+        return true;
+    }
+    let conf_path =
+        extract_canton_conf_from_argv(argv).or_else(|| spec_canton_conf.map(Path::to_path_buf));
+    if let Some(path) = conf_path {
+        return canton_conf_has_auth_services(&path);
+    }
+    false
+}
+
+fn extract_canton_conf_from_argv(argv: &[String]) -> Option<PathBuf> {
+    let mut iter = argv.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--canton-conf=") {
+            return Some(PathBuf::from(val));
+        }
+        if arg == "--canton-conf" {
+            return iter.next().map(PathBuf::from);
+        }
+    }
+    None
+}
+
+fn canton_conf_has_auth_services(path: &Path) -> bool {
+    let Ok(doc) = canton_participant::hocon::parse_file(path, &|k| std::env::var(k).ok()) else {
+        // Fail closed: if `canton.conf` cannot be parsed, do not silently overwrite its auth.
+        return true;
+    };
+    hocon_contains_non_empty_auth_services(&doc)
+}
+
+fn hocon_contains_non_empty_auth_services(node: &canton_participant::hocon::Hocon) -> bool {
+    use canton_participant::hocon::Hocon;
+    match node {
+        Hocon::Object(map) => {
+            for (k, v) in map {
+                if k == "auth-services" {
+                    let non_empty = match v {
+                        Hocon::Array(arr) => !arr.is_empty(),
+                        Hocon::Object(obj) => !obj.is_empty(),
+                        Hocon::Null => false,
+                        _ => true,
+                    };
+                    if non_empty {
+                        return true;
+                    }
+                }
+                if hocon_contains_non_empty_auth_services(v) {
+                    return true;
+                }
+            }
+            false
+        }
+        Hocon::Array(arr) => arr.iter().any(hocon_contains_non_empty_auth_services),
+        _ => false,
+    }
 }
 
 fn rebase_mode_a_state_dir(spec: &mut DaemonSpec, new_root: &Path) {
@@ -608,6 +683,9 @@ fn doctor_args_to_up_args(args: DoctorArgs) -> UpArgs {
 }
 
 pub(super) fn cmd_doctor(mut args: DoctorArgs) -> Result<(), String> {
+    if args.check_routing {
+        return super::super::doctor::routing::cmd_check_routing(&args);
+    }
     if args.name.is_some() {
         let resolved_dir =
             resolve_target_state_dir(args.name.as_deref(), args.state_dir.as_deref())?;
@@ -631,6 +709,17 @@ pub(super) fn cmd_doctor(mut args: DoctorArgs) -> Result<(), String> {
 }
 
 pub(super) fn cmd_up(mut args: UpArgs) -> Result<(), String> {
+    // [CANTON-NOTE: INVARIANT] RT-017: accept PostgreSQL URL from `CANTON_RS_DAEMON_PG_URL` env
+    // so internal restarts (`daemon snapshot`, `daemon restore`, `daemon apply`) never expose
+    // database passwords on child process `argv`.
+    if args.pg_url.is_none() {
+        if let Ok(env_pg) = std::env::var("CANTON_RS_DAEMON_PG_URL") {
+            let trimmed = env_pg.trim();
+            if !trimmed.is_empty() {
+                args.pg_url = Some(trimmed.to_string());
+            }
+        }
+    }
     let mut pending_record: Option<(PathBuf, String)> = None;
     if should_run_up_preflight(args.worker) {
         if let Some(inst_name) = args.name.clone() {
@@ -1492,6 +1581,99 @@ services:
             "p2 must enable --xray when CLI --xray is true: {:?}",
             p2_cli.argv
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rt019_dev_auth_off_creates_no_key_and_canton_conf_auth_is_not_downgraded() {
+        let dir = std::env::temp_dir().join(format!("rt019-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let yaml_path = dir.join("canton-daemon.yaml");
+        std::fs::write(
+            &yaml_path,
+            "services:\n  p1:\n    role: participant\n    ports: [\"7575:json-api\"]\n",
+        )
+        .expect("write manifest");
+
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let make_args = || UpArgs {
+            file: Some(yaml_path.clone()),
+            config: None,
+            bootstrap: None,
+            detach: false,
+            name: None,
+            state_dir: Some(state_dir.clone()),
+            official_pg_addr: None,
+            conf_auth_cert: None,
+            dar: None,
+            state_in_files: true,
+            port_offset: None,
+            same_identity: false,
+            official_write: false,
+            strict_config: false,
+            log_encoder: LogEncoder::Text,
+            log_level: None,
+            log_diagnostics: None,
+            suppress_idle_polls: None,
+            no_restart: true,
+            metrics_port: None,
+            metrics_bind: "127.0.0.1".into(),
+            observability: false,
+            dev_auth: false,
+            bind: "127.0.0.1".into(),
+            log_max_bytes: DEFAULT_LOG_MAX_BYTES,
+            log_max_files: DEFAULT_LOG_MAX_FILES,
+            xray: false,
+            trace_rate_limit: DEFAULT_TRACE_RATE_LIMIT,
+            shadow_verify: false,
+            shadow_jvm_url: None,
+            profile: Vec::new(),
+            group: Vec::new(),
+            token_env: None,
+            token_file: None,
+            pg_url: None,
+            worker: false,
+        };
+
+        // 1. `--dev-auth` off MUST NOT create `dev-jwt.key`.
+        let mut spec_off = resolve_spec_for_up(&make_args()).expect("resolve spec off");
+        configure_dev_auth_for_up(&mut spec_off, false, true).expect("off ok");
+        assert!(!spec_off.dev_auth);
+        assert!(
+            !state_dir.join(creds::DEV_JWT_KEY_FILE).exists(),
+            "dev-jwt.key must not be created when --dev-auth is false"
+        );
+
+        // 2. `--dev-auth` alongside `canton.conf` defining `auth-services` MUST NOT inject
+        // `--jwt-hmac-secret-file` (no silent downgrade from RS256/JWKS to HS256).
+        let conf_path = dir.join("canton.conf");
+        std::fs::write(
+            &conf_path,
+            r#"
+canton.participants.p1.ledger-api.auth-services = [
+  { type = jwt-rs-256-crt, certificate = "/tmp/rs256.pem" }
+]
+"#,
+        )
+        .expect("write canton.conf");
+        let mut spec_conf = resolve_spec_for_up(&make_args()).expect("resolve spec conf");
+        spec_conf.services[0]
+            .argv
+            .extend(["--canton-conf".to_string(), conf_path.display().to_string()]);
+        configure_dev_auth_for_up(&mut spec_conf, true, true).expect("conf ok");
+        assert!(
+            !spec_conf.services[0]
+                .argv
+                .iter()
+                .any(|a| a.contains("jwt-hmac-secret")),
+            "canton.conf auth-services must not be downgraded by --dev-auth: {:?}",
+            spec_conf.services[0].argv
+        );
+        assert!(!spec_conf.dev_auth);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

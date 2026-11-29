@@ -78,6 +78,12 @@ pub struct LedgerSubmitOutcome {
     pub result: Json,
 }
 
+/// Maximum retained Scan updates in [`ParticipantLedgerClient::updates`] (`RT-029`).
+pub const MAX_SPLICE_CLIENT_UPDATES: usize = 4096;
+
+/// Maximum retained `created_blobs` / `authentication_data` entries before inactive-entry eviction (`RT-029`).
+pub const MAX_SPLICE_CLIENT_BLOBS: usize = 65_536;
+
 /// Client maintaining synchronized local projections and command submission against a participant JSON API v2.
 #[derive(Clone, Debug)]
 pub struct ParticipantLedgerClient {
@@ -846,8 +852,19 @@ impl ParticipantLedgerClient {
             } else if let Some(ar) = raw.get("ArchivedEvent") {
                 if let Some(cid) = ar["contractId"].as_str() {
                     self.active_contracts.remove(cid);
+                    // [CANTON-NOTE: DEFENSIVE] RT-029: Reclaim cached created-event blobs and
+                    // authentication salts as soon as the contract is archived.
+                    self.created_blobs.remove(cid);
+                    self.authentication_data.remove(cid);
                 }
             }
+        }
+
+        if self.created_blobs.len() > MAX_SPLICE_CLIENT_BLOBS {
+            self.created_blobs
+                .retain(|cid, _| self.active_contracts.contains_key(cid));
+            self.authentication_data
+                .retain(|cid, _| self.active_contracts.contains_key(cid));
         }
 
         if by_id.is_empty() {
@@ -872,6 +889,10 @@ impl ParticipantLedgerClient {
             "root_event_ids": roots,
             "events_by_id": by_id,
         }));
+        if self.updates.len() > MAX_SPLICE_CLIENT_UPDATES {
+            let excess = self.updates.len() - MAX_SPLICE_CLIENT_UPDATES;
+            self.updates.drain(0..excess);
+        }
         Ok(true)
     }
 

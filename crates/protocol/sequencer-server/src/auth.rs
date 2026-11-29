@@ -38,6 +38,17 @@ const NONCE_LIFETIME_MICROS: i64 = 60 * 1_000_000;
 /// How long a token is good for (`PublicServerConfig.defaultMaxTokenExpirationInterval`: one hour).
 const TOKEN_LIFETIME_MICROS: i64 = 3600 * 1_000_000;
 
+/// Maximum live authentication tokens kept per member; older tokens for that member are evicted on insert (`RT-002`).
+pub const MAX_TOKENS_PER_MEMBER: usize = 16;
+
+#[derive(Clone)]
+struct TokenEntry {
+    member: String,
+    fingerprint: String,
+    expires: i64,
+    issued_seq: u64,
+}
+
 /// The authentication service: it knows the members the [`Registry`] holds, and the challenges and tokens it handed out.
 #[derive(Clone)]
 pub struct Authentication {
@@ -51,8 +62,9 @@ struct Inner {
     registry: Arc<Registry>,
     /// Member -> its pending nonce and when it expires (microseconds).
     challenges: Mutex<BTreeMap<String, (Vec<u8>, i64)>>,
-    /// Token -> the member, the fingerprint of the key it authenticated with, and when the token expires (microseconds).
-    tokens: Mutex<BTreeMap<Vec<u8>, (String, String, i64)>>,
+    /// Token -> the member, the fingerprint of the key it authenticated with, expiry (microseconds), and monotonic issuance sequence.
+    tokens: Mutex<BTreeMap<Vec<u8>, TokenEntry>>,
+    next_token_seq: std::sync::atomic::AtomicU64,
 }
 
 impl Authentication {
@@ -63,10 +75,31 @@ impl Authentication {
                 registry,
                 challenges: Default::default(),
                 tokens: Default::default(),
+                next_token_seq: std::sync::atomic::AtomicU64::new(1),
             }),
             nonce_lifetime_micros: NONCE_LIFETIME_MICROS,
             token_lifetime_micros: TOKEN_LIFETIME_MICROS,
         }
+    }
+
+    /// Total number of tokens currently stored across all members.
+    pub fn active_token_count(&self) -> usize {
+        self.inner
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Number of tokens currently stored for `member`.
+    pub fn member_token_count(&self, member: &str) -> usize {
+        self.inner
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|entry| entry.member == member)
+            .count()
     }
 
     /// The same service with other lifetimes for the nonces and tokens it hands out from now on (microseconds).
@@ -119,18 +152,18 @@ impl Authentication {
 
     fn member_until(&self, token: &[u8]) -> Option<(String, i64)> {
         let now = now_micros();
-        let (member, fingerprint, expires) = self
+        let entry = self
             .inner
             .tokens
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(token)
-            .filter(|(_, _, expires)| *expires > now)
+            .filter(|entry| entry.expires > now)
             .cloned()?;
         self.inner
             .registry
-            .authenticates_with(&member, &fingerprint)
-            .then_some((member, expires))
+            .authenticates_with(&entry.member, &entry.fingerprint)
+            .then_some((entry.member, entry.expires))
     }
 
     /// `MemberAccessDisabled`: the topology took the member away.
@@ -173,6 +206,7 @@ impl SequencerAuthenticationService for Authentication {
             match challenges.get(&r.member) {
                 Some((pending, expires)) if *expires > now => pending.clone(),
                 _ => {
+                    challenges.retain(|_, (_, expires)| *expires > now);
                     let mut nonce = vec![0u8; 20];
                     rand::rngs::OsRng.fill_bytes(&mut nonce);
                     challenges.insert(r.member, (nonce.clone(), now + self.nonce_lifetime_micros));
@@ -259,16 +293,39 @@ impl SequencerAuthenticationService for Authentication {
         let mut token = vec![0u8; 20];
         rand::rngs::OsRng.fill_bytes(&mut token);
         let expires = now + self.token_lifetime_micros;
+        let issued_seq = self
+            .inner
+            .next_token_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
             let mut tokens = self
                 .inner
                 .tokens
                 .lock()
                 .map_err(|_| Status::internal("token state lock poisoned"))?;
-            tokens.retain(|_, (_, _, until)| *until > now);
+            tokens.retain(|_, entry| entry.expires > now);
+            // [CANTON-NOTE: DEFENSIVE] Cap live tokens per member by evicting the oldest entries for
+            // that member so repeated `Challenge` -> `Authenticate` loops cannot exhaust memory (`RT-002`).
+            let mut member_tokens: Vec<(i64, u64, Vec<u8>)> = tokens
+                .iter()
+                .filter(|(_, entry)| entry.member == r.member)
+                .map(|(tok, entry)| (entry.expires, entry.issued_seq, tok.clone()))
+                .collect();
+            if member_tokens.len() >= MAX_TOKENS_PER_MEMBER {
+                member_tokens.sort_unstable_by_key(|(exp, seq, _)| (*exp, *seq));
+                let evict_count = member_tokens.len() - MAX_TOKENS_PER_MEMBER + 1;
+                for (_, _, old_tok) in member_tokens.into_iter().take(evict_count) {
+                    tokens.remove(&old_tok);
+                }
+            }
             tokens.insert(
                 token.clone(),
-                (r.member.clone(), signature.signed_by, expires),
+                TokenEntry {
+                    member: r.member.clone(),
+                    fingerprint: signature.signed_by,
+                    expires,
+                    issued_seq,
+                },
             );
         }
         crate::diag::diag_eprintln!("RPC authenticated {}", r.member);
@@ -383,5 +440,56 @@ mod tests {
         let (who, expires) = auth.authenticated_member_until(&request).unwrap();
         assert_eq!(who, member);
         assert!(expires >= before + TOKEN_LIFETIME_MICROS);
+    }
+
+    #[tokio::test]
+    async fn rt002_authenticate_flood_caps_active_tokens_per_member() {
+        let (auth, member, key) = service();
+        let other_key = Ed25519Key::from_seed([9; 32]);
+        let other_member = format!("PAR::other::{}", other_key.fingerprint);
+        let other_raw =
+            canton_algo::member_signature::own_ed25519_key(&other_key.spki_der).unwrap();
+        auth.inner.registry.insert(Registered {
+            member: other_member.clone(),
+            signing_keys: vec![other_raw.clone()],
+            authentication_keys: vec![other_raw],
+            encryption_keys: Vec::new(),
+        });
+
+        let other_nonce = challenge(&auth, &other_member).await;
+        let other_tok = answer(&auth, &other_member, &other_nonce, &other_key)
+            .await
+            .unwrap();
+
+        let mut issued = Vec::with_capacity(500);
+        for _ in 0..500 {
+            let nonce = challenge(&auth, &member).await;
+            let resp = answer(&auth, &member, &nonce, &key).await.unwrap();
+            issued.push(resp.token);
+            assert!(
+                auth.member_token_count(&member) <= MAX_TOKENS_PER_MEMBER,
+                "live tokens for {member} exceeded cap {}",
+                MAX_TOKENS_PER_MEMBER
+            );
+        }
+        assert_eq!(auth.member_token_count(&member), MAX_TOKENS_PER_MEMBER);
+        // Oldest tokens were evicted; newest MAX_TOKENS_PER_MEMBER remain valid.
+        assert!(
+            auth.member_of(&issued[0]).is_none(),
+            "oldest token must be evicted"
+        );
+        for tok in issued.iter().rev().take(MAX_TOKENS_PER_MEMBER) {
+            assert_eq!(
+                auth.member_of(tok).as_deref(),
+                Some(member.as_str()),
+                "newest tokens must remain valid"
+            );
+        }
+        // Negative control: another member's token is unaffected by member's flood.
+        assert_eq!(
+            auth.member_of(&other_tok.token).as_deref(),
+            Some(other_member.as_str())
+        );
+        assert_eq!(auth.active_token_count(), MAX_TOKENS_PER_MEMBER + 1);
     }
 }

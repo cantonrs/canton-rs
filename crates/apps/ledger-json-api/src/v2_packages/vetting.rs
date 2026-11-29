@@ -1,23 +1,174 @@
 //! Package vetting and preference queries (`vetting_list`, `vetting_update`, `preferred_packages`).
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Map, Value as Json};
 
 use crate::http::{HttpRequest, HttpResponse};
-use crate::service::ExecutionService;
+use crate::service::{ApiError, ExecutionService, ProtocolCommitter, ProtocolVettedPackage};
 use crate::v2_commands::{canton_error, Kind, SYNCHRONIZER};
 
-#[cfg(feature = "protocol")]
-use super::PackageRec;
-use super::{vetted_json, vetted_packages, Packages};
+use super::{
+    logical_sync_id, vetted_entry_json, vetted_json, vetted_packages_on, PackageRec, Packages,
+};
 
-/// `POST /v2/package-vetting/list`: the packages the participant has vetted on its synchronizer, optionally filtered by
-/// package id or by package-name prefix.
+type VettedBoundsMap = BTreeMap<String, (Option<String>, Option<String>)>;
+type VettingDeltaMap = BTreeMap<String, (bool, Option<String>, Option<String>)>;
+
+/// Formats a topology timestamp (microseconds since Unix epoch) as RFC 3339 matching Java
+/// `Instant.toString` (omitting `.000000` on whole seconds).
+fn format_vetting_timestamp(micros: i64) -> String {
+    let text = crate::v2_commands::rfc3339_from_micros(micros);
+    match text.strip_suffix(".000000Z") {
+        Some(prefix) => format!("{prefix}Z"),
+        None => text,
+    }
+}
+
+/// Ensures every DAR loaded into `v2_state().loaded_dars` (e.g. boot `--dar` or restored DARs)
+/// has its constituent DALF packages registered in `v2_state().packages` so metadata lookup and
+/// vetting updates can resolve them.
+fn hydrate_loaded_dars_into_packages(service: &ExecutionService, default_vetted: bool) {
+    let loaded_dars = service
+        .v2_state()
+        .loaded_dars
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if loaded_dars.is_empty() {
+        return;
+    }
+    let missing_dars: Vec<_> = {
+        let known = service
+            .v2_state()
+            .packages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        loaded_dars
+            .into_iter()
+            .filter(|dar| dar.package_ids.iter().any(|id| !known.contains_key(id)))
+            .collect()
+    };
+    if missing_dars.is_empty() {
+        return;
+    }
+    for dar in missing_dars {
+        let Ok(payloads) = lf_archive::dalf_payloads(&dar.bytes) else {
+            continue;
+        };
+        let dalf_meta = lf_archive::parse_shared_dar(std::io::Cursor::new(dar.bytes.as_ref()))
+            .ok()
+            .map(|l| l.archive.dalfs)
+            .unwrap_or_default();
+        let mut known = service
+            .v2_state()
+            .packages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (id, payload) in payloads {
+            if let Some(rec) = known.get_mut(&id) {
+                if rec.payload.is_empty() {
+                    rec.payload = payload;
+                }
+                continue;
+            }
+            let meta = dalf_meta.iter().find(|d| d.package_id == id);
+            let (fallback_name, fallback_ver) =
+                service.package_name_and_version(&id).unwrap_or_default();
+            let name = meta
+                .and_then(|d| d.package_name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_name);
+            let version = meta
+                .and_then(|d| d.package_version.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_ver);
+            known.insert(
+                id,
+                PackageRec {
+                    payload,
+                    name,
+                    version,
+                    vetted: default_vetted,
+                    valid_from: None,
+                    valid_until: None,
+                },
+            );
+        }
+    }
+}
+
+/// Synchronizes `v2_state().packages[*].vetted`, validity windows, and `vetting_serial` from the
+/// backing protocol committer's authoritative topology state on startup/attach (U-61-R2-F3).
+pub(crate) fn sync_v2_packages_from_topology(
+    service: &ExecutionService,
+    committer: &dyn ProtocolCommitter,
+) {
+    let states = committer.all_vetted_states();
+    let Some(primary) = states.first() else {
+        return;
+    };
+    hydrate_loaded_dars_into_packages(service, false);
+    if primary.serial == 0 && primary.packages.is_empty() {
+        return;
+    }
+    let topo_map: VettedBoundsMap = primary
+        .packages
+        .iter()
+        .map(|p| {
+            (
+                p.package_id.clone(),
+                (
+                    p.valid_from_micros.map(format_vetting_timestamp),
+                    p.valid_until_micros.map(format_vetting_timestamp),
+                ),
+            )
+        })
+        .collect();
+    let state = service.v2_state();
+    let mut known = state.packages.lock().unwrap_or_else(|e| e.into_inner());
+    for (id, rec) in known.iter_mut() {
+        if let Some((vf, vu)) = topo_map.get(id) {
+            rec.vetted = true;
+            rec.valid_from = vf.clone();
+            rec.valid_until = vu.clone();
+        } else {
+            rec.vetted = false;
+            rec.valid_from = None;
+            rec.valid_until = None;
+        }
+    }
+    for (id, (vf, vu)) in &topo_map {
+        if !known.contains_key(id) {
+            let (name, version) = service.package_name_and_version(id).unwrap_or_default();
+            known.insert(
+                id.clone(),
+                PackageRec {
+                    payload: Vec::new(),
+                    name,
+                    version,
+                    vetted: true,
+                    valid_from: vf.clone(),
+                    valid_until: vu.clone(),
+                },
+            );
+        }
+    }
+    drop(known);
+    let mut serial_guard = state
+        .vetting_serial
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *serial_guard = primary.serial;
+}
+
+/// `POST /v2/package-vetting/list`: the packages the participant has vetted on its synchronizer(s),
+/// optionally filtered by synchronizer id, package id, or package-name prefix.
 pub fn vetting_list(service: &ExecutionService, req: &HttpRequest) -> HttpResponse {
     let body: Json = serde_json::from_slice(&req.body).unwrap_or(Json::Null);
     let filter = body.get("packageMetadataFilter").unwrap_or(&Json::Null);
-    let strings = |key: &str| -> Vec<String> {
-        filter
-            .get(key)
+    let strings = |obj: &Json, key: &str| -> Vec<String> {
+        obj.get(key)
             .and_then(Json::as_array)
             .map(|a| {
                 a.iter()
@@ -26,8 +177,98 @@ pub fn vetting_list(service: &ExecutionService, req: &HttpRequest) -> HttpRespon
             })
             .unwrap_or_default()
     };
-    let (ids, prefixes) = (strings("packageIds"), strings("packageNamePrefixes"));
-    let known = service.v2_state().packages.lock().expect("packages lock");
+    let (ids, prefixes) = (
+        strings(filter, "packageIds"),
+        strings(filter, "packageNamePrefixes"),
+    );
+    let topo_filter = body.get("topologyFilter").unwrap_or(&Json::Null);
+    let sync_filter = strings(topo_filter, "synchronizerIds");
+
+    let proto_states = service.protocol_all_vetted_states();
+    if !proto_states.is_empty() {
+        // [CANTON-NOTE: INVARIANT] Skip hydrating `loaded_dars` into `v2_state().packages` while a
+        // concurrent DAR upload/removal holds `vetting_update_lock`, so uncommitted DARs can never
+        // be copied into `v2_state().packages` and leak past rollback (U-64-R1-F3).
+        if let Ok(_guard) = service.v2_state().vetting_update_lock.try_lock() {
+            hydrate_loaded_dars_into_packages(service, false);
+        }
+        let known = service
+            .v2_state()
+            .packages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let participant_id = service.v2_state().participant_id();
+        let mut groups = Vec::new();
+        for sync_state in proto_states {
+            if !sync_filter.is_empty()
+                && !sync_filter.iter().any(|wanted| {
+                    wanted == &sync_state.synchronizer_id
+                        || logical_sync_id(wanted) == logical_sync_id(&sync_state.synchronizer_id)
+                })
+            {
+                continue;
+            }
+            let by_id: BTreeMap<String, (Option<String>, Option<String>)> = sync_state
+                .packages
+                .iter()
+                .map(|p| {
+                    (
+                        p.package_id.clone(),
+                        (
+                            p.valid_from_micros.map(format_vetting_timestamp),
+                            p.valid_until_micros.map(format_vetting_timestamp),
+                        ),
+                    )
+                })
+                .collect();
+            let packages: Vec<Json> = by_id
+                .iter()
+                .filter(|(id, _)| {
+                    let name = known.get(*id).map_or("", |r| r.name.as_str());
+                    (ids.is_empty() || ids.contains(id))
+                        && (prefixes.is_empty()
+                            || prefixes.iter().any(|p| name.starts_with(p.as_str())))
+                })
+                .map(|(id, (vf, vu))| {
+                    let (name, version) = known
+                        .get(id)
+                        .map(|r| (r.name.as_str(), r.version.as_str()))
+                        .unwrap_or(("", ""));
+                    vetted_entry_json(id, name, version, vf.as_deref(), vu.as_deref())
+                })
+                .collect();
+            if !packages.is_empty() {
+                groups.push(json!({
+                    "packages": packages,
+                    "participantId": participant_id,
+                    "synchronizerId": sync_state.synchronizer_id,
+                    "topologySerial": sync_state.serial
+                }));
+            }
+        }
+        return HttpResponse::json(
+            200,
+            &json!({ "vettedPackages": groups, "nextPageToken": "" }),
+        );
+    }
+
+    let known = service
+        .v2_state()
+        .packages
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let sync_id = service
+        .connected_synchronizers()
+        .into_iter()
+        .next()
+        .map_or_else(|| SYNCHRONIZER.to_string(), |(_, id)| id);
+    if !sync_filter.is_empty()
+        && !sync_filter.iter().any(|wanted| {
+            wanted == &sync_id || logical_sync_id(wanted) == logical_sync_id(&sync_id)
+        })
+    {
+        return HttpResponse::json(200, &json!({ "vettedPackages": [], "nextPageToken": "" }));
+    }
     let packages: Vec<Json> = known
         .iter()
         .filter(|(id, rec)| {
@@ -46,11 +287,6 @@ pub fn vetting_list(service: &ExecutionService, req: &HttpRequest) -> HttpRespon
         .vetting_serial
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let sync_id = service
-        .connected_synchronizers()
-        .into_iter()
-        .next()
-        .map_or_else(|| SYNCHRONIZER.to_string(), |(_, id)| id);
     HttpResponse::json(
         200,
         &json!({
@@ -181,36 +417,283 @@ fn resolve(known: &Packages, reference: &Json) -> Result<Vec<String>, HttpRespon
     Err(resp)
 }
 
-/// `POST /v2/package-vetting/update`: vets or unvets packages; the topology serial moves on when the vetted set changes.
-pub fn vetting_update(service: &ExecutionService, req: &HttpRequest) -> HttpResponse {
-    let body: Json = serde_json::from_slice(&req.body).unwrap_or(Json::Null);
-    let state = service.v2_state();
-    let known = state.packages.lock().unwrap_or_else(|e| e.into_inner());
-    let serial_guard = state
-        .vetting_serial
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let serial = *serial_guard;
-    if let Some(expected) = body
-        .pointer("/expectedTopologySerial/serial/Prior/value")
-        .and_then(Json::as_u64)
-    {
-        if expected != serial {
-            return error_with_context(
+pub(super) fn api_error_response(err: &ApiError) -> HttpResponse {
+    match err {
+        ApiError::SynchronizerRejected {
+            code,
+            cause,
+            grpc_code,
+            http_status,
+            category,
+            ..
+        } => error_with_context(
+            *http_status,
+            code,
+            cause.clone(),
+            *category,
+            (*grpc_code).max(0) as u64,
+            &[],
+        ),
+        other => error_with_context(
+            409,
+            "PACKAGE_VETTING_FAILED",
+            format!("Failed to synchronize vetted packages with topology: {other}"),
+            9,
+            9,
+            &[],
+        ),
+    }
+}
+
+/// Resolves the target synchronizer for non-protocol / mock committers per Canton 3.7.2
+/// `CantonSyncService.autoDetectSynchronizer` (`CantonSyncService.scala:843-882`).
+pub(super) fn resolve_mock_synchronizer(
+    service: &ExecutionService,
+    synchronizer_id: Option<&str>,
+) -> Result<String, HttpResponse> {
+    let connected = service.connected_synchronizers();
+    if let Some(req) = synchronizer_id.filter(|s| !s.is_empty()) {
+        let req_logical = logical_sync_id(req);
+        if let Some((_, id)) = connected
+            .iter()
+            .find(|(_, id)| id == req || logical_sync_id(id) == req_logical)
+        {
+            return Ok(id.clone());
+        }
+        return Err(error_with_context(
+            400,
+            "PACKAGE_SERVICE_NOT_CONNECTED_TO_SYNCHRONIZER",
+            format!(
+                "Cannot upload a dar because the participant is not connected to synchronizer '{req}'."
+            ),
+            9,
+            9,
+            &[],
+        ));
+    }
+    match connected.as_slice() {
+        [(_, single)] => Ok(single.clone()),
+        [] => Err(error_with_context(
+            400,
+            "PACKAGE_SERVICE_CANNOT_AUTODETECT_SYNCHRONIZER",
+            "Cannot autodetect synchronizer: no synchronizers currently connected".into(),
+            9,
+            9,
+            &[],
+        )),
+        many => {
+            let names: Vec<&str> = many.iter().map(|(_, id)| id.as_str()).collect();
+            Err(error_with_context(
                 400,
-                "TOPOLOGY_SERIAL_MISMATCH",
-                format!("The provided serial Some({serial}) did not match the expected serial Some({expected})."),
+                "PACKAGE_SERVICE_CANNOT_AUTODETECT_SYNCHRONIZER",
+                format!(
+                    "Cannot autodetect synchronizer: currently connected synchronizers {}",
+                    names.join(", ")
+                ),
                 9,
                 9,
-                &[
-                    ("expected", format!("Some({expected})")),
-                    ("actual", format!("Some({serial})")),
-                ],
-            );
+                &[],
+            ))
         }
     }
-    let past = vetted_packages(service, &known, serial);
-    let mut next = known.clone();
+}
+
+fn invalid_expected_serial(reason: impl Into<String>) -> HttpResponse {
+    error_with_context(
+        400,
+        "PROTO_DESERIALIZATION_FAILURE",
+        "Deserialization of protobuf message failed".into(),
+        8,
+        3,
+        &[("reason", reason.into())],
+    )
+}
+
+/// Checks `expectedTopologySerial` (`Prior`, `NoPrior`, or `Empty`/absent) against `serial`
+/// (`0` = `None` / no prior mapping) per Canton 3.7.2 `PriorTopologySerial.fromProto`
+/// (`ledger/api/package.scala:937-951`), `PackageOps.checkCurrentSerial` (`PackageOps.scala:391-418`),
+/// `TopologyManagerError.SerialMismatch` (`TopologyManagerError.scala:278-289`), and
+/// `JsPackageCodecs` (`JsPackageService.scala:309-326`, U-61-R4-F4).
+fn check_expected_serial(body: &Json, serial: u64) -> Result<(), HttpResponse> {
+    let Some(expected_obj_val) = body.get("expectedTopologySerial") else {
+        return Ok(());
+    };
+    if expected_obj_val.is_null() {
+        return Ok(());
+    }
+    let Some(expected_obj) = expected_obj_val.as_object() else {
+        return Err(invalid_expected_serial(
+            "InvalidType(expectedTopologySerial: expected object)",
+        ));
+    };
+    let Some(serial_val) = expected_obj.get("serial") else {
+        return Ok(());
+    };
+    if serial_val.is_null() {
+        return Ok(());
+    }
+    let Some(serial_obj) = serial_val.as_object() else {
+        return Err(invalid_expected_serial(
+            "InvalidType(expectedTopologySerial.serial: expected object)",
+        ));
+    };
+    if serial_obj.is_empty() {
+        return Ok(());
+    }
+    if serial_obj.len() > 1 {
+        return Err(invalid_expected_serial(
+            "MultipleOneofVariants(expectedTopologySerial.serial)",
+        ));
+    }
+    let Some((variant, payload)) = serial_obj.iter().next() else {
+        return Ok(());
+    };
+    let actual = if serial == 0 {
+        "None".to_string()
+    } else {
+        format!("Some({serial})")
+    };
+    match variant.as_str() {
+        "Empty" => Ok(()),
+        "NoPrior" => {
+            if !payload.is_null() && !payload.is_object() {
+                return Err(invalid_expected_serial(format!(
+                    "InvalidType(expectedTopologySerial.serial.NoPrior: {payload})"
+                )));
+            }
+            if serial > 0 {
+                return Err(error_with_context(
+                    400,
+                    "TOPOLOGY_SERIAL_MISMATCH",
+                    format!("The provided serial {actual} did not match the expected serial None."),
+                    9,
+                    9,
+                    &[("expected", "None".to_string()), ("actual", actual)],
+                ));
+            }
+            Ok(())
+        }
+        "Prior" => {
+            let Some(prior_val) = payload.as_object().and_then(|o| o.get("value")) else {
+                return Err(invalid_expected_serial(
+                    "FieldNotSet(expectedTopologySerial.serial.Prior.value)",
+                ));
+            };
+            let Some(expected) = prior_val
+                .as_u64()
+                .filter(|&v| v >= 1 && v <= u64::from(u32::MAX))
+            else {
+                return Err(invalid_expected_serial(format!(
+                    "InvalidPositiveInt(expectedTopologySerial.serial.Prior.value: {prior_val})"
+                )));
+            };
+            if serial == 0 || expected != serial {
+                return Err(error_with_context(
+                    400,
+                    "TOPOLOGY_SERIAL_MISMATCH",
+                    format!(
+                        "The provided serial {actual} did not match the expected serial Some({expected})."
+                    ),
+                    9,
+                    9,
+                    &[("expected", format!("Some({expected})")), ("actual", actual)],
+                ));
+            }
+            Ok(())
+        }
+        other => Err(invalid_expected_serial(format!(
+            "UnknownOneofVariant(expectedTopologySerial.serial.{other})"
+        ))),
+    }
+}
+
+/// Parses an RFC 3339 timestamp (`Z` or `±HH:MM` offset, optional fractional seconds) into UTC
+/// microseconds since Unix epoch without panicking on non-ASCII or malformed inputs.
+fn parse_vetting_timestamp_micros(raw: &str) -> Option<i64> {
+    if !raw.is_ascii() {
+        return None;
+    }
+    if let Some(micros) = crate::admin_state::parse_rfc3339_micros(raw) {
+        return Some(micros);
+    }
+    if raw.len() < 7 {
+        return None;
+    }
+    let (prefix, tz) = raw.split_at(raw.len() - 6);
+    let sign: i64 = match tz.as_bytes() {
+        [b'+', ..] => 1,
+        [b'-', ..] => -1,
+        _ => return None,
+    };
+    let (tz_h, tz_m) = tz[1..].split_once(':')?;
+    if tz_h.len() != 2 || tz_m.len() != 2 {
+        return None;
+    }
+    let (h, m): (i64, i64) = (tz_h.parse().ok()?, tz_m.parse().ok()?);
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+        return None;
+    }
+    let local_micros = crate::admin_state::parse_rfc3339_micros(&format!("{prefix}Z"))?;
+    let offset_micros = sign * (h * 3600 + m * 60) * 1_000_000;
+    local_micros.checked_sub(offset_micros)
+}
+
+/// Parses an optional RFC 3339 bound and returns `(micros, canonical_rfc3339)` normalized via
+/// `format_vetting_timestamp` so equivalent representations (e.g. `.000000Z` vs `Z` vs `+00:00`)
+/// compare equal without bumping `topologySerial` (U-61-R3-F2).
+fn parse_optional_bound(value: &Json, field: &str) -> Result<Option<(i64, String)>, HttpResponse> {
+    let Some(raw) = value
+        .get(field)
+        .and_then(Json::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(micros) = parse_vetting_timestamp_micros(raw) else {
+        return Err(error_with_context(
+            400,
+            "PROTO_DESERIALIZATION_FAILURE",
+            "Deserialization of protobuf message failed".into(),
+            8,
+            3,
+            &[("reason", format!("InvalidTimestamp({field}: {raw})"))],
+        ));
+    };
+    Ok(Some((micros, format_vetting_timestamp(micros))))
+}
+
+/// Converts vetted entries from `known` (excluding `exclude`) into `ProtocolVettedPackage` items
+/// while preserving each package's validity bounds (`admin_unvet_dar`, `admin_remove_dar`).
+pub(super) fn protocol_entries_from_known(
+    known: &Packages,
+    exclude: &std::collections::BTreeSet<String>,
+) -> Vec<ProtocolVettedPackage> {
+    known
+        .iter()
+        .filter(|(id, rec)| rec.vetted && !exclude.contains(*id))
+        .map(|(id, rec)| ProtocolVettedPackage {
+            package_id: id.clone(),
+            valid_from_micros: rec
+                .valid_from
+                .as_deref()
+                .and_then(parse_vetting_timestamp_micros),
+            valid_until_micros: rec
+                .valid_until
+                .as_deref()
+                .and_then(parse_vetting_timestamp_micros),
+        })
+        .collect()
+}
+
+/// Applies `changes` onto `current_entries`, returning `(next_entries, deltas)` where `deltas`
+/// contains ONLY the package IDs explicitly targeted by `changes`.
+fn apply_vetting_changes(
+    body: &Json,
+    known: &Packages,
+    current_entries: &VettedBoundsMap,
+) -> Result<(VettedBoundsMap, VettingDeltaMap), HttpResponse> {
+    let mut next_entries = current_entries.clone();
+    let mut deltas = BTreeMap::new();
     for change in body
         .get("changes")
         .and_then(Json::as_array)
@@ -218,14 +701,14 @@ pub fn vetting_update(service: &ExecutionService, req: &HttpRequest) -> HttpResp
         .flatten()
     {
         let Some(op) = change.get("operation").and_then(Json::as_object) else {
-            return error_with_context(
+            return Err(error_with_context(
                 400,
                 "PROTO_DESERIALIZATION_FAILURE",
                 "Deserialization of protobuf message failed".into(),
                 8,
                 3,
                 &[("reason", "FieldNotSet(operation)".into())],
-            );
+            ));
         };
         let (kind, value) = op
             .iter()
@@ -235,88 +718,249 @@ pub fn vetting_update(service: &ExecutionService, req: &HttpRequest) -> HttpResp
         match kind {
             "Vet" | "Unvet" => {
                 let vet = kind == "Vet";
+                let valid_from_bound = if vet {
+                    parse_optional_bound(value, "newValidFromInclusive")?
+                } else {
+                    None
+                };
+                let valid_until_bound = if vet {
+                    parse_optional_bound(value, "newValidUntilExclusive")?
+                } else {
+                    None
+                };
+                // [CANTON-NOTE: SEMANTICS] Canton 3.7.2 `VettedPackages.create`
+                // (`TopologyMapping.scala:1868-1884`, `PackageOps.scala:516-520`) rejects any
+                // empty validity period (`validFromInclusive >= validUntilExclusive`) with
+                // `TOPOLOGY_INVALID_MAPPING` (U-61-R3-F2).
+                if let (Some((from_us, from_str)), Some((until_us, until_str))) =
+                    (&valid_from_bound, &valid_until_bound)
+                {
+                    if from_us >= until_us {
+                        return Err(error_with_context(
+                            400,
+                            "TOPOLOGY_INVALID_MAPPING",
+                            format!(
+                                "The topology transaction was rejected due to an invalid mapping: packages with empty validity period: validFromInclusive ({from_str}) >= validUntilExclusive ({until_str})"
+                            ),
+                            8,
+                            3,
+                            &[],
+                        ));
+                    }
+                }
+                let valid_from = valid_from_bound.map(|(_, s)| s);
+                let valid_until = valid_until_bound.map(|(_, s)| s);
                 for reference in value
                     .get("packages")
                     .and_then(Json::as_array)
                     .into_iter()
                     .flatten()
                 {
-                    let ids = match resolve(&known, reference) {
-                        Ok(ids) => ids,
-                        Err(r) => return r,
-                    };
+                    let ids = resolve(known, reference)?;
                     for id in ids {
-                        if let Some(rec) = next.get_mut(&id) {
-                            rec.vetted = vet;
-                            rec.valid_from = vet
-                                .then(|| {
-                                    value
-                                        .get("newValidFromInclusive")
-                                        .and_then(Json::as_str)
-                                        .map(String::from)
-                                })
-                                .flatten();
-                            rec.valid_until = vet
-                                .then(|| {
-                                    value
-                                        .get("newValidUntilExclusive")
-                                        .and_then(Json::as_str)
-                                        .map(String::from)
-                                })
-                                .flatten();
+                        if vet {
+                            next_entries
+                                .insert(id.clone(), (valid_from.clone(), valid_until.clone()));
+                            deltas.insert(id, (true, valid_from.clone(), valid_until.clone()));
+                        } else {
+                            next_entries.remove(&id);
+                            deltas.insert(id, (false, None, None));
                         }
                     }
                 }
             }
             _ => {
-                return error_with_context(
+                return Err(error_with_context(
                     400,
                     "PROTO_DESERIALIZATION_FAILURE",
                     "Deserialization of protobuf message failed".into(),
                     8,
                     3,
                     &[("reason", "FieldNotSet(operation)".into())],
-                )
+                ));
             }
         }
     }
-    let changed = vetted_packages(service, &next, serial)["packages"] != past["packages"];
-    let new_serial = if changed { serial + 1 } else { serial };
-    let new = vetted_packages(service, &next, new_serial);
+    Ok((next_entries, deltas))
+}
+
+fn to_protocol_entries(entries: &VettedBoundsMap) -> Vec<ProtocolVettedPackage> {
+    entries
+        .iter()
+        .map(|(id, (vf, vu))| ProtocolVettedPackage {
+            package_id: id.clone(),
+            valid_from_micros: vf
+                .as_deref()
+                .and_then(crate::admin_state::parse_rfc3339_micros),
+            valid_until_micros: vu
+                .as_deref()
+                .and_then(crate::admin_state::parse_rfc3339_micros),
+        })
+        .collect()
+}
+
+fn apply_deltas_to_known(known: &mut Packages, deltas: &VettingDeltaMap) {
+    for (id, (vet, vf, vu)) in deltas {
+        if let Some(rec) = known.get_mut(id) {
+            rec.vetted = *vet;
+            rec.valid_from = vf.clone();
+            rec.valid_until = vu.clone();
+        }
+    }
+}
+
+/// `POST /v2/package-vetting/update`: vets or unvets packages; the topology serial moves on when
+/// the vetted set or validity bounds change.
+///
+/// [CANTON-NOTE: SEMANTICS] Serialized via `V2State::vetting_update_lock` (mirroring Canton 3.7.2
+/// `PackageOpsImpl.vettingExecutionQueue`), enforces `CantonSyncService.autoDetectSynchronizer`,
+/// reads per-synchronizer topology state when backed by a protocol node, and applies ONLY targeted
+/// package deltas to `v2_state().packages` after network sync so concurrent DAR uploads are never
+/// clobbered (U-61-R2-F1, U-61-R2-F2, U-61-R2-F5).
+pub fn vetting_update(service: &ExecutionService, req: &HttpRequest) -> HttpResponse {
+    let body: Json = serde_json::from_slice(&req.body).unwrap_or(Json::Null);
+    let sync_id = body
+        .get("synchronizerId")
+        .and_then(Json::as_str)
+        .filter(|s| !s.is_empty());
     let dry_run = body.get("dryRun").and_then(Json::as_bool).unwrap_or(false);
-    if changed && !dry_run {
-        let sync_id = body
-            .get("synchronizerId")
-            .and_then(Json::as_str)
-            .filter(|s| !s.is_empty());
-        let remaining_vetted: Vec<String> = next
+    let state = service.v2_state();
+    let _update_guard = super::lock_vetting_update(service);
+
+    // Protocol mode: resolve target synchronizer and read its authoritative topology vetting state.
+    if let Some(topo_res) = service.protocol_vetted_state(sync_id) {
+        let topo_state = match topo_res {
+            Ok(s) => s,
+            Err(err) => return api_error_response(&err),
+        };
+        hydrate_loaded_dars_into_packages(service, false);
+        let serial = topo_state.serial;
+        if let Err(resp) = check_expected_serial(&body, serial) {
+            return resp;
+        }
+        let resolved_sync_id = topo_state.synchronizer_id;
+        let current_entries: VettedBoundsMap = topo_state
+            .packages
             .iter()
-            .filter(|(_, rec)| rec.vetted)
-            .map(|(id, _)| id.clone())
+            .map(|p| {
+                (
+                    p.package_id.clone(),
+                    (
+                        p.valid_from_micros.map(format_vetting_timestamp),
+                        p.valid_until_micros.map(format_vetting_timestamp),
+                    ),
+                )
+            })
             .collect();
-        // [CANTON-NOTE: SEMANTICS] Propagate `/v2/package-vetting/update` changes to the synchronizer topology
-        // (matching Admin `UnvetDar`/`RemoveDar`) so operator unvetting is enforced by protocol nodes and survives restart (U-61 C3).
-        // [CANTON-NOTE: LIMITATION] `sync_vetted_packages` currently publishes the vetted package ID set without per-package
-        // `validFrom`/`validUntil` time bounds on the topology transaction; in-memory `v2_state().packages` retains them.
-        drop(serial_guard);
-        drop(known);
-        if let Err(err) = service.sync_vetted_packages(sync_id, &remaining_vetted) {
-            return error_with_context(
-                409,
-                "PACKAGE_VETTING_FAILED",
-                format!("Failed to synchronize vetted packages with topology: {err}"),
-                9,
-                9,
-                &[],
+        let (past, new, next_entries, deltas, changed, new_serial) = {
+            let known = state.packages.lock().unwrap_or_else(|e| e.into_inner());
+            let (next_entries, deltas) =
+                match apply_vetting_changes(&body, &known, &current_entries) {
+                    Ok(v) => v,
+                    Err(resp) => return resp,
+                };
+            let changed = next_entries != current_entries;
+            let new_serial = if changed { serial + 1 } else { serial };
+            // [CANTON-NOTE: SEMANTICS] Mirror Canton 3.7.2 `PackageOps.modifyVettedPackages`
+            // (`PackageOps.scala:446-502`): when no prior `VettedPackages` mapping exists
+            // (`serial == 0`), `pastVettedPackages` is `None` (`null` in JSON, U-61-R4-F9).
+            let past = if serial == 0 {
+                Json::Null
+            } else {
+                vetted_packages_on(service, &known, &current_entries, &resolved_sync_id, serial)
+            };
+            let new = vetted_packages_on(
+                service,
+                &known,
+                &next_entries,
+                &resolved_sync_id,
+                new_serial,
             );
+            (past, new, next_entries, deltas, changed, new_serial)
+        };
+        if changed && !dry_run {
+            let proto_entries = to_protocol_entries(&next_entries);
+            if let Err(err) = service.sync_vetted_entries(Some(&resolved_sync_id), &proto_entries) {
+                return api_error_response(&err);
+            }
+            let is_primary = service
+                .protocol_all_vetted_states()
+                .first()
+                .is_some_and(|s| s.synchronizer_id == resolved_sync_id);
+            if is_primary {
+                let mut known = state.packages.lock().unwrap_or_else(|e| e.into_inner());
+                apply_deltas_to_known(&mut known, &deltas);
+                drop(known);
+                let mut serial_guard = state
+                    .vetting_serial
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *serial_guard = (*serial_guard).max(new_serial);
+            }
+        }
+        return HttpResponse::json(
+            200,
+            &json!({ "pastVettedPackages": past, "newVettedPackages": new }),
+        );
+    }
+
+    // Non-protocol / mock committer mode.
+    let resolved_sync_id = match resolve_mock_synchronizer(service, sync_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let (past, new, next_entries, deltas, changed, serial, new_serial) = {
+        let known = state.packages.lock().unwrap_or_else(|e| e.into_inner());
+        let serial_guard = state
+            .vetting_serial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let serial = *serial_guard;
+        if let Err(resp) = check_expected_serial(&body, serial) {
+            return resp;
+        }
+        let current_entries: VettedBoundsMap = known
+            .iter()
+            .filter(|(_, r)| r.vetted)
+            .map(|(id, r)| (id.clone(), (r.valid_from.clone(), r.valid_until.clone())))
+            .collect();
+        let (next_entries, deltas) = match apply_vetting_changes(&body, &known, &current_entries) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        let changed = next_entries != current_entries;
+        let new_serial = if changed { serial + 1 } else { serial };
+        let past = if serial == 0 {
+            Json::Null
+        } else {
+            vetted_packages_on(service, &known, &current_entries, &resolved_sync_id, serial)
+        };
+        let new = vetted_packages_on(
+            service,
+            &known,
+            &next_entries,
+            &resolved_sync_id,
+            new_serial,
+        );
+        (past, new, next_entries, deltas, changed, serial, new_serial)
+    };
+    if changed && !dry_run {
+        let proto_entries = to_protocol_entries(&next_entries);
+        if let Err(err) = service.sync_vetted_entries(Some(&resolved_sync_id), &proto_entries) {
+            return api_error_response(&err);
         }
         let mut known = state.packages.lock().unwrap_or_else(|e| e.into_inner());
+        apply_deltas_to_known(&mut known, &deltas);
+        drop(known);
         let mut serial_guard = state
             .vetting_serial
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *known = next;
-        *serial_guard = new_serial;
+        if *serial_guard == serial {
+            *serial_guard = new_serial;
+        } else {
+            *serial_guard += 1;
+        }
     }
     HttpResponse::json(
         200,
@@ -404,7 +1048,11 @@ pub fn preferred_packages(service: &ExecutionService, req: &HttpRequest) -> Http
         }
     }
     let state = service.v2_state();
-    let allocated = state.parties.lock().expect("parties lock").clone();
+    let allocated = state
+        .parties
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let unknown: Vec<String> = reqs
         .iter()
         .flat_map(|r| r["parties"].as_array().cloned().unwrap_or_default())
@@ -424,7 +1072,7 @@ pub fn preferred_packages(service: &ExecutionService, req: &HttpRequest) -> Http
             ],
         );
     }
-    let known = state.packages.lock().expect("packages lock");
+    let known = state.packages.lock().unwrap_or_else(|e| e.into_inner());
     let names: Vec<String> = reqs
         .iter()
         .filter_map(|r| r["packageName"].as_str().map(String::from))
@@ -576,7 +1224,11 @@ pub fn preferred_package_version(service: &ExecutionService, req: &HttpRequest) 
                 .unwrap_or_default()
         });
     if !parties.is_empty() {
-        let allocated = state.parties.lock().expect("parties lock").clone();
+        let allocated = state
+            .parties
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let unknown: Vec<String> = parties
             .into_iter()
             .filter(|p| !allocated.contains(p))
@@ -595,7 +1247,7 @@ pub fn preferred_package_version(service: &ExecutionService, req: &HttpRequest) 
             );
         }
     }
-    let known = state.packages.lock().expect("packages lock");
+    let known = state.packages.lock().unwrap_or_else(|e| e.into_inner());
     let best = known
         .iter()
         .filter(|(_, r)| r.vetted && r.name == package_name)
@@ -615,5 +1267,152 @@ pub fn preferred_package_version(service: &ExecutionService, req: &HttpRequest) 
             }),
         ),
         None => HttpResponse::json(200, &json!({})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_proto_deser_err(body: &Json, serial: u64, label: &str) {
+        let Err(err) = check_expected_serial(body, serial) else {
+            panic!("{label}: expected PROTO_DESERIALIZATION_FAILURE");
+        };
+        assert_eq!(err.status, 400, "{label}");
+        let parsed: Json = serde_json::from_slice(&err.body).expect("json body");
+        assert_eq!(
+            parsed["code"],
+            json!("PROTO_DESERIALIZATION_FAILURE"),
+            "{label}: {parsed}"
+        );
+        assert_eq!(parsed["errorCategory"], json!(8), "{label}: {parsed}");
+        assert_eq!(parsed["grpcCodeValue"], json!(3), "{label}: {parsed}");
+    }
+
+    #[test]
+    fn check_expected_serial_noprior_accepts_zero_and_rejects_nonzero() {
+        for no_prior_val in [json!({}), Json::Null, json!({ "value": {} })] {
+            let body = json!({
+                "expectedTopologySerial": {
+                    "serial": {
+                        "NoPrior": no_prior_val
+                    }
+                }
+            });
+            assert!(
+                check_expected_serial(&body, 0).is_ok(),
+                "NoPrior must succeed when current serial is 0 (None)"
+            );
+            let err = check_expected_serial(&body, 3)
+                .expect_err("NoPrior must reject when current serial > 0");
+            assert_eq!(err.status, 400);
+            let parsed: Json = serde_json::from_slice(&err.body).expect("json body");
+            assert_eq!(parsed["code"], json!("TOPOLOGY_SERIAL_MISMATCH"));
+            assert_eq!(
+                parsed["cause"],
+                json!("The provided serial Some(3) did not match the expected serial None.")
+            );
+            assert_eq!(parsed["context"]["expected"], json!("None"));
+            assert_eq!(parsed["context"]["actual"], json!("Some(3)"));
+        }
+    }
+
+    #[test]
+    fn check_expected_serial_prior_checks_zero_and_mismatch() {
+        let prior_one = json!({
+            "expectedTopologySerial": {
+                "serial": {
+                    "Prior": { "value": 1 }
+                }
+            }
+        });
+        let err_zero = check_expected_serial(&prior_one, 0)
+            .expect_err("Prior(1) must reject when current serial is 0 (None)");
+        assert_eq!(err_zero.status, 400);
+        let parsed_zero: Json = serde_json::from_slice(&err_zero.body).expect("json body");
+        assert_eq!(parsed_zero["code"], json!("TOPOLOGY_SERIAL_MISMATCH"));
+        assert_eq!(
+            parsed_zero["cause"],
+            json!("The provided serial None did not match the expected serial Some(1).")
+        );
+        assert_eq!(parsed_zero["context"]["expected"], json!("Some(1)"));
+        assert_eq!(parsed_zero["context"]["actual"], json!("None"));
+
+        assert!(check_expected_serial(&prior_one, 1).is_ok());
+
+        let err_mismatch = check_expected_serial(&prior_one, 2)
+            .expect_err("Prior(1) must reject when current serial is 2");
+        assert_eq!(err_mismatch.status, 400);
+        let parsed_mismatch: Json = serde_json::from_slice(&err_mismatch.body).expect("json body");
+        assert_eq!(parsed_mismatch["code"], json!("TOPOLOGY_SERIAL_MISMATCH"));
+        assert_eq!(
+            parsed_mismatch["cause"],
+            json!("The provided serial Some(2) did not match the expected serial Some(1).")
+        );
+        assert_eq!(parsed_mismatch["context"]["expected"], json!("Some(1)"));
+        assert_eq!(parsed_mismatch["context"]["actual"], json!("Some(2)"));
+
+        // Absent / null / Empty variants impose no CAS check (`PriorTopologySerial.Serial.Empty`).
+        for noop in [
+            json!({}),
+            json!({ "expectedTopologySerial": null }),
+            json!({ "expectedTopologySerial": {} }),
+            json!({ "expectedTopologySerial": { "serial": null } }),
+            json!({ "expectedTopologySerial": { "serial": {} } }),
+            json!({ "expectedTopologySerial": { "serial": { "Empty": {} } } }),
+        ] {
+            assert!(check_expected_serial(&noop, 0).is_ok(), "{noop}");
+            assert!(check_expected_serial(&noop, 4).is_ok(), "{noop}");
+        }
+    }
+
+    #[test]
+    fn check_expected_serial_rejects_invalid_and_unknown_variants_fail_closed() {
+        let invalid_cases = [
+            (
+                "Prior(0)",
+                json!({ "expectedTopologySerial": { "serial": { "Prior": { "value": 0 } } } }),
+            ),
+            (
+                "Prior(-1)",
+                json!({ "expectedTopologySerial": { "serial": { "Prior": { "value": -1 } } } }),
+            ),
+            (
+                "Prior(> u32::MAX)",
+                json!({ "expectedTopologySerial": { "serial": { "Prior": { "value": 4_294_967_296_u64 } } } }),
+            ),
+            (
+                "Prior(string)",
+                json!({ "expectedTopologySerial": { "serial": { "Prior": { "value": "1" } } } }),
+            ),
+            (
+                "Prior(missing value)",
+                json!({ "expectedTopologySerial": { "serial": { "Prior": {} } } }),
+            ),
+            (
+                "Unknown variant",
+                json!({ "expectedTopologySerial": { "serial": { "Unknown": {} } } }),
+            ),
+            (
+                "Multiple oneof variants",
+                json!({ "expectedTopologySerial": { "serial": { "NoPrior": {}, "Prior": { "value": 1 } } } }),
+            ),
+            (
+                "Non-object expectedTopologySerial",
+                json!({ "expectedTopologySerial": 123 }),
+            ),
+            (
+                "Non-object serial",
+                json!({ "expectedTopologySerial": { "serial": "NoPrior" } }),
+            ),
+            (
+                "Invalid NoPrior payload",
+                json!({ "expectedTopologySerial": { "serial": { "NoPrior": 42 } } }),
+            ),
+        ];
+        for (label, body) in invalid_cases {
+            assert_proto_deser_err(&body, 0, label);
+            assert_proto_deser_err(&body, 1, label);
+        }
     }
 }

@@ -56,11 +56,14 @@ impl HttpResponse {
             200 => "OK",
             201 => "Created",
             400 => "Bad Request",
+            401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
             413 => "Payload Too Large",
+            429 => "Too Many Requests",
             431 => "Request Header Fields Too Large",
             500 => "Internal Server Error",
+            501 => "Not Implemented",
             503 => "Service Unavailable",
             _ => "Status",
         }
@@ -179,25 +182,161 @@ pub fn dispatch_request(service: &ExecutionService, req: &HttpRequest) -> HttpRe
         None
     };
     let started = std::time::Instant::now();
+    let otel_start_ns = service
+        .observability
+        .is_otel_enabled()
+        .then(crate::otel::now_unix_nanos);
     let resp = if crate::store::is_logged(req) && service.has_store() {
         crate::store::dispatch_logged(service, req)
     } else {
         dispatch_checked(service, req)
     };
-    if !req
+    let via_grpc = req
         .headers
-        .contains_key(crate::observability::VIA_GRPC_HEADER)
-    {
-        let method = if resp.status == 401 || resp.status == 403 {
-            crate::observability::ObservabilityState::normalize_method(&req.method, "/unauthorized")
-        } else {
-            crate::observability::ObservabilityState::normalize_method(&req.method, &req.path)
-        };
-        service
-            .observability
-            .record_request("http", &method, resp.status, started.elapsed());
+        .contains_key(crate::observability::VIA_GRPC_HEADER);
+    let normalized_method = if resp.status == 401 || resp.status == 403 {
+        crate::observability::ObservabilityState::normalize_method(&req.method, "/unauthorized")
+    } else {
+        crate::observability::ObservabilityState::normalize_method(&req.method, &req.path)
+    };
+    if !via_grpc {
+        service.observability.record_request(
+            "http",
+            &normalized_method,
+            resp.status,
+            started.elapsed(),
+        );
+    }
+    if let Some(start_ns) = otel_start_ns {
+        emit_dispatch_otel_spans(service, req, &resp, &normalized_method, via_grpc, start_ns);
     }
     resp
+}
+
+/// Emits allowlisted Zero-Payload OpenTelemetry spans across HTTP, ExecutionService, and Participant layers.
+fn emit_dispatch_otel_spans(
+    service: &ExecutionService,
+    req: &HttpRequest,
+    resp: &HttpResponse,
+    normalized_method: &str,
+    via_grpc: bool,
+    start_ns: u64,
+) {
+    let tracer = service.observability.otel_tracer();
+    if !tracer.is_enabled() {
+        return;
+    }
+    let end_ns = crate::otel::now_unix_nanos().max(start_ns);
+    let (trace_id, incoming_parent) = req
+        .headers
+        .get(crate::trace_context::OTEL_PARENT_HEADER)
+        .and_then(|raw| crate::trace_context::parse_otel_parent(raw))
+        .map(|(tid, sid)| (tid, Some(sid)))
+        .or_else(|| {
+            crate::trace_context::of_request(&req.headers)
+                .and_then(|tp| crate::trace_context::parse_traceparent(&tp))
+                .map(|tp| (tp.trace_id, Some(tp.parent_id)))
+        })
+        .unwrap_or_else(|| (crate::trace_context::generate_trace_id(), None));
+
+    let span_status = if resp.status < 400 {
+        crate::otel::SpanStatus::Ok
+    } else {
+        crate::otel::SpanStatus::Error
+    };
+    let error_label = (resp.status >= 400).then_some("http_error");
+    let http_verb = normalized_method.split(' ').next().unwrap_or("OTHER");
+
+    let exec_parent = if via_grpc {
+        incoming_parent
+    } else {
+        let http_span_id = crate::trace_context::generate_span_id();
+        if let Some(mut http_span) = crate::otel::OtelSpan::new(
+            trace_id.clone(),
+            http_span_id.clone(),
+            incoming_parent,
+            normalized_method.to_string(),
+            crate::otel::SpanKind::Server,
+            start_ns,
+            end_ns,
+        ) {
+            http_span.set_str_attr("service.layer", "http");
+            http_span.set_str_attr("http.method", http_verb);
+            http_span.set_i64_attr("http.status_code", i64::from(resp.status));
+            http_span.set_status(span_status, error_label);
+            tracer.record_span(http_span);
+        }
+        Some(http_span_id)
+    };
+
+    let meta =
+        crate::otel::extract_safe_response_meta(&req.method, &req.path, resp.status, &resp.body);
+    let exec_span_id = crate::trace_context::generate_span_id();
+    if let Some(mut exec_span) = crate::otel::OtelSpan::new(
+        trace_id.clone(),
+        exec_span_id.clone(),
+        exec_parent,
+        format!("execution {}", normalized_method),
+        crate::otel::SpanKind::Internal,
+        start_ns,
+        end_ns,
+    ) {
+        exec_span.set_str_attr("service.layer", "execution");
+        if !via_grpc {
+            exec_span.set_str_attr("http.method", http_verb);
+        }
+        exec_span.set_i64_attr("http.status_code", i64::from(resp.status));
+        if let Some(ref uid) = meta.update_id {
+            exec_span.set_str_attr("canton.update_id", uid);
+        }
+        if let Some(offset) = meta.offset {
+            exec_span.set_i64_attr("canton.offset", offset);
+        }
+        if let Some(ref tpl) = meta.template_id {
+            exec_span.set_str_attr("canton.template_id", tpl);
+        }
+        if let Some(vc) = meta.view_count {
+            exec_span.set_i64_attr("canton.view_count", vc);
+        }
+        exec_span.set_str_attr("canton.verdict", meta.verdict);
+        if let Some(ref hash) = meta.root_hash {
+            exec_span.set_str_attr("canton.root_hash", hash);
+        }
+        exec_span.set_status(span_status, error_label);
+        tracer.record_span(exec_span);
+    }
+
+    if crate::otel::is_submission_path(&req.method, &req.path) {
+        if let Some(mut participant_span) = crate::otel::OtelSpan::new(
+            trace_id,
+            crate::trace_context::generate_span_id(),
+            Some(exec_span_id),
+            "participant.commit",
+            crate::otel::SpanKind::Internal,
+            start_ns,
+            end_ns,
+        ) {
+            participant_span.set_str_attr("service.layer", "participant");
+            if let Some(ref uid) = meta.update_id {
+                participant_span.set_str_attr("canton.update_id", uid);
+            }
+            if let Some(offset) = meta.offset {
+                participant_span.set_i64_attr("canton.offset", offset);
+            }
+            if let Some(ref tpl) = meta.template_id {
+                participant_span.set_str_attr("canton.template_id", tpl);
+            }
+            if let Some(vc) = meta.view_count {
+                participant_span.set_i64_attr("canton.view_count", vc);
+            }
+            participant_span.set_str_attr("canton.verdict", meta.verdict);
+            if let Some(ref hash) = meta.root_hash {
+                participant_span.set_str_attr("canton.root_hash", hash);
+            }
+            participant_span.set_status(span_status, error_label);
+            tracer.record_span(participant_span);
+        }
+    }
 }
 
 /// Authentication, then routing.
@@ -380,6 +519,9 @@ pub(crate) fn route_request(service: &ExecutionService, req: &HttpRequest) -> Ht
                 Err(err) => HttpResponse::error_json(err.status_code(), err.to_string()),
             }
         }
+        ("POST", "/_simulate") => crate::simulate::handle_http(service, req),
+        ("POST", "/_diagnose/routing") => crate::diagnostics::routing::handle_http(service, req),
+        ("POST", "/_diagnose/scu") => crate::diagnostics::scu::handle_http(service, req),
         _ => HttpResponse::error_json(
             404,
             format!("Endpoint not found: {} {}", req.method, req.path),
@@ -448,7 +590,9 @@ fn parse_within<R: Read>(
     };
 
     let mut headers = HashMap::new();
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
+    let mut has_transfer_encoding = false;
+    let mut has_non_identity_te = false;
 
     for count in 0.. {
         let line = deadline.read_line(reader)?;
@@ -463,20 +607,74 @@ fn parse_within<R: Read>(
             let key = k.trim().to_lowercase();
             let val = v.trim().to_string();
             if key == "content-length" {
-                content_length = val.parse::<usize>().unwrap_or(0);
+                // [CANTON-NOTE: DEFENSIVE] RFC 9112 §6.3 (RT-006): reject non-numeric, signed,
+                // empty, overflowing, or conflicting duplicate `Content-Length` headers with 400
+                // instead of silently coercing to 0 or overwriting prior values.
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ReadError::Refused {
+                        status: 400,
+                        message: "Invalid Content-Length header".to_string(),
+                    });
+                }
+                let parsed = val.parse::<usize>().map_err(|_| ReadError::Refused {
+                    status: 400,
+                    message: "Invalid Content-Length header".to_string(),
+                })?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err(ReadError::Refused {
+                            status: 400,
+                            message: "Conflicting duplicate Content-Length headers".to_string(),
+                        });
+                    }
+                } else {
+                    content_length = Some(parsed);
+                }
+            }
+            if key == "transfer-encoding" {
+                // [CANTON-NOTE: DEFENSIVE] RFC 9112 §6.3 (RT-006): reject malformed or
+                // non-`identity` Transfer-Encoding (e.g. `chunked`) and reject any message
+                // carrying both `Transfer-Encoding` and `Content-Length`.
+                has_transfer_encoding = true;
+                let codings: Vec<&str> = val.split(',').map(str::trim).collect();
+                if codings.is_empty() || codings.iter().any(|c| c.is_empty()) {
+                    return Err(ReadError::Refused {
+                        status: 400,
+                        message: "Malformed Transfer-Encoding header".to_string(),
+                    });
+                }
+                if codings.iter().any(|c| !c.eq_ignore_ascii_case("identity")) {
+                    has_non_identity_te = true;
+                }
             }
             if key == crate::observability::VIA_GRPC_HEADER
                 || key == crate::trace_context::GENERATED_HEADER
+                || key == crate::trace_context::OTEL_PARENT_HEADER
             {
-                // [CANTON-NOTE: DEFENSIVE] Internal request-origin markers are injected only
-                // in-process (`ledger-grpc-api` via `dispatch_request` and `run_server_with`);
-                // strip client-supplied copies on external wire ingress.
+                // [CANTON-NOTE: DEFENSIVE] Internal request-origin and OTel linkage markers are
+                // injected only in-process (`ledger-grpc-api` via `dispatch_request` and
+                // `run_server_with`); strip client-supplied copies on external wire ingress.
                 continue;
             }
             headers.insert(key, val);
         }
     }
 
+    if has_transfer_encoding && content_length.is_some() {
+        return Err(ReadError::Refused {
+            status: 400,
+            message: "Message must not contain both Transfer-Encoding and Content-Length"
+                .to_string(),
+        });
+    }
+    if has_non_identity_te {
+        return Err(ReadError::Refused {
+            status: 501,
+            message: "Unsupported Transfer-Encoding".to_string(),
+        });
+    }
+
+    let content_length = content_length.unwrap_or(0);
     deadline.admit_body(content_length)?;
     let body = deadline.read_body(reader, content_length)?;
 
@@ -534,14 +732,20 @@ fn random_hex(len: usize) -> String {
     out
 }
 
-/// The `traceparent` the lines of one call are written with: the one the caller sent, or (when the request log is on) a new one, so the line that says
-/// the call was received and the line that ends it share one trace as they do in a Canton node's log.
+/// The `traceparent` the lines of one call are written with: the valid W3C `traceparent` the caller sent, or (when the request log is on) a new one,
+/// so the line that says the call was received and the line that ends it share one trace as they do in a Canton node's log.
+///
+/// [CANTON-NOTE: DEFENSIVE] Invalid client `traceparent` strings are never echoed verbatim (`NC-OPS2-01`).
 pub fn call_traceparent(given: Option<&str>) -> Option<String> {
-    match (given, REQUEST_LOG.get()) {
-        (Some(t), _) => Some(t.to_string()),
-        (None, Some((encoder, _))) if *encoder != crate::canton_log::LogEncoder::Text => {
-            Some(format!("00-{}-{}-01", random_hex(32), random_hex(16)))
-        }
+    if let Some(valid) = given.and_then(crate::trace_context::parse_traceparent) {
+        return Some(valid.canonical());
+    }
+    match REQUEST_LOG.get() {
+        Some((encoder, _)) if *encoder != crate::canton_log::LogEncoder::Text => Some(format!(
+            "00-{}-{}-01",
+            crate::trace_context::generate_trace_id(),
+            crate::trace_context::generate_span_id()
+        )),
         _ => None,
     }
 }
@@ -674,8 +878,11 @@ pub fn run_server_with(
                             .get("traceparent")
                             .or_else(|| req.headers.get("Traceparent"))
                             .cloned();
+                        let valid_given = given
+                            .as_deref()
+                            .and_then(crate::trace_context::parse_traceparent);
                         if let Some(t) = call_traceparent(given.as_deref()) {
-                            if given.is_none() {
+                            if valid_given.is_none() {
                                 req.headers.insert(
                                     crate::trace_context::GENERATED_HEADER.to_string(),
                                     "1".to_string(),

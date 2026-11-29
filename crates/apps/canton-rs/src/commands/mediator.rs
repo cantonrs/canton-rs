@@ -306,11 +306,17 @@ pub fn execute_mediator(args: MediatorArgs) -> Result<(), String> {
     }
 }
 
+/// Environment variable holding an optional Bearer token guarding mediator `/_quiesce/{pause,resume}`
+/// control endpoints (`RT-025`, matching `RT-004`).
+const ENV_MEDIATOR_QUIESCE_TOKEN: &str = "CANTON_RS_QUIESCE_TOKEN";
+
 /// The health and observability endpoint of a mediator process:
 /// - `GET /livez` answers 200 whenever the listener accepts connections;
-/// - `GET /readyz` answers 200 when connected to the sequencer, else 503 Service Unavailable;
-/// - `GET /status` returns member/group/verdict/pending JSON;
-/// - `GET /metrics` exposes Prometheus 0.0.4 counters & gauges.
+/// - `GET /readyz` answers 200 when connected to the sequencer (and not quiesced), else 503;
+/// - `GET /status` returns member/group/verdict/pending/quiesced JSON;
+/// - `GET /metrics` exposes Prometheus 0.0.4 counters & gauges (including `canton_rs_mediator_quiesced`);
+/// - `POST /_quiesce/pause` and `POST /_quiesce/resume` require `POST` (`GET` -> `405`) plus
+///   either constant-time `CANTON_RS_QUIESCE_TOKEN` Bearer auth or loopback-only peer+listener (`RT-025`).
 fn serve_health(
     bind: &str,
     port: u16,
@@ -318,81 +324,170 @@ fn serve_health(
     group: u32,
     telemetry: std::sync::Arc<canton_sequencer_server::mediator_node::MediatorTelemetry>,
 ) -> Result<(), String> {
-    use super::supervisor::metrics::{serve_tiny_http, TinyResponse};
+    use super::supervisor::metrics::{bearer_matches_env, serve_tiny_http, TinyResponse};
     use std::sync::atomic::{AtomicBool, Ordering};
     let listener = std::net::TcpListener::bind((bind, port))
         .map_err(|e| format!("cannot listen on {bind}:{port}: {e}"))?;
-    let quiesced = std::sync::Arc::new(AtomicBool::new(false));
-    let json = |status: &'static str, body: String| TinyResponse {
-        status,
-        content_type: "application/json",
-        body,
-    };
     serve_tiny_http(
         listener,
         std::sync::Arc::new(AtomicBool::new(false)),
-        move |path| {
+        move |req| {
             let connected = telemetry.connected.load(Ordering::Relaxed);
             let approved = telemetry.verdicts_approved.load(Ordering::Relaxed);
             let rejected = telemetry.verdicts_rejected.load(Ordering::Relaxed);
             let pending = telemetry.pending_quorums.load(Ordering::Relaxed);
+            // [CANTON-NOTE: INVARIANT] Read and mutate `MediatorTelemetry::quiesced` directly so
+            // HTTP `/_quiesce/{pause,resume}` drives `mediator_node::Loop::step` 2PC intake halt
+            // and pending-quorum drain end-to-end (`RT-025`).
+            let is_quiesced = telemetry.is_quiesced();
             let last_error = telemetry.last_error.lock().ok().and_then(|g| g.clone());
-            match path {
-                "/_quiesce/pause" | "/_quiesce_pause" => {
-                    quiesced.store(true, Ordering::SeqCst);
-                    json(
+            match req.path {
+                "/_quiesce/pause" | "/_quiesce_pause" | "/_quiesce/resume" | "/_resume" => {
+                    // [CANTON-NOTE: DEFENSIVE] RT-025 / RT-004: require POST on mutating quiesce
+                    // control endpoints (reject GET with 405 + Allow: POST).
+                    if req.method != "POST" {
+                        return TinyResponse::json(
+                            "405 Method Not Allowed",
+                            serde_json::json!({
+                                "error": format!("method {} not allowed on {}; use POST", req.method, req.path)
+                            })
+                            .to_string(),
+                        )
+                        .with_header("Allow", "POST");
+                    }
+                    // Enforce CANTON_RS_QUIESCE_TOKEN Bearer auth when configured; otherwise fail
+                    // closed on non-loopback listener or non-loopback peer (preserving local
+                    // `canton-rs daemon snapshot` loopback calls).
+                    match bearer_matches_env(req.authorization, ENV_MEDIATOR_QUIESCE_TOKEN) {
+                        Some(true) => {}
+                        Some(false) => {
+                            return TinyResponse::json(
+                                "401 Unauthorized",
+                                serde_json::json!({
+                                    "error": "unauthorized: valid CANTON_RS_QUIESCE_TOKEN Bearer token required"
+                                })
+                                .to_string(),
+                            )
+                            .with_header("WWW-Authenticate", "Bearer realm=\"canton-rs-quiesce\"");
+                        }
+                        None => {
+                            if !(req.bind_is_loopback && req.peer_is_loopback) {
+                                return TinyResponse::json(
+                                    "403 Forbidden",
+                                    serde_json::json!({
+                                        "error": "quiesce control refused on non-loopback listener without CANTON_RS_QUIESCE_TOKEN"
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    let next_quiesced = matches!(req.path, "/_quiesce/pause" | "/_quiesce_pause");
+                    telemetry.set_quiesced(next_quiesced);
+                    TinyResponse::json(
                         "200 OK",
-                        serde_json::json!({ "quiesced": true, "in_flight": pending }).to_string(),
+                        serde_json::json!({ "quiesced": next_quiesced, "in_flight": pending })
+                            .to_string(),
                     )
                 }
-                "/_quiesce/resume" | "/_resume" => {
-                    quiesced.store(false, Ordering::SeqCst);
-                    json(
+                "/_quiesce" => {
+                    if !matches!(req.method, "GET" | "HEAD") {
+                        return TinyResponse::json(
+                            "405 Method Not Allowed",
+                            r#"{"error":"use GET"}"#,
+                        )
+                        .with_header("Allow", "GET, HEAD");
+                    }
+                    TinyResponse::json(
                         "200 OK",
-                        serde_json::json!({ "quiesced": false, "in_flight": pending }).to_string(),
+                        serde_json::json!({
+                            "quiesced": is_quiesced,
+                            "in_flight": pending
+                        })
+                        .to_string(),
                     )
                 }
-                "/_quiesce" => json(
-                    "200 OK",
-                    serde_json::json!({
-                        "quiesced": quiesced.load(Ordering::SeqCst),
-                        "in_flight": pending
-                    })
-                    .to_string(),
-                ),
-                "/livez" => json("200 OK", "{}".to_string()),
-                "/readyz" if connected => json("200 OK", r#"{"status":"ok"}"#.to_string()),
-                "/readyz" => json(
-                    "503 Service Unavailable",
-                    serde_json::json!({
-                        "status": "not_ready",
-                        "reason": last_error.unwrap_or_else(|| "sequencer link disconnected".to_string())
-                    })
-                    .to_string(),
-                ),
-                "/status" => json(
-                    "200 OK",
-                    serde_json::json!({
-                        "member": member,
-                        "group": group,
-                        "connected": connected,
-                        "verdicts_approved": approved,
-                        "verdicts_rejected": rejected,
-                        "pending_quorums": pending,
-                        "last_error": last_error,
-                    })
-                    .to_string(),
-                ),
+                "/livez" => {
+                    if !matches!(req.method, "GET" | "HEAD") {
+                        return TinyResponse::json(
+                            "405 Method Not Allowed",
+                            r#"{"error":"use GET"}"#,
+                        )
+                        .with_header("Allow", "GET, HEAD");
+                    }
+                    TinyResponse::json("200 OK", "{}")
+                }
+                "/readyz" => {
+                    if !matches!(req.method, "GET" | "HEAD") {
+                        return TinyResponse::json(
+                            "405 Method Not Allowed",
+                            r#"{"error":"use GET"}"#,
+                        )
+                        .with_header("Allow", "GET, HEAD");
+                    }
+                    if connected && !is_quiesced {
+                        TinyResponse::json("200 OK", r#"{"status":"ok"}"#)
+                    } else if is_quiesced {
+                        TinyResponse::json(
+                            "503 Service Unavailable",
+                            r#"{"status":"quiesced","reason":"mediator is paused for snapshot/quiesce"}"#,
+                        )
+                    } else {
+                        TinyResponse::json(
+                            "503 Service Unavailable",
+                            serde_json::json!({
+                                "status": "not_ready",
+                                "reason": last_error.unwrap_or_else(|| "sequencer link disconnected".to_string())
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+                "/status" => {
+                    if !matches!(req.method, "GET" | "HEAD") {
+                        return TinyResponse::json(
+                            "405 Method Not Allowed",
+                            r#"{"error":"use GET"}"#,
+                        )
+                        .with_header("Allow", "GET, HEAD");
+                    }
+                    TinyResponse::json(
+                        "200 OK",
+                        serde_json::json!({
+                            "member": member,
+                            "group": group,
+                            "connected": connected,
+                            "quiesced": is_quiesced,
+                            "verdicts_approved": approved,
+                            "verdicts_rejected": rejected,
+                            "pending_quorums": pending,
+                            "last_error": last_error,
+                        })
+                        .to_string(),
+                    )
+                }
                 "/metrics" => {
+                    if !matches!(req.method, "GET" | "HEAD") {
+                        return TinyResponse::json(
+                            "405 Method Not Allowed",
+                            r#"{"error":"use GET"}"#,
+                        )
+                        .with_header("Allow", "GET, HEAD");
+                    }
                     let up = u8::from(connected);
+                    let q_gauge = u8::from(is_quiesced);
                     let m = super::supervisor::metrics::escape_label(&member);
                     TinyResponse {
                         status: "200 OK",
                         content_type: "text/plain; version=0.0.4; charset=utf-8",
+                        extra_headers: Vec::new(),
                         body: format!(
                             "# HELP canton_rs_node_up Mediator /readyz readiness state\n\
                              # TYPE canton_rs_node_up gauge\n\
                              canton_rs_node_up{{synchronizer=\"default\",role=\"mediator\",node=\"{m}\"}} {up}\n\
+                             # HELP canton_rs_mediator_quiesced Whether mediator is paused for quiesce\n\
+                             # TYPE canton_rs_mediator_quiesced gauge\n\
+                             canton_rs_mediator_quiesced{{synchronizer=\"default\",node=\"{m}\"}} {q_gauge}\n\
                              # HELP canton_rs_mediator_verdicts_total Cumulative mediator verdicts\n\
                              # TYPE canton_rs_mediator_verdicts_total counter\n\
                              canton_rs_mediator_verdicts_total{{synchronizer=\"default\",node=\"{m}\",verdict=\"approve\"}} {approved}\n\
@@ -403,7 +498,7 @@ fn serve_health(
                         ),
                     }
                 }
-                _ => json("404 Not Found", "{}".to_string()),
+                _ => TinyResponse::json("404 Not Found", "{}"),
             }
         },
     )?;
@@ -413,7 +508,10 @@ fn serve_health(
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
+
+    static QUIESCE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn readyz_answers_while_another_client_stays_silent() {
@@ -441,6 +539,162 @@ mod tests {
         assert!(
             waited < Duration::from_millis(800),
             "/readyz waited {waited:?}"
+        );
+    }
+
+    fn send_raw(port: u16, req: &str) -> String {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        s.write_all(req.as_bytes()).expect("write");
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    #[test]
+    fn rt025_mediator_quiesce_requires_post_and_auth_and_reflects_in_readyz_status() {
+        use std::sync::atomic::Ordering;
+        let _guard = QUIESCE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::remove_var(super::ENV_MEDIATOR_QUIESCE_TOKEN);
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let telemetry = std::sync::Arc::new(
+            canton_sequencer_server::mediator_node::MediatorTelemetry::default(),
+        );
+        telemetry.connected.store(true, Ordering::SeqCst);
+        super::serve_health(
+            "127.0.0.1",
+            port,
+            "MED::m-rt025".into(),
+            0,
+            std::sync::Arc::clone(&telemetry),
+        )
+        .expect("serve");
+
+        // 1. GET /_quiesce/pause -> 405 Method Not Allowed with Allow: POST, quiesced stays false.
+        let r_get = send_raw(
+            port,
+            "GET /_quiesce/pause HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        assert!(
+            r_get.starts_with("HTTP/1.1 405"),
+            "GET /_quiesce/pause must return 405: {r_get}"
+        );
+        assert!(r_get.contains("Allow: POST"), "{r_get}");
+        assert!(!telemetry.is_quiesced());
+
+        // 2. When CANTON_RS_QUIESCE_TOKEN is set, unauthenticated POST -> 401 and quiesced stays false.
+        std::env::set_var(super::ENV_MEDIATOR_QUIESCE_TOKEN, "rt025-secret-token");
+        let r_unauth = send_raw(
+            port,
+            "POST /_quiesce/pause HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(
+            r_unauth.starts_with("HTTP/1.1 401"),
+            "unauth POST /_quiesce/pause must return 401: {r_unauth}"
+        );
+        assert!(!telemetry.is_quiesced());
+
+        // 3. Authenticated POST /_quiesce/pause -> 200, telemetry.is_quiesced() == true, /readyz -> 503, /status & /metrics reflect quiesced.
+        let r_pause = send_raw(
+            port,
+            "POST /_quiesce/pause HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer rt025-secret-token\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(r_pause.starts_with("HTTP/1.1 200"), "{r_pause}");
+        assert!(telemetry.is_quiesced());
+        let r_ready_paused = send_raw(port, "GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(
+            r_ready_paused.starts_with("HTTP/1.1 503"),
+            "quiesced /readyz must be 503: {r_ready_paused}"
+        );
+        let r_metrics = send_raw(port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(
+            r_metrics.contains(
+                "canton_rs_mediator_quiesced{synchronizer=\"default\",node=\"MED::m-rt025\"} 1"
+            ),
+            "{r_metrics}"
+        );
+
+        // 4. Authenticated POST /_quiesce/resume -> 200, telemetry.is_quiesced() == false, /readyz -> 200.
+        let r_resume = send_raw(
+            port,
+            "POST /_quiesce/resume HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer rt025-secret-token\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(r_resume.starts_with("HTTP/1.1 200"), "{r_resume}");
+        assert!(!telemetry.is_quiesced());
+        let r_ready_resumed = send_raw(port, "GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(
+            r_ready_resumed.starts_with("HTTP/1.1 200"),
+            "{r_ready_resumed}"
+        );
+
+        std::env::remove_var(super::ENV_MEDIATOR_QUIESCE_TOKEN);
+    }
+
+    #[test]
+    fn rt025_serve_health_bridges_directly_to_mediator_telemetry_quiesced() {
+        use std::sync::atomic::Ordering;
+        let _guard = QUIESCE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::remove_var(super::ENV_MEDIATOR_QUIESCE_TOKEN);
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let telemetry = std::sync::Arc::new(
+            canton_sequencer_server::mediator_node::MediatorTelemetry::default(),
+        );
+        telemetry.connected.store(true, Ordering::SeqCst);
+        telemetry.pending_quorums.store(2, Ordering::SeqCst);
+
+        super::serve_health(
+            "127.0.0.1",
+            port,
+            "MED::m-bridge".into(),
+            0,
+            std::sync::Arc::clone(&telemetry),
+        )
+        .expect("serve");
+
+        // HTTP pause updates the shared MediatorTelemetry flag observed by mediator_node::Loop::step.
+        assert!(!telemetry.is_quiesced());
+        let r_pause = send_raw(
+            port,
+            "POST /_quiesce/pause HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(r_pause.starts_with("HTTP/1.1 200"), "{r_pause}");
+        assert!(r_pause.contains(r#""quiesced":true"#), "{r_pause}");
+        assert!(r_pause.contains(r#""in_flight":2"#), "{r_pause}");
+        assert!(
+            telemetry.is_quiesced(),
+            "HTTP POST /_quiesce/pause must drive MediatorTelemetry::quiesced"
+        );
+
+        // Once mediator_node drains pending quorums to 0, GET /_quiesce reports quiesced=true, in_flight=0.
+        telemetry.pending_quorums.store(0, Ordering::SeqCst);
+        let r_probe = send_raw(port, "GET /_quiesce HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(r_probe.starts_with("HTTP/1.1 200"), "{r_probe}");
+        assert!(r_probe.contains(r#""quiesced":true"#), "{r_probe}");
+        assert!(r_probe.contains(r#""in_flight":0"#), "{r_probe}");
+
+        // Direct protocol-side resume is immediately reflected on HTTP /readyz and /_quiesce.
+        telemetry.set_quiesced(false);
+        let r_ready = send_raw(port, "GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(r_ready.starts_with("HTTP/1.1 200"), "{r_ready}");
+        let r_probe_after = send_raw(port, "GET /_quiesce HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(
+            r_probe_after.contains(r#""quiesced":false"#),
+            "{r_probe_after}"
         );
     }
 }

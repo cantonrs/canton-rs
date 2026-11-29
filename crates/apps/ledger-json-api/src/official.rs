@@ -7,7 +7,7 @@ use crate::service::ExecutionService;
 /// `service`, reading it only (the connection cannot write). Prints what it took.
 /// What the participant that serves the API needs of an official database to exercise its contracts: its DARs and the instances of its active contracts.
 pub struct Adopted {
-    pub dars: Vec<Vec<u8>>,
+    pub dars: Vec<Arc<[u8]>>,
     pub instances: Vec<(String, Vec<u8>)>,
 }
 
@@ -86,17 +86,19 @@ pub fn adopt_official_database(
         .map(|i| (i.id, i.issuer, i.jwks_url, i.audience, i.deactivated))
         .collect();
     service.adopt_official_users_and_idps(&users, &idps);
-    let dars = canton_participant::official_state::read_dars(&mut client)
-        .map_err(|e| format!("Cannot read the DARs of the official database: {e}"))?;
-    for dar in &dars {
-        let info = crate::v2_commands::load_dar_bytes(service, &dar.data).map_err(|e| {
-            format!(
-                "Cannot load the DAR {} of the official database: {e}",
-                dar.name
-            )
-        })?;
-        crate::v2_packages::adopt_dar_packages(service, &info, &dar.data);
+    // [CANTON-NOTE: WHY] Wrap each DAR payload once in `Arc<[u8]>` so service loading,
+    // contract/update adoption, and `Adopted.dars` share one copy with zero `d.data.clone()` (M-008).
+    let dars: Vec<(String, Arc<[u8]>)> = canton_participant::official_state::read_dars(&mut client)
+        .map_err(|e| format!("Cannot read the DARs of the official database: {e}"))?
+        .into_iter()
+        .map(|d| (d.name, Arc::<[u8]>::from(d.data)))
+        .collect();
+    for (name, data) in &dars {
+        let info = crate::v2_commands::load_dar_arc_bytes(service, Arc::clone(data))
+            .map_err(|e| format!("Cannot load the DAR {name} of the official database: {e}"))?;
+        crate::v2_packages::adopt_dar_packages(service, &info, data.as_ref());
     }
+    let dar_arcs: Vec<Arc<[u8]>> = dars.into_iter().map(|(_, data)| data).collect();
     let (ledger_end, contracts) =
         canton_participant::official_state::read_active_contracts(&mut client).map_err(|e| {
             format!("Cannot read the active contracts of the official database: {e}")
@@ -106,19 +108,14 @@ pub fn adopt_official_database(
         .map(|c| (c.contract_id.clone(), c.instance.clone()))
         .collect();
     let (shown, skipped) = crate::protocol::show_official_contracts_in(
-        service,
-        &dars.iter().map(|d| d.data.clone()).collect::<Vec<_>>(),
-        &instances,
+        service, &dar_arcs, &instances,
     )
     .map_err(|e| format!("Cannot show the active contracts of the official database: {e}"))?;
     let history = canton_participant::official_state::read_updates(&mut client)
         .map_err(|e| format!("Cannot read the updates of the official database: {e}"))?;
-    let (updates_shown, updates_skipped) = crate::protocol::official_updates_in(
-        service,
-        &dars.iter().map(|d| d.data.clone()).collect::<Vec<_>>(),
-        &history,
-    )
-    .map_err(|e| format!("Cannot show the updates of the official database: {e}"))?;
+    let (updates_shown, updates_skipped) =
+        crate::protocol::official_updates_in(service, &dar_arcs, &history)
+            .map_err(|e| format!("Cannot show the updates of the official database: {e}"))?;
     for (offset, why) in updates_skipped.iter().take(3) {
         crate::diag::diag_eprintln!(
             " Official database: the update at offset {offset} is not shown: {why}"
@@ -172,10 +169,10 @@ pub fn adopt_official_database(
         official.participant_uid,
         users.len(),
         idps.len(),
-        dars.len()
+        dar_arcs.len()
     );
     Ok(Adopted {
-        dars: dars.iter().map(|d| d.data.clone()).collect(),
+        dars: dar_arcs,
         instances,
     })
 }
@@ -305,16 +302,22 @@ pub fn enable_official_writes(
     }
     if let Ok(mut sink) = state.official_dar_sink.lock() {
         let dar_service = Arc::downgrade(service);
-        *sink = Some(Arc::new(move |dar: &[u8]| {
+        *sink = Some(Arc::new(move |dar: &[u8], vetted: bool| {
             if let Ok(mut c) = client.lock() {
                 if let Err(e) = write_dar(&mut c, dar) {
                     crate::diag::diag_eprintln!(
                         "The DAR is not written to the official database: {e}"
                     );
                 }
-                if let Some(service) = dar_service.upgrade() {
-                    if let Err(e) = write_vetting(&service, &mut c, dar) {
-                        crate::diag::diag_eprintln!("The DAR's packages are not vetted in the official database's topology store: {e}");
+                // [CANTON-NOTE: INVARIANT] Only write `VettedPackages` topology entries when
+                // vetting actually succeeded (`U-66-R1-F1`): unvetted uploads, partial-batch
+                // aborts before vetting, and failed vetting attempts persist the DAR without
+                // forcibly vetting it in the official database topology store.
+                if vetted {
+                    if let Some(service) = dar_service.upgrade() {
+                        if let Err(e) = write_vetting(&service, &mut c, dar) {
+                            crate::diag::diag_eprintln!("The DAR's packages are not vetted in the official database's topology store: {e}");
+                        }
                     }
                 }
             }
@@ -612,7 +615,7 @@ fn write_vetting(
     use prost::Message;
     const VETTED_PACKAGES: i32 = 8;
     let loaded =
-        lf_archive::parse_loaded_dar(std::io::Cursor::new(dar)).map_err(|e| e.to_string())?;
+        lf_archive::parse_shared_dar(std::io::Cursor::new(dar)).map_err(|e| e.to_string())?;
     let in_dar: Vec<String> = loaded
         .archive
         .dalfs
@@ -921,7 +924,7 @@ fn write_admin(
 /// Writes an uploaded DAR and its packages (`par_dars`, `par_daml_packages`); what is already there stays.
 fn write_dar(client: &mut postgres::Client, dar: &[u8]) -> Result<(), String> {
     let loaded =
-        lf_archive::parse_loaded_dar(std::io::Cursor::new(dar)).map_err(|e| e.to_string())?;
+        lf_archive::parse_shared_dar(std::io::Cursor::new(dar)).map_err(|e| e.to_string())?;
     let entries = lf_archive::dalf_entries(dar).map_err(|e| e.to_string())?;
     let archive = &loaded.archive;
     let mut tx = client.transaction().map_err(|e| e.to_string())?;

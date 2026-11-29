@@ -11,42 +11,155 @@
 //!
 //! Values cross as the Daml-LF JSON encoding, typed by the DAR the script was compiled with (`lf_eval::typed_json::Types`).
 //!
-//! [CANTON-NOTE: LIMITATION] Plain HTTP only (no TLS, no auth token, [`super::json_http`]). The time a script reads is the runner's clock (the JSON API has no
+//! [CANTON-NOTE: LIMITATION] Plain HTTP only (no TLS, [`super::json_http`]); an optional Bearer JWT may be supplied via
+//! [`JsonApiLedger::new_with_token`]. The time a script reads is the runner's clock (the JSON API has no
 //! time service); `setTime`, keys (`queryByKey`, `exerciseByKey`), explicit disclosures and user management are refused by the host.
+use std::sync::{Arc, Mutex};
+
 use lf_eval::script::{LedgerCommand, LedgerResult, ScriptLedger};
 use lf_eval::typed_json::Types;
 use lf_eval::World;
 use serde_json::{json, Value as Json};
 
+use super::script::cost_report::{
+    parse_prepare_cost_response, scrub_and_truncate, summarize_commands, ScriptCostCollector,
+    ScriptCostRow,
+};
+
 pub struct JsonApiLedger<'w> {
     host: String,
     port: u16,
     user_id: String,
+    token: Option<String>,
     types: Types<'w>,
     next_command: u64,
+    cost_collector: Option<Arc<Mutex<ScriptCostCollector>>>,
 }
 
 impl<'w> JsonApiLedger<'w> {
     pub fn new(host: &str, port: u16, user_id: &str, world: &'w World) -> Result<Self, String> {
+        Self::new_with_token(host, port, user_id, world, None)
+    }
+
+    /// Connects to a participant's JSON Ledger API v2 with an optional Bearer token (`S-ECO-002`).
+    pub fn new_with_token(
+        host: &str,
+        port: u16,
+        user_id: &str,
+        world: &'w World,
+        token: Option<&str>,
+    ) -> Result<Self, String> {
         let ledger = Self {
             host: host.to_string(),
             port,
             user_id: user_id.to_string(),
+            token: token.map(str::to_string),
             types: Types::new(world),
             next_command: 1,
+            cost_collector: None,
         };
         // fail early, with the address, when nothing answers there
-        let (status, _) = ledger.call("GET", "/v2/state/ledger-end", None)?;
+        let (status, body) = ledger.call("GET", "/v2/state/ledger-end", None)?;
         if status != 200 {
             return Err(format!(
-                "the JSON Ledger API at {host}:{port} answered {status} to GET /v2/state/ledger-end"
+                "the JSON Ledger API at {host}:{port} answered {status} to GET /v2/state/ledger-end: {}",
+                ledger.scrubbed_error_cause(&body)
             ));
         }
         Ok(ledger)
     }
 
+    /// Attaches a per-submission cost collector (`S-SIM-005`).
+    ///
+    /// [CANTON-NOTE: INVARIANT] When attached, every `submit` invokes
+    /// `POST /v2/interactive-submission/prepare` strictly BEFORE
+    /// `POST /v2/commands/submit-and-wait-for-transaction` (`R-A1`).
+    pub fn with_cost_collector(mut self, collector: Arc<Mutex<ScriptCostCollector>>) -> Self {
+        self.cost_collector = Some(collector);
+        self
+    }
+
+    fn scrubbed_error_cause(&self, body: &Json) -> String {
+        scrub_and_truncate(&error_cause(body), self.token.as_deref())
+    }
+
+    fn probe_prepare_cost(
+        &self,
+        act_as: &[String],
+        read_as: &[String],
+        commands: &[LedgerCommand],
+        encoded: &[Json],
+        command_id: &str,
+    ) -> ScriptCostRow {
+        let (command_kind, template_id, choice) = summarize_commands(commands);
+        // [CANTON-NOTE: SEMANTICS] `POST /v2/interactive-submission/prepare` takes a flat
+        // top-level JSON object and omits `estimateTrafficCost` so Canton 3.7.2 uses default
+        // estimation hints (`SubmitRequestValidator.scala:68-71`).
+        let prepare_body = json!({
+            "commands": encoded,
+            "commandId": command_id,
+            "actAs": act_as,
+            "readAs": read_as,
+            "userId": self.user_id,
+            "synchronizerId": "",
+            "packageIdSelectionPreference": [],
+        });
+        match self.call(
+            "POST",
+            "/v2/interactive-submission/prepare",
+            Some(&prepare_body),
+        ) {
+            Ok((status, answer)) if (200..300).contains(&status) => {
+                let parsed = parse_prepare_cost_response(&answer);
+                ScriptCostRow {
+                    seq: 0,
+                    command_kind,
+                    template_id,
+                    choice,
+                    request: parsed.request,
+                    response: parsed.response,
+                    total: parsed.total,
+                    envelope_bytes: parsed.envelope_bytes,
+                    prepare_error: None,
+                }
+            }
+            Ok((status, answer)) => ScriptCostRow {
+                seq: 0,
+                command_kind,
+                template_id,
+                choice,
+                request: None,
+                response: None,
+                total: None,
+                envelope_bytes: None,
+                prepare_error: Some(scrub_and_truncate(
+                    &format!("HTTP {status}: {}", error_cause(&answer)),
+                    self.token.as_deref(),
+                )),
+            },
+            Err(err) => ScriptCostRow {
+                seq: 0,
+                command_kind,
+                template_id,
+                choice,
+                request: None,
+                response: None,
+                total: None,
+                envelope_bytes: None,
+                prepare_error: Some(scrub_and_truncate(&err, self.token.as_deref())),
+            },
+        }
+    }
+
     fn call(&self, method: &str, path: &str, body: Option<&Json>) -> Result<(u16, Json), String> {
-        super::json_http::call_json(&self.host, self.port, method, path, body)
+        super::json_http::call_json_with_token(
+            &self.host,
+            self.port,
+            method,
+            path,
+            body,
+            self.token.as_deref(),
+        )
     }
 
     fn template_id(package_id: &str, template: &str) -> String {
@@ -122,18 +235,29 @@ impl ScriptLedger for JsonApiLedger<'_> {
             Some(&json!({ "partyIdHint": hint, "identityProviderId": "" })),
         )?;
         if status != 200 {
-            return Err(format!("allocateParty {hint}: {}", error_cause(&body)));
+            return Err(format!(
+                "allocateParty {hint}: {}",
+                self.scrubbed_error_cause(&body)
+            ));
         }
         body.pointer("/partyDetails/party")
             .and_then(Json::as_str)
             .map(str::to_string)
-            .ok_or_else(|| format!("allocateParty {hint}: no party in {body}"))
+            .ok_or_else(|| {
+                format!(
+                    "allocateParty {hint}: no party in {}",
+                    scrub_and_truncate(&body.to_string(), self.token.as_deref())
+                )
+            })
     }
 
     fn known_parties(&mut self) -> Result<Vec<(String, bool)>, String> {
         let (status, body) = self.call("GET", "/v2/parties", None)?;
         if status != 200 {
-            return Err(format!("listKnownParties: {}", error_cause(&body)));
+            return Err(format!(
+                "listKnownParties: {}",
+                self.scrubbed_error_cause(&body)
+            ));
         }
         Ok(body["partyDetails"]
             .as_array()
@@ -170,6 +294,16 @@ impl ScriptLedger for JsonApiLedger<'_> {
             self.next_command
         );
         self.next_command += 1;
+
+        // [CANTON-NOTE: INVARIANT] S-SIM-005 (R-A1, RP-01, RP-04): call `prepare` strictly BEFORE
+        // `submit-and-wait-for-transaction` so cost is estimated against pre-submission state
+        // `sigma_k`. A failing `prepare` is recorded in the cost row without altering submission.
+        if let Some(ref collector) = self.cost_collector {
+            let row = self.probe_prepare_cost(act_as, read_as, commands, &encoded, &command_id);
+            let mut guard = collector.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push_row(row);
+        }
+
         let body = json!({
             "commands": {
                 "commands": encoded,
@@ -189,7 +323,7 @@ impl ScriptLedger for JsonApiLedger<'_> {
             Some(&body),
         )?;
         if !(200..300).contains(&status) {
-            return Ok(Err(error_cause(&answer)));
+            return Ok(Err(self.scrubbed_error_cause(&answer)));
         }
         // the root events, in node order: one result per create, one per exercise
         let mut events: Vec<&Json> = answer
@@ -308,7 +442,10 @@ impl ScriptLedger for JsonApiLedger<'_> {
             })),
         )?;
         if status != 200 {
-            return Err(format!("query {filter_id}: {}", error_cause(&answer)));
+            return Err(format!(
+                "query {filter_id}: {}",
+                self.scrubbed_error_cause(&answer)
+            ));
         }
         let ty = self.types.template(package_id, template)?;
         let mut out: Vec<(String, lf_eval::Value)> = Vec::new();

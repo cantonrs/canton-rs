@@ -181,7 +181,7 @@ impl BftOrderingService for P2pService {
             .metadata()
             .get_bin("cantonbft-p2p-endpoint-bin")
             .and_then(|v| v.to_bytes().ok())
-            .and_then(|b| <PeerEndpoint as prost::Message>::decode(b.as_ref()).ok())
+            .and_then(|b| canton_proto::depth::decode::<PeerEndpoint>(b.as_ref()).ok())
             .ok_or_else(|| Status::internal("No authenticated endpoint header found"))?;
         crate::diag::diag_eprintln!(
             "P2P peer {member} authenticated; its endpoint is {}:{}",
@@ -264,10 +264,9 @@ fn dump_acks(registry: &Registry, signed: &SignedMessage) {
     use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::{
         consensus_message::Message, ConsensusMessage,
     };
-    use prost::Message as _;
     let Some(pp) = canton_bft_orderer::wire::unwrap_versioned(&signed.message, 30)
         .ok()
-        .and_then(|i| ConsensusMessage::decode(i.as_slice()).ok())
+        .and_then(|i| canton_proto::depth::decode::<ConsensusMessage>(i.as_slice()).ok())
     else {
         return;
     };
@@ -419,13 +418,12 @@ async fn dispatch(
         }
         Some(Message::StateTransferMessage(signed)) => {
             use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::{v30, v31};
-            use prost::Message as _;
             // the answer to a block transfer request: commit certificates of the blocks of an epoch (version 31: a list; version 30: one certificate at a time)
             let mut certificates: Vec<v30::CommitCertificate> = Vec::new();
             if let Ok(inner) = canton_bft_orderer::wire::unwrap_versioned(&signed.message, 31) {
                 if let Ok(v31::StateTransferMessage {
                     message: Some(v31::state_transfer_message::Message::BlockResponse(r)),
-                }) = v31::StateTransferMessage::decode(inner.as_slice())
+                }) = canton_proto::depth::decode::<v31::StateTransferMessage>(inner.as_slice())
                 {
                     certificates = r.commit_certificates;
                 }
@@ -434,7 +432,7 @@ async fn dispatch(
             {
                 if let Ok(v30::StateTransferMessage {
                     message: Some(v30::state_transfer_message::Message::BlockResponse(r)),
-                }) = v30::StateTransferMessage::decode(inner.as_slice())
+                }) = canton_proto::depth::decode::<v30::StateTransferMessage>(inner.as_slice())
                 {
                     certificates.extend(r.commit_certificate);
                 }
@@ -467,7 +465,6 @@ async fn dispatch(
         }
         Some(Message::AvailabilityMessage(signed)) => {
             use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::{availability_message, AvailabilityMessage};
-            use prost::Message as _;
             let verified =
                 verify_signed_message(registry, Kind::BftSignedAvailabilityMessage, &signed);
             crate::diag::diag_eprintln!(
@@ -483,7 +480,9 @@ async fn dispatch(
                 if let Some(c) = &consensus {
                     match canton_bft_orderer::wire::unwrap_versioned(&signed.message, 30)
                         .ok()
-                        .and_then(|i| AvailabilityMessage::decode(i.as_slice()).ok())
+                        .and_then(|i| {
+                            canton_proto::depth::decode::<AvailabilityMessage>(i.as_slice()).ok()
+                        })
                         .and_then(|m| m.message)
                     {
                         Some(availability_message::Message::StoreRequest(request)) => {

@@ -123,6 +123,63 @@ pub enum Value {
 }
 
 impl Value {
+    fn has_nested_values(&self) -> bool {
+        matches!(
+            self,
+            Self::List(_)
+                | Self::Optional(Some(_))
+                | Self::Record { .. }
+                | Self::Variant { .. }
+                | Self::Closure { .. }
+                | Self::TyClosure { .. }
+                | Self::Action { .. }
+                | Self::Partial { .. }
+                | Self::Struct(_)
+                | Self::KeyFn { .. }
+                | Self::KeyAction { .. }
+                | Self::AnyException { .. }
+                | Self::Any { .. }
+                | Self::Map(_)
+                | Self::Iface { .. }
+        )
+    }
+
+    fn drain_children(&mut self, stack: &mut Vec<Value>) {
+        match self {
+            Self::List(list) => list.drain_unshared_into(stack),
+            Self::Closure { env, .. } | Self::TyClosure { env, .. } | Self::Action { env, .. } => {
+                env.drain_unshared_into(stack);
+            }
+            Self::Optional(opt) => {
+                if let Some(boxed) = opt.take() {
+                    stack.push(*boxed);
+                }
+            }
+            Self::Record { fields, .. } | Self::Struct(fields) => {
+                for (_, v) in fields.drain(..) {
+                    stack.push(v);
+                }
+            }
+            Self::Variant { value: inner, .. }
+            | Self::KeyAction { key: inner, .. }
+            | Self::AnyException { payload: inner, .. }
+            | Self::Any { payload: inner, .. }
+            | Self::Iface { payload: inner, .. } => {
+                stack.push(std::mem::replace(inner.as_mut(), Self::Unit));
+            }
+            Self::Partial { args, .. } | Self::KeyFn { args, .. } => {
+                stack.append(args);
+            }
+            Self::Map(entries) => {
+                for (k, v) in entries.drain(..) {
+                    stack.push(k);
+                    stack.push(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn to_lf_value(&self) -> lf_archive::Value {
         match self {
             Self::Unit => lf_archive::Value::Unit,
@@ -168,6 +225,22 @@ impl Value {
             Self::Map(_) => lf_archive::Value::Unit,
             // An interface value is its template value for serialization purposes.
             Self::Iface { payload, .. } => payload.to_lf_value(),
+        }
+    }
+}
+
+impl Drop for Value {
+    fn drop(&mut self) {
+        // [CANTON-NOTE: DEFENSIVE] RT-031: Iteratively dismantle deeply nested `Value` trees on
+        // the heap so dropping 100,000+ nested `Optional`/`List`/`Record` values cannot overflow
+        // the native call stack.
+        if !self.has_nested_values() {
+            return;
+        }
+        let mut stack = Vec::new();
+        self.drain_children(&mut stack);
+        while let Some(mut val) = stack.pop() {
+            val.drain_children(&mut stack);
         }
     }
 }

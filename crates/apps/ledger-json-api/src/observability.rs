@@ -4,9 +4,10 @@
 //! [CANTON-NOTE: INVARIANT] Zero Daml contract payloads, arguments, or ciphertexts are stored
 //! inside `XRayNodeRecord`, enforcing the compile-time zero-knowledge boundary.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -72,13 +73,94 @@ pub struct ObservabilityState {
     metrics: RwLock<MetricsInner>,
     xray_buffer: Mutex<VecDeque<XRayNodeRecord>>,
     pub wiretap_active: AtomicBool,
+    xray_cost_estimation_calls: AtomicU64,
+    simulate_interpretation_calls: AtomicU64,
     active_ws_subscriptions: AtomicUsize,
+    otel_enabled: AtomicBool,
+    otel_tracer: RwLock<Arc<crate::otel::OtelTracer>>,
 }
 
 impl ObservabilityState {
+    /// Configures the pure-Rust OTLP/HTTP `BatchSpanProcessor` on this node (`S-OPS-002`).
+    ///
+    /// [CANTON-NOTE: INVARIANT] When `config.otel_endpoint` is `None`, installs a no-op tracer
+    /// (`otel_enabled = false`, 0 background tasks, 0 sockets) and preserves `/metrics` unchanged (`OPS2-04`).
+    pub fn configure_otel(
+        &self,
+        config: crate::otel::OtelConfig,
+    ) -> Result<(), crate::otel::OtelConfigError> {
+        let tracer = Arc::new(crate::otel::OtelTracer::new(config)?);
+        let enabled = tracer.is_enabled();
+        let prev = {
+            let mut guard = self.otel_tracer.write().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, tracer)
+        };
+        self.otel_enabled.store(enabled, Ordering::Release);
+        if prev.is_enabled() {
+            let _ = prev.shutdown_blocking();
+        }
+        Ok(())
+    }
+
+    /// Fast-path atomic check for whether OTLP trace export is active (single `Acquire` load when disabled).
+    pub fn is_otel_enabled(&self) -> bool {
+        self.otel_enabled.load(Ordering::Acquire)
+    }
+
+    /// Returns the currently attached [`crate::otel::OtelTracer`] handle.
+    pub fn otel_tracer(&self) -> Arc<crate::otel::OtelTracer> {
+        let guard = self.otel_tracer.read().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&guard)
+    }
+
+    /// Returns a snapshot of OTLP exporter statistics (`enqueued`, `exported`, `dropped`, `export_errors`).
+    pub fn otel_stats(&self) -> crate::otel::OtelStatsSnapshot {
+        self.otel_tracer().stats()
+    }
+
+    /// Drains and shuts down the active OTLP exporter within the bounded 3-second grace window.
+    pub fn shutdown_otel(&self) -> bool {
+        self.otel_enabled.store(false, Ordering::Release);
+        self.otel_tracer().shutdown_blocking()
+    }
+
     /// Enables or disables Zero-Payload X-Ray capture.
     pub fn set_wiretap_active(&self, active: bool) {
         self.wiretap_active.store(active, Ordering::Relaxed);
+    }
+
+    /// Returns whether Zero-Payload X-Ray capture is currently enabled (`S-SIM-002`, `X-A3`).
+    pub fn is_wiretap_active(&self) -> bool {
+        self.wiretap_active.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of times X-Ray envelope/traffic cost estimation has executed (`S-SIM-002`, `X-03`).
+    ///
+    /// [CANTON-NOTE: INVARIANT] Must stay unchanged (`delta == 0`) across submissions while
+    /// `wiretap_active` is `false` so X-Ray imposes zero estimation overhead when disabled (`X-A3`).
+    pub fn xray_cost_estimation_calls(&self) -> u64 {
+        self.xray_cost_estimation_calls.load(Ordering::Relaxed)
+    }
+
+    /// Records one X-Ray envelope/traffic cost estimation invocation (called only after the
+    /// `wiretap_active` gate succeeds).
+    pub(crate) fn record_xray_cost_estimation_call(&self) {
+        self.xray_cost_estimation_calls
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns the number of `POST /_simulate` interpretations started on this service (`S-SIM-003`, `SM-10`).
+    ///
+    /// [CANTON-NOTE: INVARIANT] Incremented strictly AFTER admin JWT authentication and request/hint
+    /// validation pass so rejected `401`/`403`/`400` calls leave `delta == 0` (`S-A7`).
+    pub fn simulate_interpretation_calls(&self) -> u64 {
+        self.simulate_interpretation_calls.load(Ordering::Relaxed)
+    }
+
+    /// Records one admitted `POST /_simulate` interpretation start.
+    pub(crate) fn record_simulate_interpretation_call(&self) {
+        self.simulate_interpretation_calls
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Increments the active WebSocket subscription gauge (`S-DX-005`).
@@ -174,6 +256,9 @@ impl ObservabilityState {
                 | "/_resume"
                 | "/_xray"
                 | "/_exex"
+                | "/_simulate"
+                | "/_diagnose/routing"
+                | "/_diagnose/scu"
                 | "/docs/openapi"
                 | "/docs/asyncapi"
                 | "/unauthorized"
@@ -415,6 +500,69 @@ impl ObservabilityState {
         }
         out
     }
+}
+
+thread_local! {
+    // [CANTON-NOTE: INVARIANT] S-SIM-002 (X-A2, X-A3): Per-thread capture slot used only when
+    // X-Ray is enabled on the active submission so `NodeCommitter::commit` can report the exact
+    // `(plain_bytes, recipient_count)` of the transmitted confirmation-request batch without adding
+    // any work when X-Ray is disabled.
+    static XRAY_CAPTURE_ENVELOPES: Cell<bool> = const { Cell::new(false) };
+    static XRAY_SUBMITTED_ENVELOPES: RefCell<Option<Vec<(usize, usize)>>> =
+        const { RefCell::new(None) };
+}
+
+/// RAII guard enabling exact submitted-envelope capture on the current thread while X-Ray is active.
+pub(crate) struct SubmittedEnvelopeCaptureGuard {
+    prev_active: bool,
+    prev_envelopes: Option<Vec<(usize, usize)>>,
+}
+
+impl Drop for SubmittedEnvelopeCaptureGuard {
+    fn drop(&mut self) {
+        XRAY_CAPTURE_ENVELOPES.with(|flag| flag.set(self.prev_active));
+        let prev = self.prev_envelopes.take();
+        XRAY_SUBMITTED_ENVELOPES.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+/// Enables thread-local capture of transmitted batch envelopes until the returned guard drops.
+pub(crate) fn enter_submitted_envelope_capture() -> SubmittedEnvelopeCaptureGuard {
+    let prev_active = XRAY_CAPTURE_ENVELOPES.with(|flag| flag.replace(true));
+    let prev_envelopes = XRAY_SUBMITTED_ENVELOPES.with(|slot| slot.borrow_mut().take());
+    SubmittedEnvelopeCaptureGuard {
+        prev_active,
+        prev_envelopes,
+    }
+}
+
+/// Returns whether the current thread is capturing transmitted batch envelopes for X-Ray.
+#[cfg_attr(
+    not(feature = "protocol"),
+    allow(
+        dead_code,
+        reason = "read by the protocol committer when protocol feature is enabled"
+    )
+)]
+pub(crate) fn wants_submitted_envelopes() -> bool {
+    XRAY_CAPTURE_ENVELOPES.with(Cell::get)
+}
+
+/// Records the exact `(plain_bytes, recipient_count)` envelopes of the batch submitted on this thread.
+#[cfg_attr(
+    not(feature = "protocol"),
+    allow(
+        dead_code,
+        reason = "written by the protocol committer when protocol feature is enabled"
+    )
+)]
+pub(crate) fn set_last_submitted_envelopes(envelopes: Vec<(usize, usize)>) {
+    XRAY_SUBMITTED_ENVELOPES.with(|slot| *slot.borrow_mut() = Some(envelopes));
+}
+
+/// Takes the submitted batch envelopes recorded on this thread, if any.
+pub(crate) fn take_last_submitted_envelopes() -> Option<Vec<(usize, usize)>> {
+    XRAY_SUBMITTED_ENVELOPES.with(|slot| slot.borrow_mut().take())
 }
 
 /// Returns current wall-clock Unix milliseconds.

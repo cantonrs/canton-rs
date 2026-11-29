@@ -39,10 +39,13 @@ CREATE TABLE IF NOT EXISTS pqs_contracts (
     archive_record_time text NULL
 );
 ALTER TABLE pqs_contracts ADD COLUMN IF NOT EXISTS unassign_offset bigint NULL;
+ALTER TABLE pqs_contracts ADD COLUMN IF NOT EXISTS traceparent text NULL;
 CREATE INDEX IF NOT EXISTS idx_pqs_contracts_active_tpl
     ON pqs_contracts (template_id) WHERE archive_offset IS NULL AND unassign_offset IS NULL;
 CREATE INDEX IF NOT EXISTS idx_pqs_contracts_payload_gin
     ON pqs_contracts USING GIN (payload);
+CREATE INDEX IF NOT EXISTS idx_pqs_contracts_traceparent
+    ON pqs_contracts (traceparent) WHERE traceparent IS NOT NULL;
 CREATE TABLE IF NOT EXISTS pqs_exercises (
     offset_id bigint NOT NULL,
     node_id integer NOT NULL,
@@ -58,6 +61,9 @@ CREATE TABLE IF NOT EXISTS pqs_exercises (
     record_time text NULL,
     PRIMARY KEY (offset_id, node_id)
 );
+ALTER TABLE pqs_exercises ADD COLUMN IF NOT EXISTS traceparent text NULL;
+CREATE INDEX IF NOT EXISTS idx_pqs_exercises_traceparent
+    ON pqs_exercises (traceparent) WHERE traceparent IS NOT NULL;
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +106,93 @@ pub struct PqsExerciseRow {
     pub acting_parties: Vec<String>,
     pub consuming: bool,
     pub record_time: Option<String>,
+}
+
+/// Contract projection row paired with its optional validated W3C `traceparent` (`S-OPS-002`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PqsTracedContractRow {
+    #[serde(flatten)]
+    pub contract: PqsContractRow,
+    #[serde(default)]
+    pub traceparent: Option<String>,
+}
+
+/// Exercise projection row paired with its optional validated W3C `traceparent` (`S-OPS-002`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PqsTracedExerciseRow {
+    #[serde(flatten)]
+    pub exercise: PqsExerciseRow,
+    #[serde(default)]
+    pub traceparent: Option<String>,
+}
+
+/// PQS contracts and exercises correlated to a single 32-hex W3C `trace_id` (`S-OPS-002`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PqsTraceMatches {
+    pub trace_id: String,
+    pub contracts: Vec<PqsTracedContractRow>,
+    pub exercises: Vec<PqsTracedExerciseRow>,
+}
+
+/// Validates a strict lowercase W3C `traceparent` (`<2hex-ver>-<32hex-trace-id>-<16hex-parent-id>-<2hex-flags>`).
+///
+/// [CANTON-NOTE: INVARIANT] Rejects `version == "ff"`, all-zero `trace-id` (including Ledger API v2's `EMPTY`
+/// placeholder), all-zero `parent-id`, uppercase hex, whitespace, and malformed segments so invalid trace headers
+/// are never persisted into PQS tables (`NC-OPS2-01`).
+pub fn parse_valid_traceparent(raw: &str) -> Option<&str> {
+    if raw.len() != 55 {
+        return None;
+    }
+    let mut parts = raw.split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_lower_hex = |s: &str, len: usize| {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let is_nonzero = |s: &str| s.bytes().any(|b| b != b'0');
+    if !is_lower_hex(version, 2)
+        || version == "ff"
+        || !is_lower_hex(trace_id, 32)
+        || !is_nonzero(trace_id)
+        || !is_lower_hex(parent_id, 16)
+        || !is_nonzero(parent_id)
+        || !is_lower_hex(flags, 2)
+    {
+        return None;
+    }
+    Some(raw)
+}
+
+/// Extracts the 32-character lowercase hex `trace-id` from a strictly valid W3C `traceparent`.
+pub fn extract_trace_id(traceparent: &str) -> Option<&str> {
+    let valid = parse_valid_traceparent(traceparent)?;
+    Some(&valid[3..35])
+}
+
+/// Validates a 32-character lowercase hex non-zero W3C `trace-id`.
+pub fn is_valid_trace_id(trace_id: &str) -> bool {
+    trace_id.len() == 32
+        && trace_id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && trace_id.bytes().any(|b| b != b'0')
+}
+
+/// Extracts and strictly validates `traceContext.traceparent` from a Ledger API v2 `/v2/updates` JSON item.
+///
+/// Returns `None` when absent, `EMPTY` (`00-0000...`), or malformed.
+pub fn parse_update_traceparent(item: &Value) -> Option<String> {
+    let (_, body) = update_body(item)?;
+    let raw = body
+        .pointer("/traceContext/traceparent")
+        .or_else(|| body.pointer("/trace_context/traceparent"))
+        .and_then(Value::as_str)?;
+    parse_valid_traceparent(raw).map(ToString::to_string)
 }
 
 /// What one `/v2/updates` item does to the projection.
@@ -269,20 +362,35 @@ impl PqsStore {
     }
 
     /// Idempotently projects one `/v2/updates` item into PostgreSQL in a single transaction ([`parse_update`], then
-    /// [`PqsStore::ingest_update`]).
+    /// [`PqsStore::ingest_update_with_trace`]), persisting its validated W3C `traceparent` when present.
     pub fn ingest_update_json(
         &mut self,
         update_item: &Value,
         parties: &[String],
     ) -> Result<bool, String> {
-        self.ingest_update(&parse_update(update_item, parties)?)
+        let update = parse_update(update_item, parties)?;
+        let traceparent = parse_update_traceparent(update_item);
+        self.ingest_update_with_trace(&update, traceparent.as_deref())
     }
 
     /// Writes one update and moves the watermark to its offset, in one transaction.
     ///
     /// Returns `Ok(false)` without mutating state when `offset <= watermark`.
     pub fn ingest_update(&mut self, update: &PqsUpdate) -> Result<bool, String> {
+        self.ingest_update_with_trace(update, None)
+    }
+
+    /// Writes one update along with an optional W3C `traceparent` and moves the watermark to its offset, in one transaction.
+    ///
+    /// Invalid or `EMPTY` `traceparent` values are ignored (`NULL`) rather than persisted.
+    /// Returns `Ok(false)` without mutating state when `offset <= watermark`.
+    pub fn ingest_update_with_trace(
+        &mut self,
+        update: &PqsUpdate,
+        traceparent: Option<&str>,
+    ) -> Result<bool, String> {
         self.ensure_connected()?;
+        let valid_tp = traceparent.and_then(parse_valid_traceparent);
         let mut tx = self.client.transaction().map_err(|e| e.to_string())?;
         let current_watermark: i64 = tx
             .query_opt(
@@ -297,7 +405,9 @@ impl PqsStore {
         let (offset, record_time) = (update.offset, update.record_time.as_deref());
         for event in &update.events {
             match event {
-                PqsEvent::Created(ev) => insert_created_event(&mut tx, offset, record_time, ev)?,
+                PqsEvent::Created(ev) => {
+                    insert_created_event(&mut tx, offset, record_time, valid_tp, ev)?
+                }
                 PqsEvent::Archived(ev) => apply_archive_event(&mut tx, offset, record_time, ev)?,
                 PqsEvent::Exercised(node, ev) => insert_exercised_event(
                     &mut tx,
@@ -305,6 +415,7 @@ impl PqsStore {
                     *node,
                     &update.update_id,
                     record_time,
+                    valid_tp,
                     ev,
                 )?,
                 PqsEvent::Unassigned(cid) => {
@@ -316,7 +427,7 @@ impl PqsStore {
                     .map_err(|e| e.to_string())?;
                 }
                 PqsEvent::Assigned(ev) => {
-                    insert_created_event(&mut tx, offset, record_time, ev)?;
+                    insert_created_event(&mut tx, offset, record_time, valid_tp, ev)?;
                     let cid = ev.get("contractId").and_then(Value::as_str).unwrap_or("");
                     tx.execute(
                         "UPDATE pqs_contracts SET unassign_offset = NULL WHERE contract_id = $1",
@@ -355,7 +466,7 @@ impl PqsStore {
             ));
         }
         for ev in created {
-            insert_created_event(&mut tx, offset, None, ev)?;
+            insert_created_event(&mut tx, offset, None, None, ev)?;
         }
         tx.execute(
             "INSERT INTO pqs_watermark (id, ledger_offset) VALUES (1, $1) \
@@ -454,6 +565,88 @@ impl PqsStore {
         rows.into_iter().map(row_to_exercise).collect()
     }
 
+    /// Queries projected contracts and exercises matching a strict 32-hex W3C `trace_id` (`S-OPS-002`).
+    pub fn query_by_trace_id(&mut self, trace_id: &str) -> Result<PqsTraceMatches, String> {
+        if !is_valid_trace_id(trace_id) {
+            return Err(format!(
+                "invalid W3C trace_id '{trace_id}': expected 32 lowercase hex characters (non-zero)"
+            ));
+        }
+        let contracts = self.query_contracts_with_trace(false, None, None, Some(trace_id))?;
+        let exercises = self.query_exercises_with_trace(None, None, Some(trace_id))?;
+        Ok(PqsTraceMatches {
+            trace_id: trace_id.to_string(),
+            contracts,
+            exercises,
+        })
+    }
+
+    /// Queries contracts including their optional `traceparent` column, optionally filtered by `trace_id`.
+    pub fn query_contracts_with_trace(
+        &mut self,
+        active_only: bool,
+        template_suffix: Option<&str>,
+        party: Option<&str>,
+        trace_id: Option<&str>,
+    ) -> Result<Vec<PqsTracedContractRow>, String> {
+        if let Some(tid) = trace_id {
+            if !is_valid_trace_id(tid) {
+                return Err(format!(
+                    "invalid W3C trace_id '{tid}': expected 32 lowercase hex characters (non-zero)"
+                ));
+            }
+        }
+        self.ensure_connected()?;
+        let rows = self
+            .client
+            .query(
+                "SELECT contract_id, template_id, package_id, module_name, entity_name, \
+                 create_offset, record_time, payload::text, contract_key::text, \
+                 signatories, observers, archive_offset, archive_record_time, traceparent \
+                 FROM pqs_contracts \
+                 WHERE ($1::bool = false OR (archive_offset IS NULL AND unassign_offset IS NULL)) \
+                 AND ($2::text IS NULL OR template_id = $2 OR right(template_id, length($2) + 1) = ':' || $2) \
+                 AND ($3::text IS NULL OR $3 = ANY(signatories) OR $3 = ANY(observers)) \
+                 AND ($4::text IS NULL OR (traceparent IS NOT NULL AND split_part(traceparent, '-', 2) = $4)) \
+                 ORDER BY create_offset ASC, contract_id ASC",
+                &[&active_only, &template_suffix, &party, &trace_id],
+            )
+            .map_err(|e| e.to_string())?;
+        rows.into_iter().map(row_to_traced_contract).collect()
+    }
+
+    /// Queries exercises including their optional `traceparent` column, optionally filtered by `trace_id`.
+    pub fn query_exercises_with_trace(
+        &mut self,
+        template_suffix: Option<&str>,
+        choice: Option<&str>,
+        trace_id: Option<&str>,
+    ) -> Result<Vec<PqsTracedExerciseRow>, String> {
+        if let Some(tid) = trace_id {
+            if !is_valid_trace_id(tid) {
+                return Err(format!(
+                    "invalid W3C trace_id '{tid}': expected 32 lowercase hex characters (non-zero)"
+                ));
+            }
+        }
+        self.ensure_connected()?;
+        let rows = self
+            .client
+            .query(
+                "SELECT offset_id, node_id, update_id, contract_id, template_id, interface_id, \
+                 choice, choice_argument::text, exercise_result::text, acting_parties, consuming, \
+                 record_time, traceparent \
+                 FROM pqs_exercises \
+                 WHERE ($1::text IS NULL OR template_id = $1 OR right(template_id, length($1) + 1) = ':' || $1) \
+                 AND ($2::text IS NULL OR choice = $2) \
+                 AND ($3::text IS NULL OR (traceparent IS NOT NULL AND split_part(traceparent, '-', 2) = $3)) \
+                 ORDER BY offset_id ASC, node_id ASC",
+                &[&template_suffix, &choice, &trace_id],
+            )
+            .map_err(|e| e.to_string())?;
+        rows.into_iter().map(row_to_traced_exercise).collect()
+    }
+
     pub fn prune_archived_before(&mut self, max_offset: i64) -> Result<(u64, u64), String> {
         self.ensure_connected()?;
         let mut tx = self.client.transaction().map_err(|e| e.to_string())?;
@@ -518,6 +711,24 @@ fn row_to_exercise(r: Row) -> Result<PqsExerciseRow, String> {
         acting_parties: r.get(9),
         consuming: r.get(10),
         record_time: r.get(11),
+    })
+}
+
+fn row_to_traced_contract(r: Row) -> Result<PqsTracedContractRow, String> {
+    let traceparent: Option<String> = r.get(13);
+    let contract = row_to_contract(r)?;
+    Ok(PqsTracedContractRow {
+        contract,
+        traceparent,
+    })
+}
+
+fn row_to_traced_exercise(r: Row) -> Result<PqsTracedExerciseRow, String> {
+    let traceparent: Option<String> = r.get(12);
+    let exercise = row_to_exercise(r)?;
+    Ok(PqsTracedExerciseRow {
+        exercise,
+        traceparent,
     })
 }
 
@@ -599,6 +810,7 @@ fn insert_created_event(
     tx: &mut postgres::Transaction<'_>,
     offset: i64,
     record_time: Option<&str>,
+    traceparent: Option<&str>,
     ev: &Value,
 ) -> Result<(), String> {
     let cid = ev
@@ -625,8 +837,8 @@ fn insert_created_event(
     tx.execute(
         "INSERT INTO pqs_contracts \
          (contract_id, template_id, package_id, module_name, entity_name, create_offset, record_time, \
-          payload, contract_key, signatories, observers, created_event_blob) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, ($8::text)::jsonb, ($9::text)::jsonb, $10, $11, $12) \
+          payload, contract_key, signatories, observers, created_event_blob, traceparent) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, ($8::text)::jsonb, ($9::text)::jsonb, $10, $11, $12, $13) \
          ON CONFLICT (contract_id) DO NOTHING",
         &[
             &cid,
@@ -641,6 +853,7 @@ fn insert_created_event(
             &signatories,
             &observers,
             &blob,
+            &traceparent,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -672,6 +885,7 @@ fn insert_exercised_event(
     fallback_node_id: i32,
     update_id: &str,
     record_time: Option<&str>,
+    traceparent: Option<&str>,
     ev: &Value,
 ) -> Result<(), String> {
     let cid = ev
@@ -712,8 +926,8 @@ fn insert_exercised_event(
     tx.execute(
         "INSERT INTO pqs_exercises \
          (offset_id, node_id, update_id, contract_id, template_id, interface_id, choice, \
-          choice_argument, exercise_result, acting_parties, consuming, record_time) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, ($8::text)::jsonb, ($9::text)::jsonb, $10, $11, $12) \
+          choice_argument, exercise_result, acting_parties, consuming, record_time, traceparent) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, ($8::text)::jsonb, ($9::text)::jsonb, $10, $11, $12, $13) \
          ON CONFLICT (offset_id, node_id) DO NOTHING",
         &[
             &ev_offset,
@@ -728,6 +942,7 @@ fn insert_exercised_event(
             &acting,
             &consuming,
             &record_time,
+            &traceparent,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -799,5 +1014,42 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, ["00own"]);
+    }
+
+    #[test]
+    fn pqs_traceparent_extraction_validates_strict_w3c_and_rejects_garbage() {
+        let valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let item = json!({"update": {"Transaction": {"value": {
+            "offset": 11,
+            "updateId": "upd-11",
+            "traceContext": {"traceparent": valid_tp, "tracestate": null},
+            "events": []
+        }}}});
+        assert_eq!(parse_update_traceparent(&item).as_deref(), Some(valid_tp));
+        assert_eq!(
+            extract_trace_id(valid_tp),
+            Some("4bf92f3577b34da6a3ce929d0e0e4736")
+        );
+
+        // EMPTY, uppercase, ff version, zero parent, trailing garbage must all be rejected (NULL in DB).
+        for bad in [
+            "00-00000000000000000000000000000000-0000000000000000-00",
+            "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+            "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "FF-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+            "not-a-traceparent",
+        ] {
+            let bad_item = json!({"update": {"Transaction": {"value": {
+                "offset": 12,
+                "traceContext": {"traceparent": bad},
+                "events": []
+            }}}});
+            assert_eq!(parse_update_traceparent(&bad_item), None, "rejected: {bad}");
+        }
+        assert!(PQS_SCHEMA_SQL
+            .contains("ALTER TABLE pqs_contracts ADD COLUMN IF NOT EXISTS traceparent text NULL"));
+        assert!(PQS_SCHEMA_SQL
+            .contains("ALTER TABLE pqs_exercises ADD COLUMN IF NOT EXISTS traceparent text NULL"));
     }
 }

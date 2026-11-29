@@ -204,6 +204,21 @@ impl DeduplicationStore {
     pub fn prune_expired(&mut self, current_time: u64) -> usize {
         let before = self.entries.len();
         self.entries.retain(|_, v| v.expiry_time > current_time);
+        let target_cap = self.entries.len().saturating_mul(2).max(64);
+        if self.entries.capacity() > target_cap {
+            self.entries.shrink_to(target_cap);
+        }
+        before - self.entries.len()
+    }
+
+    /// Prunes deduplication entries recorded at or below `prune_up_to` and shrinks excess capacity (`RT-029`).
+    pub fn prune_up_to(&mut self, prune_up_to: u64) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, v| v.offset > prune_up_to);
+        let target_cap = self.entries.len().saturating_mul(2).max(64);
+        if self.entries.capacity() > target_cap {
+            self.entries.shrink_to(target_cap);
+        }
         before - self.entries.len()
     }
 

@@ -11,10 +11,11 @@ use serde_json::{json, Value as Json};
 
 use super::amulet::{amulet_instruction_context, amulet_transfer_factory_context};
 use super::client::{
-    package_map_from_dar, rfc3339_offset, unique_command_id, ActiveContract, DisclosedContract,
-    TokenClient,
+    find_repo_file_by_rel, package_map_from_dar, rfc3339_offset, unique_command_id, ActiveContract,
+    DisclosedContract, TokenClient,
 };
 use super::decimal::{BalanceBucket, DamlDecimal};
+use super::preapproval::has_active_local_preapproval;
 
 pub const FLT_TOKEN_RULES: &str =
     "#splice-test-token-v2:Splice.Testing.Tokens.TestTokenV2:TokenRules";
@@ -37,17 +38,7 @@ const DEFAULT_TEST_TOKEN_DAR_REL: &str =
 
 /// Finds `references/splice/daml/dars/splice-test-token-v2-1.0.2.dar` walking up from current directory.
 pub fn default_test_token_dar_path() -> Option<PathBuf> {
-    let mut dir = std::env::current_dir().ok()?;
-    for _ in 0..8 {
-        let candidate = dir.join(DEFAULT_TEST_TOKEN_DAR_REL);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    None
+    find_repo_file_by_rel(DEFAULT_TEST_TOKEN_DAR_REL)
 }
 
 /// Resolves the active `TokenRules` contract and builds TestTokenV2 `ExtraArgs`.
@@ -354,28 +345,46 @@ pub fn cmd_transfer(client: &TokenClient, spec: &TransferSpec<'_>) -> Result<Jso
         chosen
     };
 
-    let (factory_cid, ctx, disclosed, is_amulet) = if instrument == "Amulet" {
-        let am_ctx = amulet_transfer_factory_context(
-            client,
-            &sender,
-            &receiver,
-            &admin,
-            &selected_cids,
-            amount,
-        )?;
-        let factory = am_ctx.external_rules_cid.ok_or_else(|| {
-            "ExternalPartyAmuletRules contract ID missing for Amulet transfer".to_string()
-        })?;
-        (
-            factory,
-            extra_args_from_map(am_ctx.context_values),
-            am_ctx.disclosed,
-            true,
-        )
-    } else {
-        let (_, disc, extra) = find_token_rules(client, &admin)?;
-        (disc.contract_id.clone(), extra, vec![disc], false)
-    };
+    let (factory_cid, ctx, disclosed, is_amulet, transfer_kind, preapproved) =
+        if instrument == "Amulet" {
+            let am_ctx = amulet_transfer_factory_context(
+                client,
+                &sender,
+                &receiver,
+                &admin,
+                &selected_cids,
+                amount,
+            )?;
+            let factory = am_ctx.external_rules_cid.ok_or_else(|| {
+                "ExternalPartyAmuletRules contract ID missing for Amulet transfer".to_string()
+            })?;
+            let is_direct = am_ctx.transfer_kind == "direct";
+            (
+                factory,
+                extra_args_from_map(am_ctx.context_values),
+                am_ctx.disclosed,
+                true,
+                am_ctx.transfer_kind,
+                is_direct,
+            )
+        } else {
+            let (_, disc, extra) = find_token_rules(client, &admin)?;
+            let (kind, is_preapproved) = if sender == receiver {
+                ("self".to_string(), false)
+            } else if has_active_local_preapproval(client, &receiver, Some(instrument))?.is_some() {
+                ("direct".to_string(), true)
+            } else {
+                ("offer".to_string(), false)
+            };
+            (
+                disc.contract_id.clone(),
+                extra,
+                vec![disc],
+                false,
+                kind,
+                is_preapproved,
+            )
+        };
 
     let tx = client.submit_tx(
         &unique_command_id("transfer"),
@@ -428,6 +437,8 @@ pub fn cmd_transfer(client: &TokenClient, spec: &TransferSpec<'_>) -> Result<Jso
             return Ok(json!({
                 "action": "transfer",
                 "status": "accepted",
+                "transfer_kind": transfer_kind,
+                "preapproved": preapproved,
                 "instrument": instrument,
                 "is_amulet": is_amulet,
                 "from": sender,
@@ -440,9 +451,42 @@ pub fn cmd_transfer(client: &TokenClient, spec: &TransferSpec<'_>) -> Result<Jso
         }
     }
 
+    // [CANTON-NOTE: SEMANTICS] In `da-registry-local`, `splice-test-token-v2-1.0.2.dar` is kept
+    // unmodified (`INV-4`): when the receiver has an active non-expired local preapproval policy,
+    // immediately finalize the receiver acceptance leg so `token transfer` settles in one CLI step
+    // (`transfer_kind: "direct"`, zero pending `TransferInstruction` left on-ledger).
+    if !is_amulet && preapproved {
+        if let Some(ref pending_cid) = instr_cid {
+            let acc = cmd_transfer_action(
+                client,
+                "accept",
+                pending_cid,
+                Some(&receiver),
+                Some(&admin),
+                spec.dar_override,
+            )?;
+            return Ok(json!({
+                "action": "transfer",
+                "status": "completed",
+                "transfer_kind": "direct",
+                "preapproved": true,
+                "instrument": instrument,
+                "is_amulet": false,
+                "from": sender,
+                "to": receiver,
+                "amount": amount.to_string(),
+                "instruction_cid": Json::Null,
+                "update_id": acc["update_id"],
+                "offset": acc["offset"],
+            }));
+        }
+    }
+
     Ok(json!({
         "action": "transfer",
         "status": tag,
+        "transfer_kind": transfer_kind,
+        "preapproved": preapproved,
         "instrument": instrument,
         "is_amulet": is_amulet,
         "from": sender,

@@ -105,6 +105,7 @@ impl Sequencer {
                 let last = log.last().map(|e| e.timestamp);
                 let before = log.len();
                 log.retain(|e| e.timestamp >= at || Some(e.timestamp) == last);
+                super::compaction::shrink_idle_log(log);
                 removed += before - log.len();
             }
             removed

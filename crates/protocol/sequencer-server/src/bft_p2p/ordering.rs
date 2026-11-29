@@ -16,13 +16,12 @@ impl Consensus {
         use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::{
             block_status, segment_status, BlockInProgress, BlockStatus, EpochStatus, SegmentInProgress, SegmentStatus,
         };
-        use prost::Message as _;
         if self.is_started() {
             return;
         }
         let Some(theirs) = canton_bft_orderer::wire::unwrap_versioned(&signed.message, 30)
             .ok()
-            .and_then(|inner| EpochStatus::decode(inner.as_slice()).ok())
+            .and_then(|inner| canton_proto::depth::decode::<EpochStatus>(inner.as_slice()).ok())
         else {
             return;
         };
@@ -325,11 +324,12 @@ impl Consensus {
         use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::{
             consensus_message::Message, ConsensusMessage,
         };
-        use prost::Message as _;
         let decode = |m: &SignedMessage| {
             canton_bft_orderer::wire::unwrap_versioned(&m.message, 30)
                 .ok()
-                .and_then(|inner| ConsensusMessage::decode(inner.as_slice()).ok())
+                .and_then(|inner| {
+                    canton_proto::depth::decode::<ConsensusMessage>(inner.as_slice()).ok()
+                })
         };
         let pp = decode(signed)?;
         let epoch = pp.block_metadata?.epoch_number;
@@ -616,7 +616,6 @@ impl Consensus {
         use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::{
             consensus_certificate::Certificate, ConsensusCertificate, ConsensusMessage,
         };
-        use prost::Message as _;
         let Some(epoch) = self.lock_catchup()?.as_ref().map(|c| c.policy.epoch_number) else {
             return Ok(());
         };
@@ -639,7 +638,7 @@ impl Consensus {
                 .pre_prepare
                 .as_ref()
                 .and_then(|pp| canton_bft_orderer::wire::unwrap_versioned(&pp.message, 30).ok())
-                .and_then(|i| ConsensusMessage::decode(i.as_slice()).ok());
+                .and_then(|i| canton_proto::depth::decode::<ConsensusMessage>(i.as_slice()).ok());
             let Some((meta, view)) =
                 proposal.and_then(|p| p.block_metadata.map(|m| (m, p.view_number)))
             else {

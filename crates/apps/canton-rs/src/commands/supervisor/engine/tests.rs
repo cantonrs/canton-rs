@@ -635,3 +635,126 @@ async fn shadow_verify_tick_preserves_mismatch_forwards_token_and_omits_unknown_
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn rt026_ipc_snapshot_log_and_xray_subscriptions_exit_on_client_drop() {
+    use super::super::ipc::IpcRequest;
+    use super::ipc_server::handle_ipc_client;
+    use tokio::io::AsyncWriteExt;
+
+    let parsed = super::super::manifest::parse_yaml_manifest_str(
+        "services:\n  seq1:\n    role: sequencer\n    ports: [\"5018:public\"]\n",
+        Path::new("."),
+        &std::collections::BTreeMap::new(),
+        None,
+    )
+    .expect("parse yaml");
+    let super::super::manifest::ParsedYamlManifest::ModeA(spec) = parsed else {
+        panic!("expected ModeA");
+    };
+    let ctx = test_ctx(spec);
+
+    // 1. SubscribeSnapshots must exit promptly when client drops with zero broadcasts.
+    let (mut client_snap, server_snap) = tokio::net::UnixStream::pair().expect("pair");
+    let snap_task = tokio::spawn(handle_ipc_client(
+        Arc::clone(&ctx),
+        server_snap,
+        ctx.shutdown_tx.subscribe(),
+    ));
+    let mut line = serde_json::to_string(&IpcRequest::SubscribeSnapshots {
+        interval_ms: Some(1000),
+    })
+    .expect("json");
+    line.push('\n');
+    client_snap.write_all(line.as_bytes()).await.expect("write");
+    // Give the handler time to emit the initial snapshot and enter the select! loop.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(client_snap);
+    tokio::time::timeout(Duration::from_secs(2), snap_task)
+        .await
+        .expect("SubscribeSnapshots task must exit promptly on client EOF with zero broadcasts")
+        .expect("join SubscribeSnapshots");
+
+    // 2. SubscribeLogs must exit promptly when client drops with zero log events.
+    let (mut client_log, server_log) = tokio::net::UnixStream::pair().expect("pair");
+    let log_task = tokio::spawn(handle_ipc_client(
+        Arc::clone(&ctx),
+        server_log,
+        ctx.shutdown_tx.subscribe(),
+    ));
+    let mut log_line = serde_json::to_string(&IpcRequest::SubscribeLogs {
+        node: None,
+        min_level: None,
+        tail: Some(0),
+    })
+    .expect("json");
+    log_line.push('\n');
+    client_log
+        .write_all(log_line.as_bytes())
+        .await
+        .expect("write");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(client_log);
+    tokio::time::timeout(Duration::from_secs(2), log_task)
+        .await
+        .expect("SubscribeLogs task must exit promptly on client EOF with zero log events")
+        .expect("join SubscribeLogs");
+
+    // 3. SubscribeXray must exit promptly on client drop and must NOT mutate global wiretap rate limit.
+    let mut observer_sub = ctx.wiretap.subscribe();
+    let (mut client_xray, server_xray) = tokio::net::UnixStream::pair().expect("pair");
+    let xray_task = tokio::spawn(handle_ipc_client(
+        Arc::clone(&ctx),
+        server_xray,
+        ctx.shutdown_tx.subscribe(),
+    ));
+    let mut xray_line = serde_json::to_string(&IpcRequest::SubscribeXray {
+        rate_limit_per_sec: Some(1),
+    })
+    .expect("json");
+    xray_line.push('\n');
+    client_xray
+        .write_all(xray_line.as_bytes())
+        .await
+        .expect("write");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Publish 5 traces into a hub initialized with rate limit 10/s; if SubscribeXray mutated the
+    // global hub to 1/s, the observer would only receive 1 and dropped_total would increase.
+    for i in 0..5u64 {
+        ctx.wiretap.record_trace(super::super::XRayTraceEvent {
+            root_hash: format!("root-{i}"),
+            started_at_unix_ms: 1_700_000_000_000 + i,
+            submitter_participant: "p1".to_string(),
+            package_id: "pkg1".to_string(),
+            template_qualified_name: Some("Asset:Holding".to_string()),
+            daml_eval_us: 100,
+            blinded_view_count: 1,
+            sealed_envelope_bytes: 256,
+            traffic_cost_bytes: 256,
+            recipient_member_count: 2,
+            bft_block_height: Some(1),
+            bft_order_latency_ms: Some(1.0),
+            mediator_verdict: super::super::QuorumVerdictState::Approved,
+            total_latency_ms: 2.0,
+            views: Vec::new(),
+        });
+    }
+    let mut observed = 0usize;
+    while observer_sub.receiver.try_recv().is_ok() {
+        observed += 1;
+    }
+    assert_eq!(
+        observed, 5,
+        "SubscribeXray rate_limit_per_sec must stay per-subscriber and not throttle other subscribers"
+    );
+    assert_eq!(
+        ctx.wiretap.dropped_total(),
+        0,
+        "global WiretapHub rate limit must remain 10/s"
+    );
+    drop(client_xray);
+    tokio::time::timeout(Duration::from_secs(2), xray_task)
+        .await
+        .expect("SubscribeXray task must exit promptly on client EOF")
+        .expect("join SubscribeXray");
+}

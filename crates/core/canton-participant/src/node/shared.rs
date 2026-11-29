@@ -1,6 +1,6 @@
 use super::{
     Board, CreatedByExercise, LateHandler, Node, PreparedCreate, ReassignmentDone, RemoteHandler,
-    TreeEntry, TreeNode, Verdict, IDLE_PAUSE, READ_SLICE, STILL_IN_FLIGHT,
+    TreeEntry, TreeNode, Verdict, IDLE_PAUSE, READ_SLICE, STILL_IN_FLIGHT, STORAGE_FAULT,
 };
 use crate::node::ExerciseCommand;
 use crate::submit::ExercisePlan;
@@ -181,8 +181,12 @@ impl SharedNode {
         self.with(|n| n.most_in_flight).unwrap_or(0)
     }
 
-    /// Returns `Ok(())` while the background reader's sequencer stream is healthy, or the latest poll failure.
+    /// Returns `Ok(())` while the background reader's sequencer stream and local journals are
+    /// healthy, or the sticky local storage fault / latest poll failure (U-67-R1-F1).
     pub fn sequencer_status(&self) -> Result<(), String> {
+        if let Some(err) = self.board.storage_fault()? {
+            return Err(err);
+        }
         let Ok(g) = self.board.poll_error.lock() else {
             return Err("participant board lock poisoned".to_string());
         };
@@ -221,6 +225,9 @@ impl SharedNode {
                 Ok(mut node) => {
                     let read = node.poll_slice(READ_SLICE);
                     if let Err(e) = read {
+                        if e.starts_with(STORAGE_FAULT) {
+                            return Err(e);
+                        }
                         // the submission is in flight whatever the reading did: its fate comes later
                         node.runtime.in_flight.stop_awaiting(message_id);
                         return Err(format!(
@@ -425,23 +432,35 @@ impl SharedNode {
 
     /// The text of the journal `key` of this node's state (empty when there is none).
     pub fn read_journal(&self, key: &str) -> String {
-        self.with(|n| {
-            n.store
-                .as_ref()
-                .and_then(|s| s.read(key).ok().flatten())
-                .unwrap_or_default()
-        })
-        .unwrap_or_default()
+        self.try_read_journal(key)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
     }
 
-    /// Atomically rewrites the journal `key` of this node's state (no-op when no store is configured).
+    /// Reads the journal `key` of this node's state under a single node lock, propagating both
+    /// mutex poisoning and underlying [`StateStore::read`] I/O or database errors fail-closed
+    /// (U-64-R1-F2).
+    pub fn try_read_journal(&self, key: &str) -> Result<Option<String>, String> {
+        let mut res = Ok(None);
+        self.with(|n| {
+            if let Some(store) = &n.store {
+                res = store.read(key);
+            }
+        })?;
+        res
+    }
+
+    /// Atomically rewrites the journal `key` of this node's state (no-op when no store is
+    /// configured), propagating both mutex poisoning and underlying [`StateStore::write`] errors
+    /// fail-closed (U-64-R1-F2).
     pub fn write_journal(&self, key: &str, text: &str) -> Result<(), String> {
         let mut res = Ok(());
-        let _ = self.with(|n| {
+        self.with(|n| {
             if let Some(store) = &n.store {
                 res = store.write(key, text);
             }
-        });
+        })?;
         res
     }
 
@@ -474,8 +493,8 @@ impl SharedNode {
     }
 
     /// See [`Node::forget_unassignment`].
-    pub fn forget_unassignment(&self, reassignment_id: &str) {
-        let _ = self.with(|n| n.forget_unassignment(reassignment_id));
+    pub fn forget_unassignment(&self, reassignment_id: &str) -> Result<(), String> {
+        self.with(|n| n.forget_unassignment(reassignment_id))?
     }
 
     /// See [`Node::instance_bytes`].
@@ -527,6 +546,38 @@ impl SharedNode {
         timeout: Duration,
     ) -> Result<Vec<String>, String> {
         self.with(|n| n.upload_and_vet_loaded_dar(loaded, timeout))?
+    }
+
+    /// See [`Node::upload_and_vet_shared_dar`].
+    pub fn upload_and_vet_shared_dar(
+        &self,
+        loaded: &lf_archive::SharedLoadedDar,
+        timeout: Duration,
+    ) -> Result<Vec<String>, String> {
+        self.with(|n| n.upload_and_vet_shared_dar(loaded, timeout))?
+    }
+
+    /// Loads `loaded` into this node's local engine/world/package-name maps without vetting and
+    /// returns an opaque undo token for [`Self::rollback_loaded_dar`] (U-64-R1-F4).
+    pub fn load_loaded_dar_with_undo(
+        &self,
+        loaded: &lf_archive::LoadedDar,
+    ) -> Result<super::topology::NodeDarUndo, String> {
+        self.with(|n| n.load_loaded_dar_with_undo(loaded).1)
+    }
+
+    /// Loads a [`lf_archive::SharedLoadedDar`] sharing decoded [`std::sync::Arc`] ASTs across
+    /// `Node.world` and `ViewConformance.world`, returning an undo token (`M-008`, `RT-003`).
+    pub fn load_shared_dar_with_undo(
+        &self,
+        loaded: &lf_archive::SharedLoadedDar,
+    ) -> Result<super::topology::NodeDarUndo, String> {
+        self.with(|n| n.load_shared_dar_with_undo(loaded).1)
+    }
+
+    /// Rolls back a prior [`Self::load_loaded_dar_with_undo`] on this node (U-64-R1-F4).
+    pub fn rollback_loaded_dar(&self, undo: super::topology::NodeDarUndo) {
+        let _ = self.with(|n| n.rollback_loaded_dar(undo));
     }
 
     /// See [`Node::sync_vetted_packages`].

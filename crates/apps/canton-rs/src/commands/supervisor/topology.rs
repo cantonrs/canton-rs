@@ -508,7 +508,7 @@ pub fn materialize_declarative_bft_genesis(spec: &mut DaemonSpec) -> Result<(), 
     for (idx, svc) in spec.services.iter().enumerate() {
         if svc.role == NodeRole::Sequencer
             && svc.config_path.is_none()
-            && svc.argv.get(1).is_some_and(|sub| sub == "run-bft")
+            && svc.argv.iter().any(|sub| sub == "run-bft")
         {
             let sync = svc
                 .synchronizer_domain

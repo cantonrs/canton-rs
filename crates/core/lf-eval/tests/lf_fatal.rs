@@ -15,9 +15,9 @@ fn dir() -> PathBuf {
 /// What Daml `show`/the script result prints for a pure result, or the Rust error. A Text that contains NUL is what the
 /// JVM refuses when it serializes a result (`Text contains null character`).
 fn outcome_of_value(result: Result<Value, String>) -> String {
-    match result {
+    match &result {
         Ok(Value::Int64(n)) => format!("ok:{n}"),
-        Ok(Value::Bool(b)) => format!("ok:{}", if b { "True" } else { "False" }),
+        Ok(Value::Bool(b)) => format!("ok:{}", if *b { "True" } else { "False" }),
         Ok(Value::Text(t)) if t.contains('\0') => "fatal:Text contains null character".to_string(),
         Ok(Value::Text(t)) => format!("ok:{t}"),
         Ok(other) => format!("ok:{other:?}"),

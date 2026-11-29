@@ -152,8 +152,9 @@ pub fn check_vetted(
     let mut by_participant: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (party, packages) in needed {
         // [CANTON-NOTE: LIMITATION] Mirrors `UsableSynchronizers.checkRequiredPackagesByParty`, which checks only active
-        // hosting participants returned by `activeParticipantsOfParties`; rejecting unhosted non-confirming informees
-        // (`UnknownInformees`) is a separate validator not yet implemented on the receiving side.
+        // hosting participants returned by `activeParticipantsOfParties`; rejecting unhosted informees on the receiving side
+        // belongs to `RecipientsValidator.computeInactivePartyPositions` (`WrongRecipients`, `Malformed`), which is not yet
+        // implemented for transaction views (`UnknownInformees` is the submitting-side `TransactionRoutingError`).
         let Some((_, hosts)) = hosts_of(party) else {
             continue;
         };

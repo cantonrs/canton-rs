@@ -169,7 +169,9 @@ pub enum UnwrapError {
 
 /// The inner bytes of a versioned message, after the check of the version (`SignedMessage.fromProtoWithNodeId`).
 pub fn unwrap_versioned(bytes: &[u8], expected_version: i32) -> Result<Vec<u8>, UnwrapError> {
-    let m = UntypedVersionedMessage::decode(bytes)
+    // [CANTON-NOTE: DEFENSIVE] Enforce protobuf recursion limit before prost::Message::decode
+    // because `no-recursion-limit` is enabled workspace-wide for Daml-LF packages (`RT-031`).
+    let m = canton_proto::depth::decode::<UntypedVersionedMessage>(bytes)
         .map_err(|e| UnwrapError::Undecodable(e.to_string()))?;
     if m.version != expected_version {
         return Err(UnwrapError::VersionMismatch {

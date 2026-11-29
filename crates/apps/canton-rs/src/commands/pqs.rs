@@ -11,6 +11,7 @@ use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
 use super::json_http;
+use super::supervisor::creds::{resolve_explicit_token, ExplicitTokenArgs};
 
 #[derive(Args, Debug)]
 pub struct PqsArgs {
@@ -35,7 +36,7 @@ pub enum PqsAction {
 #[derive(Args, Debug)]
 pub struct PqsSyncArgs {
     /// Ledger JSON API base URL (e.g. `http://127.0.0.1:7575`).
-    #[arg(long)]
+    #[arg(long, alias = "url")]
     pub json_api_url: String,
     /// PostgreSQL URL or JDBC URL for PQS tables.
     #[arg(long, env = "CANTON_RS_PQS_PG_URL")]
@@ -49,17 +50,20 @@ pub struct PqsSyncArgs {
     /// Continuously tail new updates past the current ledger end until interrupted.
     #[arg(long, default_value_t = false, conflicts_with = "stop_at_latest")]
     pub follow: bool,
-    /// Bearer JWT for authenticated Ledger JSON API endpoints. Prefer the environment variable or `--token-file`: a command-line
-    /// argument is visible to every user of the host (`ps`).
+    /// Bearer JWT for authenticated Ledger JSON API endpoints. Prefer `--token-env`, the environment variable, or `--token-file`:
+    /// a command-line argument is visible to every user of the host (`ps`).
     #[arg(
         long,
         env = "CANTON_RS_PQS_TOKEN",
         hide_env_values = true,
-        conflicts_with = "token_file"
+        conflicts_with_all = ["token_file", "token_env"]
     )]
     pub token: Option<String>,
+    /// Read bearer JWT from the named environment variable (mutually exclusive with `--token` and `--token-file`).
+    #[arg(long, conflicts_with_all = ["token", "token_file"])]
+    pub token_env: Option<String>,
     /// A file holding the bearer JWT, read again before every sync round (a token renewed in the file is used while `--follow` runs).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["token", "token_env"])]
     pub token_file: Option<PathBuf>,
     /// Updates asked for per `/v2/updates` request; halved while the node answers 413 (its list element limit).
     #[arg(long, default_value_t = 500)]
@@ -378,12 +382,13 @@ fn check_prune(before_offset: i64, watermark: i64) -> Result<(), String> {
 }
 
 fn current_token(args: &PqsSyncArgs) -> Result<Option<String>, String> {
-    match &args.token_file {
-        Some(path) => std::fs::read_to_string(path)
-            .map(|t| Some(t.trim().to_string()))
-            .map_err(|e| format!("cannot read --token-file {}: {e}", path.display())),
-        None => Ok(args.token.clone()),
+    if args.token_env.is_some() || args.token_file.is_some() {
+        return resolve_explicit_token(&ExplicitTokenArgs {
+            token_env: args.token_env.as_deref(),
+            token_file: args.token_file.as_deref(),
+        });
     }
+    Ok(args.token.clone())
 }
 
 fn sync_once(
@@ -743,6 +748,7 @@ mod tests {
             stop_at_latest: false,
             follow: true,
             token: None,
+            token_env: None,
             token_file: Some(file.clone()),
             page_size: 1,
         };
@@ -873,5 +879,67 @@ mod tests {
         assert_eq!(cnt_empty, 0);
         assert_eq!(empty_target.watermark, 10);
         assert!(empty_target.bumped.is_empty());
+    }
+
+    #[test]
+    fn sync_parses_url_alias_and_token_env_and_rejects_conflicts() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            pqs: PqsArgs,
+        }
+
+        let parsed = Wrapper::try_parse_from([
+            "pqs",
+            "sync",
+            "--url",
+            "http://127.0.0.1:7575",
+            "--pg-url",
+            "postgres://u:p@127.0.0.1:5432/pqs",
+            "--token-env",
+            "MY_PQS_JWT",
+        ])
+        .expect("parse --url alias and --token-env");
+        let PqsAction::Sync(sync) = parsed.pqs.action else {
+            panic!("expected Sync");
+        };
+        assert_eq!(sync.json_api_url, "http://127.0.0.1:7575");
+        assert_eq!(sync.token_env.as_deref(), Some("MY_PQS_JWT"));
+
+        let conflict_tok = Wrapper::try_parse_from([
+            "pqs",
+            "sync",
+            "--url",
+            "http://127.0.0.1:7575",
+            "--pg-url",
+            "postgres://u:p@127.0.0.1:5432/pqs",
+            "--token",
+            "abc",
+            "--token-env",
+            "MY_PQS_JWT",
+        ]);
+        assert!(
+            conflict_tok.is_err(),
+            "--token and --token-env must conflict"
+        );
+
+        let conflict_file = Wrapper::try_parse_from([
+            "pqs",
+            "sync",
+            "--url",
+            "http://127.0.0.1:7575",
+            "--pg-url",
+            "postgres://u:p@127.0.0.1:5432/pqs",
+            "--token-file",
+            "/tmp/jwt",
+            "--token-env",
+            "MY_PQS_JWT",
+        ]);
+        assert!(
+            conflict_file.is_err(),
+            "--token-file and --token-env must conflict"
+        );
     }
 }

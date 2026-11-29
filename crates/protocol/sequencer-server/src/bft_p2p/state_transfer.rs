@@ -31,9 +31,8 @@ pub(super) struct CatchUp {
 }
 
 fn decode(signed: &bft::SignedMessage) -> Option<bft::ConsensusMessage> {
-    use prost::Message as _;
     let inner = canton_bft_orderer::wire::unwrap_versioned(&signed.message, 30).ok()?;
-    bft::ConsensusMessage::decode(inner.as_slice()).ok()
+    canton_proto::depth::decode::<bft::ConsensusMessage>(inner.as_slice()).ok()
 }
 
 impl CatchUp {

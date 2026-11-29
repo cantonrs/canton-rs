@@ -1,0 +1,38 @@
+# 공식 참여자(p1, p2)의 지역 거부 중 예상한 것 (scripts/oracle-local-verdicts.py, scripts/verify-sequencer-connect.sh 실행 하나 전체).
+# 열: 참여자, 제출자(시험 참여자·메시지 이름에서 숫자 꼬리를 뗀 것), 코드(LOCAL_VERDICT_ 뒤), 세부, rejected|masked, 이유.
+# rejected 줄은 모두 시험 안의 음성 대조다: 그 시험은 다음 전송에서 Approve를 단언하므로, 긍정 전송이 거부되면 시험이 실패한다.
+# 표에 없는 거부, 그리고 중재자가 승인했는데 공식 참여자가 거부한 요청(masked)은 실행을 실패시킨다 (UNRESOLVED U-61, U-63).
+p1	diff	CREATES_EXISTING_CONTRACTS	-	rejected	mutated_requests_match_official_p1_verdicts: 같은 계약을 두 번 만드는 변형
+p1	r-asset-bad	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	masked	p1_rejects_a_sample_asset_holding_…: 관찰만 하는 p1의 거부는 거부권이 없다는 것을 보이는 시험 (공식 동작)
+p1	r-diff	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	rejected	mutated_requests_match_official_p1_verdicts: 내용 변형
+p1	r-diff	LEDGER_TIME_OUT_OF_BOUND	-	rejected	mutated_requests_match_official_p1_verdicts: 원장 시각 변형
+p1	r-diff	MALFORMED_REQUEST	not correctly authenticated	rejected	mutated_requests_match_official_p1_verdicts: 서명 변형
+p1	r-diff	MALFORMED_REQUEST	not correctly authorized	rejected	mutated_requests_match_official_p1_verdicts: 권한 변형
+p1	r-enc	FAILED_MODEL_CONFORMANCE_CHECK	MissingPackage	rejected	없는 패키지(UnknownPackage) 음성 대조
+p1	r-enc	MALFORMED_REQUEST	not correctly authorized	rejected	호스팅하지 않는 당사자로 제출하는 음성 대조
+p1	r-enc-bad	MALFORMED_PAYLOAD	SymmetricDecrypt	rejected	잘못된 암호화 음성 대조
+p1	r-karchive-bad	FAILED_MODEL_CONFORMANCE_CHECK	FailedAuthorization	rejected	권한 없는 키 계약 보관 음성 대조
+p1	r-karchive-bad	MALFORMED_REQUEST	not correctly authorized	rejected	권한 없는 키 계약 보관 음성 대조
+p1	r-kcreate-bad	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	rejected	p1_rejects_a_keyed_pact_whose_resolved_key_states_a_wrong_hash
+p1	r-keysub	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	rejected	하위 뷰 키 해석 음성 대조
+p1	r-p1sign-bad	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	rejected	p1_rejects_what_does_not_match_its_engine_…: 서명자를 확인하는 p1의 거부가 결과를 정함
+p1	r-submit-actor	FAILED_MODEL_CONFORMANCE_CHECK	FailedAuthorization	rejected	행위자가 아닌 당사자 음성 대조
+p1	r-submit-actor	MALFORMED_REQUEST	not correctly authorized	rejected	행위자가 아닌 당사자 음성 대조
+p1	r-submit-bykey	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	rejected	키로 가져오기 음성 대조 (해석되지 않는 키)
+p1	r-submit-depth	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	rejected	깊이 3 하위 뷰 음성 대조
+p1	r-submit-iface	FAILED_MODEL_CONFORMANCE_CHECK	NotFound	rejected	인터페이스 이름이 빠진 뷰 음성 대조
+p1	r-submit-keyed	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	rejected	다른 키를 적은 해시 음성 대조
+p1	r-submit-lookup	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	rejected	키 조회 음성 대조
+p1	r-submit-nested	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	rejected	중첩 행사 음성 대조
+p1	r-submit-rename	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	rejected	키 계약 이름 바꾸기 음성 대조
+p1	r-submit-splice	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	rejected	Splice 행사 음성 대조 (다른 연락처)
+p1	r-submit-subview	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	rejected	하위 뷰 음성 대조
+p1	r-submit-tree	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	rejected	하위 트리 음성 대조
+p1	r-submit-twice	INACTIVE_CONTRACTS	-	rejected	같은 계약을 두 번 소비하는 음성 대조
+p1	r-submit-xiface	FAILED_MODEL_CONFORMANCE_CHECK	NotFound	rejected	이름 없는·다른 패키지 인터페이스 음성 대조
+p1	r-submit-xiface	FAILED_MODEL_CONFORMANCE_CHECK	UnresolvedPackageName	rejected	패키지 선호를 비운 뷰 음성 대조 (U-63)
+p1	r-xfer-bad	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	rejected	the_rust_engine_refuses_a_transfer_…: 엔진이 만드는 것과 다른 계약
+p2	p1	INACTIVE_CONTRACTS	-	rejected	an_official_participant_reports_the_veto_of_another_…: p2의 거부권 (U-31)
+p2	r-keysub	FAILED_MODEL_CONFORMANCE_CHECK	ViewReconstructionError	rejected	하위 뷰 키 해석 음성 대조 (p2도 정보 수신자)
+p1	med-submit	LEDGER_TIME_OUT_OF_BOUND	-	rejected	jvm_mediator_oracle 시나리오 B: 범위 밖 원장 시각
+p1	json-veto	INACTIVE_CONTRACTS	-	rejected	jvm_peer_tests the_json_api_reports_the_veto_of_the_official_participant_…: p1이 본 적 없는 계약이라 거부 (U-31, 의도된 거부권)

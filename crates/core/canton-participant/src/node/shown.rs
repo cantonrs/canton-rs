@@ -117,6 +117,9 @@ impl SharedNode {
     /// transaction. Each is marked shown with [`SharedNode::applied_shown`] once recorded.
     pub fn take_unshown(&self) -> Result<Vec<RemoteTransaction>, String> {
         self.with(|n| {
+            if let Some(err) = n.board.storage_fault()? {
+                return Err(err);
+            }
             let late: BTreeSet<i64> = n.late.iter().filter_map(|f| f.settled.request_id).collect();
             let unshown: Vec<_> = n
                 .runtime
@@ -124,8 +127,15 @@ impl SharedNode {
                 .into_iter()
                 .filter(|a| !late.contains(&a.request_id))
                 .collect();
-            unshown.into_iter().map(|a| n.show(a)).collect()
-        })
+            // [CANTON-NOTE: INVARIANT] Any `n.show(a)` persistence failure records the sticky
+            // `storage_fault` on `Board` and fails closed so callers abort startup instead of
+            // silently dropping unshown transactions (U-67-R1-F3).
+            let mut shown = Vec::with_capacity(unshown.len());
+            for applied in unshown {
+                shown.push(n.show(applied)?);
+            }
+            Ok(shown)
+        })?
     }
 
     /// The transaction of `request_id` was recorded by whoever shows it.

@@ -318,8 +318,8 @@ pub(crate) fn strictly_ordered_keys(entries: &[(Value, Value)]) -> Result<bool, 
 pub(crate) mod constructor_order {
     use std::{
         cmp::Ordering,
-        collections::HashMap,
-        sync::{OnceLock, RwLock},
+        collections::{BTreeMap, HashMap},
+        sync::{Arc, OnceLock, RwLock},
     };
 
     use lf_archive::proto::daml_lf_2::{def_data_type::DataCons, Package};
@@ -338,13 +338,28 @@ pub(crate) mod constructor_order {
         REGISTRY.get_or_init(|| RwLock::new(Registry::default()))
     }
 
+    pub(crate) fn registered_type_count() -> usize {
+        registry().read().map(|reg| reg.types.len()).unwrap_or(0)
+    }
+
     pub(crate) fn register_packages(packages: &HashMap<String, Package>) {
+        let mut sorted: Vec<(&str, &Package)> = packages
+            .iter()
+            .map(|(id, pkg)| (id.as_str(), pkg))
+            .collect();
+        sorted.sort_by_key(|(id, _)| *id);
+        register_sorted_entries(sorted);
+    }
+
+    pub(crate) fn register_shared_packages(packages: &BTreeMap<String, Arc<Package>>) {
+        register_sorted_entries(packages.iter().map(|(id, pkg)| (id.as_str(), pkg.as_ref())));
+    }
+
+    fn register_sorted_entries<'a>(entries: impl IntoIterator<Item = (&'a str, &'a Package)>) {
         let Ok(mut reg) = registry().write() else {
             return;
         };
-        let mut ids: Vec<&String> = packages.keys().collect();
-        ids.sort();
-        for (package_id, package) in ids.into_iter().filter_map(|id| packages.get_key_value(id)) {
+        for (package_id, package) in entries {
             for module in &package.modules {
                 for (index, data) in module.data_types.iter().enumerate() {
                     let names: Vec<String> = match &data.data_cons {

@@ -38,6 +38,7 @@ pub mod recfile;
 pub mod scan_state;
 pub mod scan_update;
 pub mod script;
+pub mod trace;
 pub mod tx_model;
 pub mod typecheck;
 pub mod typed_json;
@@ -83,11 +84,15 @@ pub use engine::{
 };
 pub use journal::{JournalEntry, JournalError, LedgerJournal};
 pub use ledger::{format_not_active_error, IdeContractIdAllocator, IdePartyAllocator};
+pub use trace::{
+    capture_execution_trace, trace_node_instrumentation_count, ExecutionTrace, TraceAuthorization,
+    TraceFailure, TraceFailureKind, TraceLocation, TraceNode, TraceNodeKind, TraceSteps,
+};
 pub use tx_model::{ActiveLedgerState, ContractId, Node, NodeId, TransactionTree, TxError};
 pub use typecheck::{validate_package_strict, ValidationError};
 
 #[cfg(test)]
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use lf_archive::proto::daml_lf_2::{self, Expr};
 
@@ -246,10 +251,181 @@ struct TemplateRef {
     template_id: String,
 }
 
+#[derive(Clone, Copy)]
+struct EvalBudget {
+    remaining_steps: u64,
+    max_steps: u64,
+    deadline: std::time::Instant,
+}
+
+thread_local! {
+    /// Optional per-thread CEK step accumulator enabled by [`measure_eval_steps`] (`S-SIM-003`).
+    static EVAL_STEPS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Optional per-thread cumulative CEK step and wall-clock deadline budget shared across all
+    /// commands and nested choice evaluations within one request (`RT-020`).
+    static EVAL_BUDGET: std::cell::Cell<Option<EvalBudget>> = const { std::cell::Cell::new(None) };
+}
+
+fn is_measuring_eval_steps() -> bool {
+    EVAL_STEPS.with(|cell| cell.get().is_some())
+}
+
+fn has_eval_budget() -> bool {
+    EVAL_BUDGET.with(|cell| cell.get().is_some())
+}
+
+fn check_eval_budget_deadline() -> Result<(), EvalError> {
+    EVAL_BUDGET.with(|cell| {
+        if let Some(budget) = cell.get() {
+            if std::time::Instant::now() >= budget.deadline {
+                return Err(EvalError::Host(
+                    "simulation execution deadline exceeded".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn consume_eval_budget_step(check_clock: bool) -> Result<(), EvalError> {
+    consume_eval_budget_steps(1, check_clock)
+}
+
+pub(crate) fn consume_eval_budget_steps(steps: u64, check_clock: bool) -> Result<(), EvalError> {
+    EVAL_BUDGET.with(|cell| {
+        let Some(mut budget) = cell.get() else {
+            return Ok(());
+        };
+        if budget.remaining_steps < steps {
+            budget.remaining_steps = 0;
+            cell.set(Some(budget));
+            let cap = u32::try_from(budget.max_steps).unwrap_or(u32::MAX);
+            return Err(EvalError::StepLimit(cap));
+        }
+        budget.remaining_steps -= steps;
+        cell.set(Some(budget));
+        if check_clock && std::time::Instant::now() >= budget.deadline {
+            return Err(EvalError::Host(
+                "simulation execution deadline exceeded".to_string(),
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// Executes `f` under a single cumulative CEK step cap and wall-clock timeout shared across every
+/// command and nested choice body invoked on the current thread (`RT-020`).
+///
+/// [CANTON-NOTE: INVARIANT] Restores any enclosing budget on return or unwind and adds zero
+/// overhead to normal evaluation paths when not active.
+pub fn with_eval_budget<T>(
+    max_steps: u64,
+    timeout: std::time::Duration,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Guard(Option<EvalBudget>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            EVAL_BUDGET.with(|cell| cell.set(self.0));
+        }
+    }
+    let now = std::time::Instant::now();
+    let new_deadline = now.checked_add(timeout).unwrap_or(now);
+    let prev = EVAL_BUDGET.with(|cell| {
+        let outer = cell.get();
+        let effective = match outer {
+            Some(existing) => EvalBudget {
+                remaining_steps: existing.remaining_steps.min(max_steps),
+                max_steps: existing.max_steps.min(max_steps),
+                deadline: existing.deadline.min(new_deadline),
+            },
+            None => EvalBudget {
+                remaining_steps: max_steps,
+                max_steps,
+                deadline: new_deadline,
+            },
+        };
+        cell.replace(Some(effective))
+    });
+    let _guard = Guard(prev);
+    f()
+}
+
+fn record_eval_steps(steps: u64) {
+    EVAL_STEPS.with(|cell| {
+        if let Some(current) = cell.get() {
+            cell.set(Some(current.saturating_add(steps)));
+        }
+    });
+}
+
+/// Executes `f` while accumulating all Daml-LF `Machine` evaluation steps taken on the current thread
+/// (`S-SIM-003`, `S-A6`).
+///
+/// [CANTON-NOTE: INVARIANT] Strictly read-only instrumentation: never alters evaluation semantics,
+/// step limits, or cross-thread state, and restores any enclosing accumulator on return or unwind.
+pub fn measure_eval_steps<T>(f: impl FnOnce() -> T) -> (T, u64) {
+    struct Guard(Option<u64>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let taken = EVAL_STEPS.with(|cell| cell.replace(self.0).unwrap_or(0));
+            if let Some(outer) = self.0 {
+                EVAL_STEPS.with(|cell| cell.set(Some(outer.saturating_add(taken))));
+            }
+        }
+    }
+    let outer = EVAL_STEPS.with(|cell| cell.replace(Some(0)));
+    let guard = Guard(outer);
+    let value = f();
+    let taken = EVAL_STEPS.with(|cell| cell.get().unwrap_or(0));
+    drop(guard);
+    (value, taken)
+}
+
 impl<'a> Machine<'a> {
     pub(crate) fn run(&mut self) -> Result<Value, EvalError> {
+        let measuring = is_measuring_eval_steps();
+        let tracing = trace::is_trace_active();
+        let mut measured_steps = 0u64;
+        let result = self.run_inner(measuring, tracing, &mut measured_steps);
+        if measuring {
+            record_eval_steps(measured_steps);
+        }
+        result
+    }
+
+    fn run_inner(
+        &mut self,
+        measuring: bool,
+        tracing: bool,
+        measured_steps: &mut u64,
+    ) -> Result<Value, EvalError> {
+        let budgeted = has_eval_budget();
+        if budgeted {
+            check_eval_budget_deadline()?;
+        }
         loop {
             self.steps += 1;
+            if budgeted {
+                // Check wall-clock deadline every 1,024 steps to avoid per-step syscall overhead.
+                consume_eval_budget_step((self.steps & 0x3ff) == 0)?;
+            }
+            // [CANTON-NOTE: INVARIANT] Gate the `Kont::CacheVal` stack scan behind `measuring`
+            // so normal (non-simulated) execution pays zero overhead, while `S-SIM-003` excludes
+            // one-time lazy `World::val_cache` fills for 100% deterministic `engine.steps` (`S-A6`).
+            if (measuring || tracing)
+                && !self
+                    .kont
+                    .iter()
+                    .any(|frame| matches!(frame, Kont::CacheVal { .. }))
+            {
+                if measuring {
+                    *measured_steps = measured_steps.saturating_add(1);
+                }
+                if tracing {
+                    trace::credit_step();
+                }
+            }
             if self.steps > STEP_LIMIT {
                 return Err(EvalError::StepLimit(STEP_LIMIT));
             }
@@ -266,6 +442,28 @@ impl<'a> Machine<'a> {
                 };
                 self.unwind_to_handler(*exception)?;
             }
+        }
+    }
+
+    /// Records `loc` onto the active execution trace frame when tracing is enabled and the machine
+    /// is not lazily populating `World::val_cache` (`S-SIM-006`, `TR-A4`, `TR-A5`).
+    #[inline]
+    pub(crate) fn record_location(&self, loc: Option<&daml_lf_2::Location>) {
+        if !trace::is_trace_active() {
+            return;
+        }
+        let Some(loc) = loc else {
+            return;
+        };
+        if self
+            .kont
+            .iter()
+            .any(|frame| matches!(frame, Kont::CacheVal { .. }))
+        {
+            return;
+        }
+        if let Ok(package) = self.package() {
+            trace::record_expr_location(&self.package_id, package, loc);
         }
     }
 
@@ -371,9 +569,15 @@ mod exception_tycon_tests {
     }
 
     fn world() -> World {
-        let mut packages = HashMap::new();
-        packages.insert("pkgA".to_string(), package_with_exception("from A"));
-        packages.insert("pkgB".to_string(), package_with_exception("from B"));
+        let mut packages = BTreeMap::new();
+        packages.insert(
+            "pkgA".to_string(),
+            std::sync::Arc::new(package_with_exception("from A")),
+        );
+        packages.insert(
+            "pkgB".to_string(),
+            std::sync::Arc::new(package_with_exception("from B")),
+        );
         World {
             main_package_id: "pkgA".into(),
             packages,

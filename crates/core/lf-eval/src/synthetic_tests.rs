@@ -13,7 +13,7 @@
 //! The one real-DAR check lives in `tests/engine_real_dar.rs`.
 
 use std::cell::{Cell as CountCell, RefCell};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use lf_archive::proto::daml_lf_2::{
     self, builtin_lit, expr, BuiltinCon, Expr, InternedDottedName, Module, ModuleId, Package,
@@ -779,7 +779,7 @@ fn build_world() -> World {
     };
     World {
         main_package_id: PKG.to_string(),
-        packages: HashMap::from([(PKG.to_string(), package)]),
+        packages: BTreeMap::from([(PKG.to_string(), std::sync::Arc::new(package))]),
         val_cache: crate::ValCache::default(),
         ctor_cache: crate::world::CtorCache::default(),
     }
@@ -824,9 +824,10 @@ fn nested_consuming_exercise_creates_and_archives_through_the_machine() {
         .unwrap();
 
     // The nested exercise's result value flows back as the value of the `r <- exercise`.
-    let Value::ContractId(new_id) = result else {
+    let Value::ContractId(new_id) = &result else {
         panic!("expected a contract id, got {result:?}");
     };
+    let new_id = new_id.clone();
     assert_ne!(new_id, root);
     assert_eq!(cell_n(&engine, &new_id), 2);
     // The nested Bump was consuming: the original is archived, only the new cell is active.
@@ -1064,9 +1065,10 @@ fn signatory_authority_flows_to_nested_exercise() {
     let result = engine
         .exercise_as(&["alice"], &delegate_id, "Go", &Value::Unit)
         .unwrap();
-    let Value::ContractId(new_id) = result else {
+    let Value::ContractId(new_id) = &result else {
         panic!("expected contract id");
     };
+    let new_id = new_id.clone();
     assert_eq!(cell_n(&engine, &new_id), 2);
     assert!(!engine.contract(&victim).unwrap().active);
 }
@@ -1321,9 +1323,10 @@ fn try_without_exception_keeps_the_body_effects() {
     let mut engine = Engine::new(&world);
     let root = new_cell(&mut engine);
     let result = run_choice(&mut engine, &root, "TryOk").unwrap();
-    let Value::ContractId(created) = result else {
+    let Value::ContractId(created) = &result else {
         panic!("expected the created id, got {result:?}");
     };
+    let created = created.clone();
     assert_eq!(cell_n(&engine, &created), 5);
     assert!(engine.contract(&created).unwrap().active);
     assert_eq!(

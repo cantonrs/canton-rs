@@ -109,10 +109,24 @@ const TOPOLOGY_CHANGE_DELAY_MICROS: i64 = 250_000;
 #[derive(Default)]
 pub struct MediatorTelemetry {
     pub connected: AtomicBool,
+    /// When `true`, the mediator halts intake of new confirmation requests and drains pending quorums to zero (`RT-025`).
+    pub quiesced: AtomicBool,
     pub verdicts_approved: std::sync::atomic::AtomicU64,
     pub verdicts_rejected: std::sync::atomic::AtomicU64,
     pub pending_quorums: std::sync::atomic::AtomicU64,
     pub last_error: std::sync::Mutex<Option<String>>,
+}
+
+impl MediatorTelemetry {
+    /// Updates the mediator quiesce state (`RT-025`).
+    pub fn set_quiesced(&self, quiesced: bool) {
+        self.quiesced.store(quiesced, Ordering::SeqCst);
+    }
+
+    /// Returns whether the mediator is currently quiesced (`RT-025`).
+    pub fn is_quiesced(&self) -> bool {
+        self.quiesced.load(Ordering::SeqCst)
+    }
 }
 
 /// A running mediator; dropping it stops it.
@@ -123,6 +137,18 @@ pub struct MediatorProcess {
     /// The mediator group it serves.
     pub group: u32,
     pub telemetry: Arc<MediatorTelemetry>,
+}
+
+impl MediatorProcess {
+    /// Pauses or resumes new confirmation-request intake on this mediator process (`RT-025`).
+    pub fn set_quiesced(&self, quiesced: bool) {
+        self.telemetry.set_quiesced(quiesced);
+    }
+
+    /// Returns whether this mediator process is currently quiesced (`RT-025`).
+    pub fn is_quiesced(&self) -> bool {
+        self.telemetry.is_quiesced()
+    }
 }
 
 impl Drop for MediatorProcess {
@@ -404,6 +430,42 @@ fn apply_due_topology(pending: &mut Vec<(i64, Vec<u8>)>, view: &FollowedView, no
     tracker.end_batch();
 }
 
+/// Resolves the `max_request_size` in force at `at_micros`, previewing any due `pending` topology
+/// updates on a cloned `Tracker` without mutating live state prior to event admission (mirroring
+/// `participant_runtime::Runtime::effective_max_request_size_for`).
+fn effective_max_request_size_for(
+    pending: &[(i64, Vec<u8>)],
+    view: &FollowedView,
+    at_micros: Option<i64>,
+) -> usize {
+    let preview = {
+        let tracker = view
+            .tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(ts) = at_micros.filter(|ts| pending.iter().any(|(at, _)| *at < *ts)) else {
+            return tracker
+                .max_request_size()
+                .map_or(sw::MAX_DECOMPRESSED_BYTES, |s| s as usize);
+        };
+        (ts, tracker.clone())
+    };
+    let (ts, mut tracker) = preview;
+    let mut batch_at = None;
+    for (at, stored) in pending.iter().filter(|(at, _)| *at < ts) {
+        if batch_at != Some(*at) {
+            tracker.end_batch();
+            tracker.begin_batch();
+            batch_at = Some(*at);
+        }
+        let _ = tracker.apply_stored(stored);
+    }
+    tracker.end_batch();
+    tracker
+        .max_request_size()
+        .map_or(sw::MAX_DECOMPRESSED_BYTES, |s| s as usize)
+}
+
 fn wall_micros() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -641,6 +703,13 @@ impl Loop {
         if let Some(refused) = self.reader.halted() {
             return Err(format!("stopped reading the sequencer: {refused}"));
         }
+        // [CANTON-NOTE: INVARIANT] When quiesced with zero pending quorums, halt sequencer intake
+        // and state writes completely until resumed so cluster snapshots see a consistent cursor (`RT-025`).
+        if self.telemetry.is_quiesced() && self.mediator.pending_count() == 0 {
+            self.telemetry.pending_quorums.store(0, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(25));
+            return Ok(());
+        }
         // a wait that ends without an event is reported as an error of the stream: the next subscription checks the last event again
         let events = match self.client.subscribe(
             &self.member,
@@ -667,19 +736,26 @@ impl Loop {
             return self.ask_for_time();
         };
         let (view, sequencer, pending) = (&self.view, &self.sequencer, &mut self.pending_topology);
-        let event = match self.reader.receive(raw, |at| {
+        let admit_limit =
+            effective_max_request_size_for(pending, view, sw::peek_delivered_timestamp(raw));
+        let (event, post_limit) = match self.reader.receive_within(raw, admit_limit, |at| {
             apply_due_topology(pending, view, at);
-            view.tracker
+            let tracker = view
+                .tracker
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .signing_keys_of(sequencer)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let keys = tracker.signing_keys_of(sequencer);
+            let post_limit = tracker
+                .max_request_size()
+                .map_or(sw::MAX_DECOMPRESSED_BYTES, |s| s as usize);
+            (keys, post_limit)
         }) {
-            Ok(Some(event)) => event,
+            Ok(Some(pair)) => pair,
             Ok(None) => return Ok(()),
             Err(refused) => return Err(format!("stopped reading the sequencer: {refused}")),
         };
         self.clock.observed(Instant::now(), event.timestamp_micros);
-        let trees = sw::decode_recipient_trees(raw).unwrap_or_default();
+        let trees = sw::decode_recipient_trees_within(raw, post_limit).unwrap_or_default();
         let mut seen: Vec<SeenEnvelope> = Vec::new();
         for (i, content) in event.envelopes.iter().enumerate() {
             if let Some(transactions) = broadcast_transactions(content) {
@@ -726,7 +802,14 @@ impl Loop {
                 ));
             }
         }
-        let out = self.mediator.handle(event.timestamp_micros, "", &seen);
+        let accept_new_requests = !self.telemetry.is_quiesced();
+        let out = self.mediator.handle_with_intake(
+            event.timestamp_micros,
+            "",
+            &seen,
+            accept_new_requests,
+        );
+        let _ = self.mediator.auto_prune_finalized();
         let replaying = event.timestamp_micros <= self.silent_until;
         let sent = if replaying {
             Ok(())
@@ -1262,5 +1345,162 @@ mod tests {
             load_mediator_topology_journal(&store, "mediator-1.topology.journal"),
             vec![tx_a, tx_b]
         );
+    }
+
+    #[test]
+    fn mediator_pending_max_request_size_increase_does_not_halt_reader() {
+        use canton_proto::com::digitalasset::canton::protocol::v30::SignedTopologyTransaction;
+        use canton_proto::com::digitalasset::canton::protocol::v31::TopologyTransaction;
+
+        let config = crate::new_synchronizer_with_groups("medsync", "ms1", 1);
+        let physical = config.physical_synchronizer_id();
+        let sync_uid = format!("{}::{}", config.name, config.namespace_fingerprint);
+        let seq_member = format!(
+            "SEQ::{}::{}",
+            config.sequencer_name, config.sequencer_fingerprint
+        );
+        let seq_key = &config.keys.sequencer_signing;
+
+        let build_params_stored = |serial: u32, max_request_size: u32| -> Vec<u8> {
+            let mut params = tw::default_dynamic_parameters();
+            params.max_request_size = max_request_size;
+            let first = tw::synchronizer_parameters_state(&sync_uid, params);
+            let (data, version) = tw::unversioned(&first).unwrap();
+            let mut tx = TopologyTransaction::decode(data.as_slice()).unwrap();
+            tx.serial = serial;
+            let bytes = tw::versioned(tx.encode_to_vec(), version);
+            let signed = SignedTopologyTransaction {
+                transaction: bytes.clone(),
+                signatures: vec![
+                    config.keys.namespace.sign_transaction(&bytes),
+                    config.keys.mediator_namespace.sign_transaction(&bytes),
+                ],
+                proposal: false,
+                multi_transaction_signatures: Vec::new(),
+            };
+            tw::stored_form(&signed)
+        };
+
+        let store = crate::synchronizer_state::TopologyStore::initial(
+            &config.name,
+            &config.sequencer_name,
+            "med0",
+            &config.keys,
+        );
+        let init_entries: Vec<(i64, Vec<u8>)> = store
+            .snapshot()
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (i as i64, tw::stored_form(&e.signed)))
+            .collect();
+        let decoded_init = canton_participant::topology_state::decode(&init_entries).unwrap();
+        let mut tracker =
+            canton_participant::topology_state::Tracker::from_state(&decoded_init, "med::test");
+        // Lower active max_request_size to 512 bytes (serial 2) immediately in force.
+        let _ = tracker.apply_stored(&build_params_stored(2, 512));
+        assert_eq!(tracker.max_request_size(), Some(512));
+
+        let view = FollowedView {
+            tracker: Mutex::new(tracker),
+        };
+        // Queue a pending topology increase to 8192 bytes (serial 3) effective at t = 1_000.
+        let mut pending = vec![(1_000i64, build_params_stored(3, 8_192))];
+
+        // Before effective time (t = 500), previewed limit is still 512.
+        assert_eq!(
+            effective_max_request_size_for(&pending, &view, Some(500)),
+            512
+        );
+        // At t = 2_000 (> 1_000), previewed limit is 8192 without mutating live tracker yet.
+        assert_eq!(
+            effective_max_request_size_for(&pending, &view, Some(2_000)),
+            8_192
+        );
+        assert_eq!(view.tracker.lock().unwrap().max_request_size(), Some(512));
+
+        let big_event = SequencedEvent {
+            previous_timestamp: None,
+            timestamp: 2_000,
+            physical_synchronizer_id: physical.clone(),
+            message_id: None,
+            batch: Some(sw::compressed_batch_to_groups(&[(
+                vec!["MGR::0".to_string()],
+                vec![b'M'; 2_000],
+            )])),
+            deliver_error_reason: None,
+            topology_timestamp: None,
+            traffic_receipt: None,
+        };
+        let raw = sw::signed_sequenced_event(&big_event, seq_key);
+
+        let mut reader = crate::mediator_events::Reader::new(0, &physical);
+        let admit_limit =
+            effective_max_request_size_for(&pending, &view, sw::peek_delivered_timestamp(&raw));
+        assert_eq!(admit_limit, 8_192);
+        let (delivered, post_limit) = reader
+            .receive_within(&raw, admit_limit, |at| {
+                apply_due_topology(&mut pending, &view, at);
+                let tracker = view.tracker.lock().unwrap();
+                (
+                    tracker.signing_keys_of(&seq_member),
+                    tracker
+                        .max_request_size()
+                        .map_or(sw::MAX_DECOMPRESSED_BYTES, |s| s as usize),
+                )
+            })
+            .expect("pending max_request_size increase must admit event without halting mediator")
+            .expect("new event");
+        assert!(reader.halted().is_none());
+        assert_eq!(post_limit, 8_192);
+        assert_eq!(delivered.envelopes.len(), 1);
+        assert_eq!(delivered.envelopes[0].len(), 2_000);
+        assert!(pending.is_empty());
+        assert_eq!(view.tracker.lock().unwrap().max_request_size(), Some(8_192));
+        let trees = sw::decode_recipient_trees_within(&raw, post_limit).expect("trees decode");
+        assert_eq!(trees, vec![vec![vec!["MGR::0".to_string()]]]);
+
+        // Reconnect replay of the same 2000-byte event also succeeds under post_limit = 8192.
+        reader.broken();
+        let replayed = reader
+            .receive_within(&raw, post_limit, |_| {
+                let tracker = view.tracker.lock().unwrap();
+                (tracker.signing_keys_of(&seq_member), post_limit)
+            })
+            .expect("replay succeeds under raised limit");
+        assert!(replayed.is_none());
+        assert!(reader.halted().is_none());
+    }
+
+    #[test]
+    fn rt025_mediator_telemetry_quiesce_halts_intake_and_resumes_cleanly() {
+        let (mut node, mock, seq_key, physical, _member) = setup_loop();
+        let tick = SequencedEvent {
+            previous_timestamp: Some(100),
+            timestamp: 5_000,
+            physical_synchronizer_id: physical,
+            message_id: None,
+            batch: Some(sw::compressed_batch_to_groups(&[])),
+            deliver_error_reason: None,
+            topology_timestamp: None,
+            traffic_receipt: None,
+        };
+        mock.queued_events
+            .lock()
+            .unwrap()
+            .push(sw::signed_sequenced_event(&tick, &seq_key));
+
+        // While quiesced with pending_count == 0, step() must NOT consume the queued event or advance cursor.
+        node.telemetry.set_quiesced(true);
+        assert!(node.telemetry.is_quiesced());
+        node.step().unwrap();
+        assert_eq!(node.reader.cursor(), 100);
+        assert_eq!(mock.queued_events.lock().unwrap().len(), 1);
+
+        // Once resumed, step() consumes the queued event and advances the cursor cleanly (positive control).
+        node.telemetry.set_quiesced(false);
+        assert!(!node.telemetry.is_quiesced());
+        node.step().unwrap();
+        assert_eq!(node.reader.cursor(), 5_000);
+        assert!(mock.queued_events.lock().unwrap().is_empty());
     }
 }

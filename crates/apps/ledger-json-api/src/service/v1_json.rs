@@ -5,10 +5,10 @@ use super::context::{
     decoded_disclosed_blobs, disclosed_contract_by_id, AllocatedContractMeta,
 };
 use super::{
-    map_codec_error, map_exec_error, root_exercise_actors, translate_payload, visible, ApiError,
-    Arc, ArchivedContract, ContractId, ContractView, CreateRequest, CreateResult, CreatedContract,
-    CreatedEvent, Engine, EngineContract, ExecutionService, ExerciseRequest, ExerciseResult,
-    ExercisedEvent, GenericContract, HashMap, HashSet, JsonApiResponse, JsonEvent,
+    map_codec_error, map_exec_error, root_exercise_actors, translate_payload_typed, visible,
+    ApiError, Arc, ArchivedContract, ContractId, ContractView, CreateRequest, CreateResult,
+    CreatedContract, CreatedEvent, Engine, EngineContract, ExecutionService, ExerciseRequest,
+    ExerciseResult, ExercisedEvent, GenericContract, HashMap, HashSet, JsonApiResponse, JsonEvent,
     LfTransactionTree, Mutex, Node, PayloadSchema, QueryContractsRequest, TemplateId,
     TemplateResolution, TransactionCommit, TransactionTree, TreeEvent, PACKAGE_ID,
 };
@@ -429,9 +429,14 @@ impl ExecutionService {
                     &existing.package_id,
                     iface_exec.as_ref().map(|(pid, _)| pid.as_str()),
                 );
+                let arg_pkg_id = if iface_exec.is_some() {
+                    existing.package_id.as_str()
+                } else {
+                    package.main_package_id.as_str()
+                };
                 let arg_val = self.decode_choice_arg(
                     &package,
-                    &existing.package_id,
+                    arg_pkg_id,
                     &local_id,
                     iface_exec
                         .as_ref()
@@ -480,12 +485,22 @@ impl ExecutionService {
                             .find(|t| t.name == c.template_id.entity_name)
                             .map(|t| t.fields.clone())
                             .ok_or_else(|| ApiError::ContractNotActive(c.contract_id.clone()))?;
-                        let translated =
-                            translate_payload(&c.payload_value, &fields).map_err(|e| {
-                                ApiError::Ledger(format!(
-                                    "INTERPRETATION_UPGRADE_ERROR_TRANSLATION_FAILED: {e}"
-                                ))
-                            })?;
+                        let local_contract_tpl = format!(
+                            "{}:{}",
+                            c.template_id.module_name, c.template_id.entity_name
+                        );
+                        let translated = translate_payload_typed(
+                            &world_types,
+                            &package.main_package_id,
+                            &local_contract_tpl,
+                            &c.payload_value,
+                            &fields,
+                        )
+                        .map_err(|e| {
+                            ApiError::Ledger(format!(
+                                "INTERPRETATION_UPGRADE_ERROR_TRANSLATION_FAILED: {e}"
+                            ))
+                        })?;
                         (package.main_package_id.clone(), translated)
                     };
                     Ok(EngineContract {

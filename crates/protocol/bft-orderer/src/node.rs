@@ -12,10 +12,34 @@ use crate::fair_queue::FairBoundedQueue;
 use crate::topology::{strong_quorum_size, EpochInfo};
 use crate::wire::{sign_message, unwrap_versioned, AuthenticatedMessageType};
 use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30 as bft;
-use prost::Message;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 pub use crate::verify::{KeyLookup, BATCH_VALIDITY_EPOCHS, MAX_PROOFS_PER_PROPOSAL};
+
+/// Upper bound on queued availability proofs waiting for this node to lead a block (`RT-030`).
+pub const MAX_PENDING_PROOFS: usize = 4_096;
+
+/// Upper bound on undrained diagnostic/consensus events buffered in [`ConsensusNode`] (`RT-030`).
+pub const MAX_BUFFERED_EVENTS: usize = 4_096;
+
+/// Error returned when [`ConsensusNode::queue_proof`] refuses a proof because `pending_proofs` is full (`RT-030`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProofQueueFull {
+    pub queued: usize,
+    pub limit: usize,
+}
+
+impl std::fmt::Display for ProofQueueFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "consensus pending_proofs queue full ({}/{})",
+            self.queued, self.limit
+        )
+    }
+}
+
+impl std::error::Error for ProofQueueFull {}
 
 mod ordering;
 mod view_change;
@@ -176,7 +200,7 @@ pub struct ConsensusNode {
     future: FairBoundedQueue<bft::SignedMessage>,
     /// Diagnostics only: the ten-second slot of the last stuck-block report.
     last_stuck_report: u64,
-    events: Vec<Event>,
+    events: VecDeque<Event>,
     /// Where the keys of the nodes are looked up: every message another message embeds is checked with it.
     keys: KeyLookup,
     /// Where the topology of each next epoch comes from; without one the topology stays the one the node started with.
@@ -219,10 +243,11 @@ impl ConsensusNode {
                 p
             });
         let epoch = Epoch::with_leaders(info, policy.leaders());
-        let events = vec![Event::EpochStarted {
+        let mut events = VecDeque::with_capacity(16);
+        events.push_back(Event::EpochStarted {
             epoch: info.number,
             start_block: info.start_block_number,
-        }];
+        });
         Self {
             pending_proofs: Vec::new(),
             next_output_block: info.start_block_number,
@@ -301,8 +326,46 @@ impl ConsensusNode {
 
     /// A batch that is available (stored and acked by enough nodes): this node proposes it in its next block (`AvailabilityModule` hands proofs of availability to
     /// the consensus, which puts them in the proposal it makes as the leader of a segment).
-    pub fn queue_proof(&mut self, proof: bft::ProofOfAvailability) {
+    /// Returns [`Err(ProofQueueFull)`] when `pending_proofs` reaches [`MAX_PENDING_PROOFS`] (`RT-030`).
+    pub fn queue_proof(&mut self, proof: bft::ProofOfAvailability) -> Result<(), ProofQueueFull> {
+        if self.pending_proofs.len() >= MAX_PENDING_PROOFS {
+            return Err(ProofQueueFull {
+                queued: self.pending_proofs.len(),
+                limit: MAX_PENDING_PROOFS,
+            });
+        }
         self.pending_proofs.push(proof);
+        Ok(())
+    }
+
+    /// Number of availability proofs currently queued awaiting leader proposal (`RT-030`).
+    pub fn pending_proofs_len(&self) -> usize {
+        self.pending_proofs.len()
+    }
+
+    /// Number of undrained consensus/diagnostic events currently buffered (`RT-030`).
+    pub fn buffered_events_len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Appends `event` while enforcing [`MAX_BUFFERED_EVENTS`]: diagnostic [`Event::Dropped`] items
+    /// never displace protocol events (`BlockOutput`, `BlockOrdered`, `EpochStarted`, view changes) (`RT-030`).
+    pub(super) fn push_event(&mut self, event: Event) {
+        if self.events.len() >= MAX_BUFFERED_EVENTS {
+            if matches!(event, Event::Dropped(_)) {
+                return;
+            }
+            if let Some(pos) = self
+                .events
+                .iter()
+                .position(|e| matches!(e, Event::Dropped(_)))
+            {
+                let _ = self.events.remove(pos);
+            } else {
+                let _ = self.events.pop_front();
+            }
+        }
+        self.events.push_back(event);
     }
 
     /// Lets the node take the ordering topology in force at every epoch boundary (its nodes, and so its leaders and quorums).
@@ -357,7 +420,7 @@ impl ConsensusNode {
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {
-        std::mem::take(&mut self.events)
+        self.events.drain(..).collect()
     }
 
     fn strong(&self) -> usize {
@@ -563,7 +626,7 @@ impl ConsensusNode {
             ));
         }
         for l in lines {
-            self.events.push(Event::Dropped(format!("STUCK {l}")));
+            self.push_event(Event::Dropped(format!("STUCK {l}")));
         }
     }
 
@@ -575,13 +638,12 @@ impl ConsensusNode {
         out: &mut Vec<bft::SignedMessage>,
     ) {
         let Ok(inner) = unwrap_versioned(&signed.message, 30) else {
-            self.events
-                .push(Event::Dropped("a message of another wire version".into()));
+            self.push_event(Event::Dropped("a message of another wire version".into()));
             return;
         };
-        let Ok(message) = bft::ConsensusMessage::decode(inner.as_slice()) else {
-            self.events
-                .push(Event::Dropped("an undecodable consensus message".into()));
+        let Ok(message) = canton_proto::depth::decode::<bft::ConsensusMessage>(inner.as_slice())
+        else {
+            self.push_event(Event::Dropped("an undecodable consensus message".into()));
             return;
         };
         // [CANTON-NOTE: INVARIANT] The signature binds the outer sender, and every vote below is counted under the sender the message names
@@ -589,14 +651,14 @@ impl ConsensusNode {
         // `IssConsensusModule.parseNetworkMessage`), so the two are one there; a message that names another node inside is dropped here,
         // or one node could vote for a quorum alone.
         if message.from != signed.from {
-            self.events.push(Event::Dropped(format!(
+            self.push_event(Event::Dropped(format!(
                 "a consensus message of {} sent as {}",
                 message.from, signed.from
             )));
             return;
         }
         let Some(meta) = message.block_metadata else {
-            self.events.push(Event::Dropped(
+            self.push_event(Event::Dropped(
                 "a consensus message without block metadata".into(),
             ));
             return;
@@ -607,7 +669,7 @@ impl ConsensusNode {
         if meta.epoch_number > self.epoch.info.number {
             let from = signed.from.clone();
             if let Err(why) = self.future.enqueue(&from, signed) {
-                self.events.push(Event::Dropped(format!(
+                self.push_event(Event::Dropped(format!(
                     "a message of {from} for epoch {} is not queued: {why:?}",
                     meta.epoch_number
                 )));
@@ -616,14 +678,14 @@ impl ConsensusNode {
         }
         // `IssConsensusSignatureVerifier`: a message of the epoch is from a node of its topology
         if !self.nodes.contains(&signed.from) {
-            self.events.push(Event::Dropped(format!(
+            self.push_event(Event::Dropped(format!(
                 "a consensus message of {}, which is not in the topology of epoch {}",
                 signed.from, self.epoch.info.number
             )));
             return;
         }
         if !self.epoch.contains_block(meta.block_number) {
-            self.events.push(Event::Dropped(format!(
+            self.push_event(Event::Dropped(format!(
                 "block {} is not in the epoch",
                 meta.block_number
             )));
@@ -651,7 +713,7 @@ impl ConsensusNode {
         if message.view_number > segment_view || self.segments[si].in_view_change {
             let from = signed.from.clone();
             if let Err(why) = self.segments[si].future.enqueue(&from, signed) {
-                self.events.push(Event::Dropped(format!(
+                self.push_event(Event::Dropped(format!(
                     "a message of {from} for view {} is not queued: {why:?}",
                     message.view_number
                 )));
@@ -662,14 +724,14 @@ impl ConsensusNode {
             Some(bft::consensus_message::Message::PrePrepare(pp)) => {
                 let leader = self.leader_in_view(si, segment_view);
                 if leader.as_deref() != Some(message.from.as_str()) {
-                    self.events.push(Event::Dropped(format!(
+                    self.push_event(Event::Dropped(format!(
                         "a pre-prepare of {} for block {block}, which it does not lead",
                         message.from
                     )));
                     return;
                 }
                 if let Err(why) = self.check_pre_prepare(si, block, &pp) {
-                    self.events.push(Event::Dropped(format!(
+                    self.push_event(Event::Dropped(format!(
                         "a pre-prepare of {} for block {block} that does not hold: {why}",
                         message.from
                     )));
@@ -680,7 +742,7 @@ impl ConsensusNode {
             Some(bft::consensus_message::Message::Prepare(p)) => {
                 if let Some(pp) = self.blocks.get(&block).and_then(|b| b.pre_prepare.as_ref()) {
                     if pp.hash != p.block_hash {
-                        self.events.push(Event::Dropped(format!(
+                        self.push_event(Event::Dropped(format!(
                             "a prepare of {} for block {block} names the hash {} and not {}",
                             message.from,
                             hex_of(&p.block_hash),

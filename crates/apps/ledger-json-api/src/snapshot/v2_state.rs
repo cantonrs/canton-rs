@@ -169,6 +169,8 @@ pub(super) fn encode_v2_state(v2: &V2State) -> Result<V2StateRepr, String> {
         reassign: _,
         // the sink is the running service's, not state
         journal_sink: _,
+        journal_store: _,
+        dars_journal_cache: _,
         remote_parties: _,
         official_parties: _,
         party_idp: _,
@@ -194,6 +196,7 @@ pub(super) fn encode_v2_state(v2: &V2State) -> Result<V2StateRepr, String> {
         traffic: _,
         exex: _,
         commit_publish_lock: _,
+        vetting_update_lock: _,
     } = v2;
 
     let encoded_updates = updates
@@ -332,6 +335,8 @@ pub(super) fn restore_v2_state(v2: &V2State, repr: V2StateRepr) -> Result<(), St
         reassign: _,
         // the sink is the running service's, not state
         journal_sink: _,
+        journal_store: _,
+        dars_journal_cache: _,
         remote_parties: _,
         official_parties: _,
         party_idp: _,
@@ -357,6 +362,7 @@ pub(super) fn restore_v2_state(v2: &V2State, repr: V2StateRepr) -> Result<(), St
         traffic: _,
         exex: _,
         commit_publish_lock: _,
+        vetting_update_lock: _,
     } = v2;
 
     let current_participant = v2.participant_id();

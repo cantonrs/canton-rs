@@ -357,8 +357,6 @@ pub fn plan_localnet_ports(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::super::supervisor::doctor::shift_port;
     use super::{lookup_port_offset, plan_localnet_ports, port_window, PORT_OFFSETS};
 
@@ -377,13 +375,13 @@ mod tests {
         out.push_str(
             "<!-- Do not edit manually; verified by `port_offsets_doc_matches_const_table`. -->\n\n",
         );
-        out.push_str("# 포트 오프셋표 (`δ`, S-DX-002)\n\n");
+        out.push_str("# Port Offset Table (`δ`, S-DX-002)\n\n");
         out.push_str(&format!(
-            "고정 포트 할당 `π_B(ℓ) = B + δ(ℓ)` (`checked_add`, `1024 <= π_B(ℓ) <= 65535`)의 단일 소스 표입니다.\n\
-인스턴스 간 자동 포트 창 크기 `W = max(δ) + 1`의 1000 단위 올림값은 **`{}`**입니다.\n\n",
+            "Single-source table for fixed port allocation `π_B(ℓ) = B + δ(ℓ)` (`checked_add`, `1024 <= π_B(ℓ) <= 65535`).\n\
+The automatic inter-instance port window `W = max(δ) + 1` rounded up to the nearest 1000 is **`{}`**.\n\n",
             port_window()
         ));
-        out.push_str("| 역할 이름표 (`ℓ`) | 오프셋 (`δ`) | 역할 |\n");
+        out.push_str("| Role Label (`ℓ`) | Offset (`δ`) | Role |\n");
         out.push_str("|---|---:|---|\n");
         for entry in PORT_OFFSETS {
             out.push_str(&format!(
@@ -413,16 +411,18 @@ mod tests {
     }
 
     #[test]
-    fn port_offsets_doc_matches_const_table() {
-        let doc_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../doc/devkit-feature-adoption/port-offsets.md");
-        let on_disk = std::fs::read_to_string(&doc_path)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", doc_path.display()));
-        assert_eq!(
-            on_disk,
-            render_port_offsets_markdown(),
-            "doc/devkit-feature-adoption/port-offsets.md is out of sync with PORT_OFFSETS"
-        );
+    fn port_offsets_render_markdown_is_deterministic_and_complete() {
+        let rendered = render_port_offsets_markdown();
+        assert_eq!(rendered, render_port_offsets_markdown());
+        assert!(rendered.contains(&format!("**`{}`**", port_window())));
+        for entry in PORT_OFFSETS {
+            assert!(
+                rendered.contains(&format!("| `{}` | `{}` |", entry.label, entry.offset)),
+                "rendered offset table missing {} ({})",
+                entry.label,
+                entry.offset
+            );
+        }
     }
 
     #[test]

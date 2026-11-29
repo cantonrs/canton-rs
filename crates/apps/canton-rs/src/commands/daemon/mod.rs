@@ -43,7 +43,7 @@ use super::supervisor::{
 
 #[derive(Args, Debug, Clone)]
 pub struct DaemonArgs {
-    /// Supervisor subcommand (`up`, `down`, `ps`, `stop`, `start`, `restart`, `logs`, `stats`, `top`, `inspect`, `init`, `config`, `install-service`, `attach`, `exec`).
+    /// Supervisor subcommand (`up`, `down`, `ps`, `stop`, `start`, `restart`, `logs`, `stats`, `top`, `inspect`, `init`, `config`, `audit`, `install-service`, `attach`, `exec`).
     #[command(subcommand)]
     pub action: Option<DaemonAction>,
     /// The Canton configuration file to start the nodes of (HOCON).

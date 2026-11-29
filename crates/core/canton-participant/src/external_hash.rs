@@ -256,10 +256,11 @@ fn exercise_tree(
         })
         .collect();
     engine.set_ledger_time(ledger_time);
-    let (_, _, _, events) = crate::view_conformance::check_exercise_view_with_events(
+    let events = crate::view_conformance::check_exercise_view_with_events(
         engine, root, &subviews, common, None, None,
     )
-    .map_err(|e| format!("the root exercise does not replay: {e:?}"))?;
+    .map_err(|e| format!("the root exercise does not replay: {e:?}"))?
+    .remote_events;
     let created: std::collections::BTreeSet<String> = events
         .iter()
         .filter_map(|e| match e {
@@ -525,6 +526,23 @@ pub fn verify(
     verify_in(engine, tree, &views, keys_of)
 }
 
+fn unsigned_act_as<'a>(
+    act_as: &'a [String],
+    authentications: &[canton_proto::com::digitalasset::canton::protocol::v30::ExternalPartyAuthorization],
+) -> Vec<&'a str> {
+    act_as
+        .iter()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<&str>>()
+        .into_iter()
+        .filter(|party| {
+            !authentications
+                .iter()
+                .any(|a| a.party == *party && !a.signatures.is_empty())
+        })
+        .collect()
+}
+
 /// Like [`verify`], with the views the request reveals to this participant across all its trees (`views`).
 pub fn verify_in(
     engine: &Engine,
@@ -549,17 +567,7 @@ pub fn verify_in(
         .map_err(|e| format!("Failed to compute externally signed hash: {e}"))?;
     let hash = canton_algo::prepared_hash::hash_prepared_transaction(&prepared, scheme)
         .map_err(|e| format!("Failed to compute externally signed hash: {e:?}"))?;
-    let unsigned: Vec<&str> = submitter
-        .act_as
-        .iter()
-        .filter(|party| {
-            !external
-                .authentications
-                .iter()
-                .any(|a| a.party == **party && !a.signatures.is_empty())
-        })
-        .map(String::as_str)
-        .collect();
+    let unsigned = unsigned_act_as(&submitter.act_as, &external.authentications);
     if !unsigned.is_empty() {
         return Err(format!(
             "The following actAs parties did not provide an external signature: {}",
@@ -613,5 +621,27 @@ mod key_tests {
         };
         let refused = refuse_contract_key(&keyed).unwrap_err();
         assert!(refused.contains("contract key"), "{refused}");
+    }
+
+    /// U-56-R3-F2: duplicate unsigned parties in `submitter.act_as` are deduplicated deterministically (`BTreeSet`).
+    #[test]
+    fn unsigned_act_as_deduplicates_and_sorts_missing_parties() {
+        use canton_proto::com::digitalasset::canton::crypto::v30::Signature;
+        use canton_proto::com::digitalasset::canton::protocol::v30::ExternalPartyAuthorization;
+        let act_as = vec![
+            "charlie::1".into(),
+            "alice::1".into(),
+            "bob::1".into(),
+            "alice::1".into(),
+            "charlie::1".into(),
+        ];
+        let auths = vec![ExternalPartyAuthorization {
+            party: "bob::1".into(),
+            signatures: vec![Signature::default()],
+        }];
+        assert_eq!(
+            super::unsigned_act_as(&act_as, &auths),
+            vec!["alice::1", "charlie::1"]
+        );
     }
 }

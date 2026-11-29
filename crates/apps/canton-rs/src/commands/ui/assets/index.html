@@ -1,0 +1,648 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Canton Studio</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Left Studio Sidebar -->
+    <aside class="sidebar" aria-label="Studio Explorer">
+      <div class="sidebar-brand">
+        <span class="brand-name">Canton Studio</span>
+        <div class="brand-status-row" id="brand-status-pill" title="Read-Only · Participant-Scoped View">
+          <span class="status-dot dot-warn" id="health-dot"></span>
+          <span class="mono brand-pid" id="ctx-participant">—</span>
+        </div>
+      </div>
+
+      <div class="sidebar-party-box">
+        <label class="micro-label" for="party-select">Party</label>
+        <select id="party-select" class="studio-select select-block" aria-label="Active party scope"></select>
+      </div>
+
+      <div class="sidebar-scroll">
+        <!-- Zone 1: In-Memory Lab -->
+        <div class="nav-group">
+          <div class="nav-group-head">
+            <span class="nav-group-label">Lab</span>
+            <span class="zone-pill">In-Memory</span>
+          </div>
+          <button type="button" class="nav-row" data-view="scenarios" id="tab-scenarios">
+            <span class="nav-row-left"><span>Scenarios</span></span>
+            <span class="nav-count" id="nav-scenarios-count">0</span>
+          </button>
+          <button type="button" class="nav-row" data-view="sandbox" id="tab-sandbox">
+            <span class="nav-row-left"><span>Sandbox</span></span>
+            <span class="nav-count" id="nav-sandbox-count">0</span>
+          </button>
+        </div>
+
+        <!-- Zone 2: Live Node Inspector (Strictly Read-Only) -->
+        <div class="nav-group">
+          <div class="nav-group-head">
+            <span class="nav-group-label">Live Node</span>
+            <span class="zone-pill">Read-Only</span>
+          </div>
+          <button type="button" class="nav-row active" data-view="acs" id="tab-acs">
+            <span class="nav-row-left"><span>Live Contracts</span></span>
+            <span class="nav-count" id="nav-acs-count">0</span>
+          </button>
+          <div class="template-sublist" id="sidebar-template-list" aria-label="Contract templates"></div>
+
+          <button type="button" class="nav-row" data-view="updates" id="tab-updates">
+            <span class="nav-row-left"><span>Live Updates</span></span>
+            <span class="status-dot dot-idle" id="nav-sse-dot"></span>
+          </button>
+          <button type="button" class="nav-row" data-view="nodes" id="tab-nodes">
+            <span class="nav-row-left"><span>Nodes</span></span>
+            <span class="nav-count" id="nav-nodes-count">—</span>
+          </button>
+          <button type="button" class="nav-row" data-view="packages" id="tab-packages">
+            <span class="nav-row-left"><span>Packages &amp; DARs</span></span>
+            <span class="nav-count" id="nav-pkg-count">0</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button type="button" class="studio-btn btn-block" id="btn-theme" title="Switch Light / Dark theme">
+          <span id="theme-label">Dark Mode</span>
+        </button>
+        <button type="button" class="studio-btn" id="btn-open-welcome" title="Studio Runtime Status">
+          <span>Status</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Studio Workspace -->
+    <div class="studio-main">
+      <!-- Top Breadcrumb / Runtime Telemetry / API Trigger Bar -->
+      <header class="studio-topbar">
+        <div class="breadcrumb">
+          <span class="crumb-muted" id="crumb-instance">eco-demo</span>
+          <span class="crumb-sep">/</span>
+          <span class="crumb-current" id="crumb-view">Live Contracts</span>
+          <span class="mode-chip" id="topbar-mode-chip">Read-Only</span>
+        </div>
+
+        <div class="topbar-right">
+          <div class="topbar-telemetry" aria-live="polite">
+            <span class="telemetry-item"><span class="muted">Nodes</span> <span class="mono" id="ctx-nodes-online">—</span></span>
+            <span class="telemetry-sep">·</span>
+            <span class="telemetry-item"><span class="muted">Offset</span> <span class="mono" id="ctx-ledger-end">—</span></span>
+            <span class="telemetry-sep">·</span>
+            <span class="telemetry-item"><span class="muted">Sync</span> <span class="mono" id="ctx-sync">—</span></span>
+            <span class="telemetry-sep">·</span>
+            <span class="telemetry-item"><span class="muted">Uptime</span> <span class="mono" id="ctx-uptime">—</span></span>
+          </div>
+
+          <button type="button" class="studio-btn btn-xs" id="btn-snippet-toggle" aria-expanded="false" title="Toggle API & CLI Request Console">
+            <span>API</span>
+          </button>
+        </div>
+      </header>
+
+      <div class="banner-error hidden" id="global-error" role="alert"></div>
+
+      <!-- VIEW 1: LIVE CONTRACTS DATA GRID (STRICTLY READ-ONLY) -->
+      <section class="studio-view active" id="view-acs" aria-labelledby="tab-acs">
+        <div class="studio-toolbar">
+          <div class="toolbar-left">
+            <div class="search-box">
+              <span class="search-icon">⌕</span>
+              <input type="text" id="acs-keyword-input" placeholder="Search contracts, IDs, payload…" autocomplete="off">
+            </div>
+
+            <div class="popover-anchor">
+              <button type="button" class="studio-btn" id="btn-filter-open">
+                <span>Filter</span>
+                <span class="badge-count hidden" id="filter-count-badge">0</span>
+              </button>
+              <div class="studio-popover hidden" id="filter-popover" role="dialog" aria-label="Add filter">
+                <div class="popover-head">
+                  <span class="popover-title">Add Filter Condition</span>
+                  <button type="button" class="btn-icon-box btn-icon-sm" id="btn-filter-x" aria-label="Close filter"><span class="icon-x"></span></button>
+                </div>
+                <div class="popover-row">
+                  <select id="filter-col-select" class="studio-select">
+                    <option value="template">template</option>
+                    <option value="contract_id">contract_id</option>
+                    <option value="signatories">signatories</option>
+                    <option value="observers">observers</option>
+                    <option value="payload">payload</option>
+                    <option value="offset">offset</option>
+                  </select>
+                  <select id="filter-op-select" class="studio-select">
+                    <option value="contains">contains</option>
+                    <option value="equals">equals</option>
+                    <option value="starts">starts with</option>
+                  </select>
+                </div>
+                <input type="text" id="filter-val-input" class="studio-input" placeholder="Value…" autocomplete="off">
+                <div class="popover-actions">
+                  <button type="button" class="studio-btn" id="btn-filter-cancel">Cancel</button>
+                  <button type="button" class="studio-btn studio-btn-accent" id="btn-filter-apply">Apply Filter</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="popover-anchor">
+              <button type="button" class="studio-btn" id="btn-columns-open">Columns</button>
+              <div class="studio-popover popover-narrow hidden" id="columns-popover" role="dialog" aria-label="Toggle columns">
+                <div class="popover-head">
+                  <span class="popover-title">Visible Columns</span>
+                </div>
+                <div class="col-check-list" id="col-check-list"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="toolbar-right">
+            <label class="toolbar-inline-input" title="Query ACS at specific ledger offset">
+              <span class="muted">At Offset</span>
+              <input type="number" id="acs-offset-input" class="studio-input input-xs mono" min="0" placeholder="latest">
+            </label>
+            <button type="button" class="studio-btn" id="btn-acs-query">Refresh</button>
+          </div>
+        </div>
+
+        <div class="filter-chips-bar hidden" id="filter-chips-bar">
+          <div class="chips-wrap" id="filter-chips-list"></div>
+          <button type="button" class="btn-text" id="btn-filters-clear">Clear all</button>
+        </div>
+
+        <div class="grid-workspace">
+          <div class="grid-pane">
+            <div class="grid-scroll">
+              <table class="data-grid grid-interactive" id="acs-grid">
+                <thead id="acs-thead"></thead>
+                <tbody id="acs-tbody"></tbody>
+              </table>
+              <div class="empty-grid hidden" id="acs-empty">No matching contracts in the active set.</div>
+            </div>
+
+            <footer class="grid-statusbar">
+              <div class="status-left">
+                <span id="acs-summary">0 rows</span>
+              </div>
+              <div class="status-right">
+                <button type="button" class="status-api-link" data-open-snippet="1" title="Show curl & CLI for this query">
+                  <span class="mono" id="status-api-label">POST /v2/state/active-contracts-page</span>
+                </button>
+                <span class="telemetry-sep">·</span>
+                <label class="inline-limit">
+                  <span class="muted">Limit</span>
+                  <select id="acs-limit-select" class="studio-select select-xs">
+                    <option value="50">50</option>
+                    <option value="100">100</option>
+                    <option value="200" selected>200</option>
+                  </select>
+                </label>
+              </div>
+            </footer>
+          </div>
+
+          <!-- Right Live Record Inspector (Read-Only: Fields | Visibility | API) -->
+          <aside class="record-inspector hidden" id="contract-drawer" aria-label="Contract Record Inspector">
+            <div class="inspector-topbar">
+              <div class="inspector-heading">
+                <span class="inspector-title">Inspector</span>
+                <span class="mono muted" id="inspector-cid-short"></span>
+              </div>
+
+              <div class="inspector-actions">
+                <div class="seg-control seg-compact">
+                  <button type="button" class="seg-item active" data-insp-tab="fields" id="itab-fields">Payload</button>
+                  <button type="button" class="seg-item" data-insp-tab="privacy" id="itab-privacy">Privacy</button>
+                  <button type="button" class="seg-item" data-insp-tab="api" id="itab-api">API</button>
+                </div>
+                <button type="button" class="btn-icon-box btn-icon-inspector" id="btn-close-drawer" title="Close" aria-label="Close inspector">
+                  <span class="icon-x"></span>
+                </button>
+              </div>
+            </div>
+
+            <div class="inspector-scroll" id="contract-detail-body"></div>
+            <div class="inspector-scroll hidden" id="contract-privacy-body"></div>
+            <div class="inspector-scroll hidden" id="contract-api-body"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- VIEW 2: IN-MEMORY SCENARIOS -->
+      <section class="studio-view" id="view-scenarios" aria-labelledby="tab-scenarios">
+        <div class="studio-toolbar">
+          <div class="toolbar-left">
+            <div class="search-box">
+              <span class="search-icon">⌕</span>
+              <input type="text" id="scen-filter-input" placeholder="Search scenarios…" autocomplete="off">
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <div class="toolbar-right-sub hidden" id="scen-result-controls">
+              <label class="col-check-item">
+                <input type="checkbox" id="scen-show-archived" checked>
+                <span>Show Archived</span>
+              </label>
+              <div class="seg-control">
+                <button type="button" class="seg-item scen-mode-btn active" data-scen-tab="table">Table View</button>
+                <button type="button" class="seg-item scen-mode-btn" data-scen-tab="tx">Transaction Flow</button>
+              </div>
+            </div>
+            <button type="button" class="studio-btn" id="btn-run-all-scenarios">Run All</button>
+            <button type="button" class="studio-btn studio-btn-accent" id="btn-run-scenario">Run</button>
+          </div>
+        </div>
+
+        <div class="schema-split">
+          <div class="pkg-sidebar-pane">
+            <div class="pkg-list" id="scenario-list"></div>
+          </div>
+
+          <div class="pkg-schema-pane">
+            <div class="scenario-banner" id="scenario-banner"></div>
+            <div class="schema-scroll" id="scenario-result-body"></div>
+            <footer class="grid-statusbar">
+              <span id="scenario-summary">Select a scenario</span>
+            </footer>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: IN-MEMORY INTERACTIVE SANDBOX -->
+      <section class="studio-view" id="view-sandbox" aria-labelledby="tab-sandbox">
+        <div class="studio-toolbar">
+          <div class="toolbar-left">
+            <div class="search-box">
+              <span class="search-icon">⌕</span>
+              <input type="text" id="sbx-keyword-input" placeholder="Search contracts…" autocomplete="off">
+            </div>
+            <label class="toolbar-inline-input">
+              <span class="muted">View As</span>
+              <select id="sbx-party-filter" class="studio-select select-xs"></select>
+            </label>
+            <label class="col-check-item">
+              <input type="checkbox" id="sbx-show-archived" checked>
+              <span>Show Archived</span>
+            </label>
+          </div>
+
+          <div class="toolbar-right">
+            <button type="button" class="studio-btn" id="btn-sbx-add-party">Add Party</button>
+            <button type="button" class="studio-btn" id="btn-sbx-reset">Reset</button>
+            <button type="button" class="studio-btn studio-btn-accent" id="btn-sbx-create">Create Contract</button>
+          </div>
+        </div>
+
+        <div class="grid-workspace">
+          <div class="grid-pane">
+            <div class="grid-scroll">
+              <table class="data-grid grid-interactive" id="sbx-grid">
+                <thead>
+                  <tr>
+                    <th class="col-rownum">#</th>
+                    <th><div class="th-cell"><span>status</span><span class="col-type">state</span></div></th>
+                    <th><div class="th-cell"><span>contract_id</span><span class="col-type">id</span></div></th>
+                    <th><div class="th-cell"><span>template</span><span class="col-type">entity</span></div></th>
+                    <th><div class="th-cell"><span>signatories</span><span class="col-type">party[]</span></div></th>
+                    <th><div class="th-cell"><span>observers</span><span class="col-type">party[]</span></div></th>
+                    <th><div class="th-cell"><span>payload</span><span class="col-type">json</span></div></th>
+                  </tr>
+                </thead>
+                <tbody id="sbx-tbody"></tbody>
+              </table>
+              <div class="empty-grid hidden" id="sbx-empty">No contracts in sandbox.</div>
+            </div>
+
+            <footer class="grid-statusbar">
+              <span id="sbx-summary">0 contracts</span>
+            </footer>
+          </div>
+
+          <!-- Sandbox Interactive Inspector -->
+          <aside class="record-inspector hidden" id="sbx-drawer" aria-label="Sandbox Contract Inspector">
+            <div class="inspector-topbar">
+              <div class="inspector-heading">
+                <span class="inspector-title">Inspector</span>
+                <span class="mono muted" id="sbx-cid-short"></span>
+              </div>
+              <div class="inspector-actions">
+                <button type="button" class="btn-icon-box btn-icon-inspector" id="btn-close-sbx-drawer" title="Close" aria-label="Close sandbox inspector">
+                  <span class="icon-x"></span>
+                </button>
+              </div>
+            </div>
+            <div class="inspector-scroll" id="sbx-detail-body"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- VIEW 4: NODES & CLUSTER TELEMETRY GRID -->
+      <section class="studio-view" id="view-nodes" aria-labelledby="tab-nodes">
+        <div class="studio-toolbar">
+          <div class="toolbar-left"></div>
+          <div class="toolbar-right">
+            <button type="button" class="studio-btn" id="btn-refresh">Refresh</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-cell">
+            <span class="kpi-label">Participant Readiness</span>
+            <span class="kpi-value" id="nodes-kpi-health">—</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Ledger End Offset</span>
+            <span class="kpi-value mono" id="nodes-kpi-offset">—</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Synchronizer</span>
+            <span class="kpi-value mono" id="nodes-kpi-sync">—</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Canton Protocol</span>
+            <span class="kpi-value mono" id="ctx-version">—</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">Participant Uptime</span>
+            <span class="kpi-value mono" id="nodes-kpi-uptime">—</span>
+          </div>
+        </div>
+
+        <div class="grid-workspace">
+          <div class="grid-pane">
+            <div class="grid-scroll">
+              <table class="data-grid schema-table" id="nodes-grid">
+                <thead>
+                  <tr>
+                    <th class="col-rownum">#</th>
+                    <th><div class="th-cell"><span>node</span><span class="col-type">id</span></div></th>
+                    <th><div class="th-cell"><span>role</span><span class="col-type">enum</span></div></th>
+                    <th><div class="th-cell"><span>state</span><span class="col-type">status</span></div></th>
+                    <th><div class="th-cell"><span>endpoint</span><span class="col-type">url</span></div></th>
+                    <th><div class="th-cell"><span>metrics</span><span class="col-type">url</span></div></th>
+                    <th><div class="th-cell"><span>pid</span><span class="col-type">int</span></div></th>
+                    <th><div class="th-cell"><span>uptime</span><span class="col-type">duration</span></div></th>
+                  </tr>
+                </thead>
+                <tbody id="nodes-tbody"></tbody>
+              </table>
+              <div class="empty-grid hidden" id="nodes-empty">No node telemetry available.</div>
+            </div>
+            <footer class="grid-statusbar">
+              <span id="nodes-summary">0 services</span>
+              <button type="button" class="status-api-link" data-open-snippet="1">
+                <span class="mono">canton-rs daemon status</span>
+              </button>
+            </footer>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: LIVE UPDATES GRID & EXPANDABLE EVENT TREE -->
+      <section class="studio-view" id="view-updates" aria-labelledby="tab-updates">
+        <div class="studio-toolbar">
+          <div class="toolbar-left">
+            <span class="sse-pill">
+              <span class="status-dot dot-warn" id="sse-dot"></span>
+              <span id="sse-status-text">Idle</span>
+            </span>
+            <span class="mono muted" id="sse-heartbeat"></span>
+            <div class="search-box">
+              <span class="search-icon">⌕</span>
+              <input type="text" id="updates-filter-input" placeholder="Filter by commandId, template, choice…" autocomplete="off">
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <label class="toolbar-inline-input">
+              <span class="muted">From</span>
+              <input type="number" id="updates-begin-input" class="studio-input input-xs mono" min="0" value="0">
+            </label>
+            <select id="updates-limit-select" class="studio-select select-xs" aria-label="Updates limit">
+              <option value="25">25</option>
+              <option value="50" selected>50</option>
+              <option value="100">100</option>
+              <option value="200">200</option>
+            </select>
+            <button type="button" class="studio-btn" id="btn-updates-load">Load</button>
+            <button type="button" class="studio-btn" id="btn-sse-toggle">Pause</button>
+            <button type="button" class="studio-btn" id="btn-sse-reconnect">Reconnect</button>
+            <button type="button" class="studio-btn" id="btn-updates-clear">Clear</button>
+          </div>
+        </div>
+
+        <div class="grid-workspace">
+          <div class="grid-pane">
+            <div class="grid-scroll">
+              <table class="data-grid grid-interactive" id="updates-grid">
+                <thead>
+                  <tr>
+                    <th class="col-rownum"></th>
+                    <th><div class="th-cell"><span>offset</span><span class="col-type">int64</span></div></th>
+                    <th><div class="th-cell"><span>kind</span><span class="col-type">type</span></div></th>
+                    <th><div class="th-cell"><span>command_id</span><span class="col-type">text</span></div></th>
+                    <th><div class="th-cell"><span>update_id</span><span class="col-type">hash</span></div></th>
+                    <th><div class="th-cell"><span>events</span><span class="col-type">tree</span></div></th>
+                  </tr>
+                </thead>
+                <tbody id="updates-tbody"></tbody>
+              </table>
+              <div class="empty-grid hidden" id="updates-empty">No transactions visible to the selected party.</div>
+            </div>
+            <footer class="grid-statusbar">
+              <span id="updates-summary">0 updates</span>
+              <button type="button" class="status-api-link" data-open-snippet="1">
+                <span class="mono">POST /v2/updates</span>
+              </button>
+            </footer>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 6: PACKAGES & SCHEMA STUDIO -->
+      <section class="studio-view" id="view-packages" aria-labelledby="tab-packages">
+        <div class="studio-toolbar">
+          <div class="toolbar-left">
+            <div class="search-box">
+              <span class="search-icon">⌕</span>
+              <input type="text" id="pkg-filter-input" placeholder="Filter packages, modules, templates…" autocomplete="off">
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <button type="button" class="studio-btn" id="btn-pkg-reload">Reload</button>
+          </div>
+        </div>
+
+        <div class="schema-split">
+          <div class="pkg-sidebar-pane">
+            <div class="pkg-list" id="pkg-list"></div>
+            <div class="empty-grid hidden" id="pkg-empty">No packages reported.</div>
+          </div>
+
+          <div class="pkg-schema-pane">
+            <div class="schema-scroll" id="pkg-detail-body">
+              <div class="empty-grid">Select a package on the left to inspect its schema tables and choices.</div>
+            </div>
+            <footer class="grid-statusbar">
+              <span id="pkg-summary">0 packages</span>
+              <button type="button" class="status-api-link" data-open-snippet="1">
+                <span class="mono">GET /v2/packages</span>
+              </button>
+            </footer>
+          </div>
+        </div>
+      </section>
+
+      <!-- Bottom Collapsible API / CLI Console Dock -->
+      <footer class="snippet-drawer hidden" id="snippet-dock" aria-label="Copyable API and CLI Snippets">
+        <div class="snippet-bar">
+          <div class="snippet-bar-left">
+            <span class="snippet-title">API &amp; CLI Request</span>
+            <span class="mono muted" id="snippet-api-ref">GET /v2/state/ledger-end</span>
+          </div>
+          <div class="snippet-bar-right">
+            <div class="seg-control">
+              <button type="button" class="seg-item snippet-seg active" data-snippet-tab="curl">curl</button>
+              <button type="button" class="seg-item snippet-seg" data-snippet-tab="cli">CLI</button>
+            </div>
+            <button type="button" class="studio-btn btn-xs" id="btn-snippet-close" title="Collapse bottom console">
+              <span>Hide</span>
+            </button>
+          </div>
+        </div>
+        <div class="code-wrap">
+          <button type="button" class="btn-copy-icon code-copy-floating" id="btn-snippet-copy" title="Copy command" aria-label="Copy command">
+            <span class="icon-copy"></span>
+          </button>
+          <pre class="code-box"><code id="snippet-code-text">Loading…</code></pre>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <!-- COMPACT STARTUP STATUS MODAL (Zero Fluff, Single-Line Rows) -->
+  <div class="modal-overlay hidden" id="welcome-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="welcome-modal-title">
+    <div class="studio-modal welcome-modal">
+      <div class="modal-topbar">
+        <div class="modal-title" id="welcome-modal-title">Canton Studio</div>
+        <button type="button" class="btn-icon-box" id="btn-welcome-close" title="Close" aria-label="Close">
+          <span class="icon-x"></span>
+        </button>
+      </div>
+
+      <div class="modal-content welcome-content">
+        <table class="inspector-kv-table welcome-table">
+          <tbody>
+            <tr>
+              <td class="ik-key">Target</td>
+              <td class="ik-val">
+                <span class="welcome-node-inline">
+                  <span class="status-dot dot-ok" id="welcome-dot"></span>
+                  <span class="mono" id="ws-participant">—</span>
+                </span>
+              </td>
+            </tr>
+            <tr>
+              <td class="ik-key">Live Node</td>
+              <td class="ik-val" id="ws-live-policy">Read-Only</td>
+            </tr>
+            <tr>
+              <td class="ik-key">Lab</td>
+              <td class="ik-val" id="ws-lab-state">In-Memory</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="modal-footer">
+        <label class="col-check-item">
+          <input type="checkbox" id="welcome-dont-show">
+          <span>Don't show again</span>
+        </label>
+        <div class="modal-footer-btns">
+          <button type="button" class="studio-btn studio-btn-accent" id="btn-welcome-start">Confirm</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SANDBOX COMMAND MODAL (Clean & Minimal) -->
+  <div class="modal-overlay hidden" id="test-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="test-modal-title">
+    <div class="studio-modal">
+      <div class="modal-topbar">
+        <div>
+          <div class="modal-title" id="test-modal-title">Create Contract</div>
+          <div class="modal-sub mono" id="test-modal-subtitle"></div>
+        </div>
+        <button type="button" class="btn-icon-box" id="btn-modal-close" title="Close" aria-label="Close modal">
+          <span class="icon-x"></span>
+        </button>
+      </div>
+
+      <div class="modal-content">
+        <div class="modal-template-picker hidden" id="modal-tpl-picker-wrap">
+          <label class="micro-label" for="modal-tpl-select">Template</label>
+          <select id="modal-tpl-select" class="studio-select select-block"></select>
+        </div>
+
+        <div class="actas-box">
+          <span class="micro-label mono">actAs</span>
+          <div class="actas-list" id="modal-actas-list"></div>
+        </div>
+
+        <div class="auth-error-card hidden" id="modal-auth-error">
+          <div class="auth-error-text" id="modal-auth-error-msg"></div>
+          <button type="button" class="studio-btn studio-btn-accent btn-xs hidden" id="btn-modal-autofix">Add Party &amp; Retry</button>
+        </div>
+
+        <div class="modal-fields-scroll" id="modal-fields-wrap">
+          <table class="data-grid form-table">
+            <thead>
+              <tr>
+                <th>field</th>
+                <th>type</th>
+                <th>value</th>
+              </tr>
+            </thead>
+            <tbody id="test-modal-fields"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="modal-footer modal-footer-end">
+        <div class="modal-footer-btns">
+          <button type="button" class="studio-btn" id="btn-modal-cancel">Cancel</button>
+          <button type="button" class="studio-btn studio-btn-accent" id="btn-modal-run">Execute</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Allocate Party Modal -->
+  <div class="modal-overlay hidden" id="party-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="party-modal-title">
+    <div class="studio-modal modal-sm">
+      <div class="modal-topbar">
+        <div class="modal-title" id="party-modal-title">Allocate Party</div>
+        <button type="button" class="btn-icon-box" id="btn-party-modal-close" aria-label="Close"><span class="icon-x"></span></button>
+      </div>
+      <div class="modal-content">
+        <label class="micro-label" for="sbx-new-party-input">Party Name</label>
+        <input type="text" id="sbx-new-party-input" class="studio-input" placeholder="e.g. Broker, ClearingHouse, Alice" autocomplete="off">
+      </div>
+      <div class="modal-footer modal-footer-end">
+        <div class="modal-footer-btns">
+          <button type="button" class="studio-btn" id="btn-party-cancel">Cancel</button>
+          <button type="button" class="studio-btn studio-btn-accent" id="btn-party-confirm">Allocate</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

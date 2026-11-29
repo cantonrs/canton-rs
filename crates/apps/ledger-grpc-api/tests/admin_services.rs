@@ -1539,3 +1539,194 @@ fn r7b_import_topology_snapshot_does_not_emit_topology_events() {
         );
     });
 }
+
+/// U-61-R4-F1: `ensure_ping_workflow` must vet `BUILTIN_PING_DAR` explicitly per connected
+/// synchronizer (never calling `vet_dar_on(None, ...)` which fails closed on 0 or >=2 syncs).
+#[test]
+fn multi_sync_ensure_ping_workflow_vets_each_synchronizer_explicitly() {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    use ledger_json_api::service::{
+        ApiError, ProtocolCommitter, ProtocolVettedPackage, ProtocolVettedState, TransactionCommit,
+    };
+    use ledger_json_api::v2_packages::ADMIN_PING_PACKAGE_ID;
+
+    struct MultiSyncStrictCommitter {
+        syncs: Vec<String>,
+        vetted_on: Mutex<BTreeSet<String>>,
+    }
+
+    impl ProtocolCommitter for MultiSyncStrictCommitter {
+        fn commit(&self, _commit: &TransactionCommit) -> Result<(), ApiError> {
+            Ok(())
+        }
+
+        fn synchronizers(&self) -> Vec<(String, String)> {
+            self.syncs
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (format!("sync{i}"), id.clone()))
+                .collect()
+        }
+
+        fn vet_dar(&self, _dar_bytes: &[u8]) -> Result<(), ApiError> {
+            self.vet_dar_on(None, _dar_bytes)
+        }
+
+        fn vet_dar_on(
+            &self,
+            synchronizer_id: Option<&str>,
+            _dar_bytes: &[u8],
+        ) -> Result<(), ApiError> {
+            let Some(sync_id) = synchronizer_id else {
+                return Err(ApiError::SynchronizerRejected {
+                    code: "PACKAGE_SERVICE_CANNOT_AUTODETECT_SYNCHRONIZER".into(),
+                    cause: "Cannot autodetect synchronizer on multi-sync committer".into(),
+                    grpc_code: 9,
+                    http_status: 400,
+                    category: 9,
+                    details: None,
+                });
+            };
+            assert!(
+                self.syncs.iter().any(|s| s == sync_id),
+                "unexpected synchronizer id: {sync_id}"
+            );
+            self.vetted_on.lock().unwrap().insert(sync_id.to_string());
+            Ok(())
+        }
+
+        fn all_vetted_states(&self) -> Vec<ProtocolVettedState> {
+            let vetted = self.vetted_on.lock().unwrap();
+            self.syncs
+                .iter()
+                .map(|id| ProtocolVettedState {
+                    synchronizer_id: id.clone(),
+                    serial: if vetted.contains(id) { 2 } else { 1 },
+                    packages: if vetted.contains(id) {
+                        vec![ProtocolVettedPackage {
+                            package_id: ADMIN_PING_PACKAGE_ID.to_string(),
+                            valid_from_micros: None,
+                            valid_until_micros: None,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                })
+                .collect()
+        }
+    }
+
+    let sync_a =
+        "pingA::1220111111111111111111111111111111111111111111111111111111111111".to_string();
+    let sync_b =
+        "pingB::1220222222222222222222222222222222222222222222222222222222222222".to_string();
+    let committer = Arc::new(MultiSyncStrictCommitter {
+        syncs: vec![sync_a.clone(), sync_b.clone()],
+        vetted_on: Mutex::new(BTreeSet::new()),
+    });
+    let svc = Arc::new(ExecutionService::new());
+    svc.set_committer(Arc::clone(&committer) as Arc<dyn ProtocolCommitter>);
+
+    ledger_grpc_api::admin_api::ensure_ping_workflow(&svc)
+        .expect("U-61-R4-F1: ensure_ping_workflow must succeed on 2 connected synchronizers");
+
+    let vetted = committer.vetted_on.lock().unwrap();
+    assert!(
+        vetted.contains(&sync_a) && vetted.contains(&sync_b),
+        "ensure_ping_workflow must vet BUILTIN_PING_DAR on BOTH syncA and syncB: {vetted:?}"
+    );
+}
+
+#[cfg(feature = "official")]
+#[test]
+fn multi_sync_protocol_ensure_ping_workflow_vets_builtin_ping_dar_on_both_synchronizers() {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use canton_participant::multi_node::MultiNode;
+    use ledger_json_api::protocol::NodeCommitter;
+    use ledger_json_api::v2_packages::ADMIN_PING_PACKAGE_ID;
+
+    fn start_sync(name: &str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let config = canton_sequencer_server::new_synchronizer_with_groups(name, "vs1", 1);
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(canton_sequencer_server::serve(address, config))
+                .unwrap();
+        });
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(address).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        format!("http://{address}")
+    }
+
+    let sample_dar =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../contracts/target/sample-contract.dar");
+    let url_a = start_sync("pingProtoA");
+    let url_b = start_sync("pingProtoB");
+    let multi = MultiNode::connect_in(&[&url_a, &url_b], "p-multi-ping", &sample_dar, None)
+        .expect("join both synchronizers");
+    let mut nodes = multi.nodes.into_iter();
+    let (a, b) = (nodes.next().unwrap(), nodes.next().unwrap());
+    let sync_a = canton_participant::multi_node::logical(a.physical_synchronizer_id());
+    let sync_b = canton_participant::multi_node::logical(b.physical_synchronizer_id());
+
+    let svc = Arc::new(ExecutionService::new());
+    svc.load_dar(&sample_dar).expect("load boot DAR");
+    let committer = Arc::new(NodeCommitter::new_multi(
+        vec![("pingProtoA".into(), a), ("pingProtoB".into(), b)],
+        "sample-contract",
+        Duration::from_secs(30),
+    ));
+    committer
+        .show_remote_transactions_in(Arc::clone(&svc))
+        .expect("show remote transactions");
+    svc.set_committer(committer);
+
+    ledger_grpc_api::admin_api::ensure_ping_workflow(&svc)
+        .expect("U-61-R4-F1: ensure_ping_workflow must succeed on 2-sync NodeCommitter::new_multi");
+
+    let list_resp = dispatch_request(
+        &svc,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/v2/package-vetting/list".into(),
+            query_params: Default::default(),
+            headers: Default::default(),
+            body: b"{}".to_vec(),
+        },
+    );
+    assert_eq!(list_resp.status, 200);
+    let list_json: Value = serde_json::from_slice(&list_resp.body).unwrap();
+    let vetted_on = |sync_id: &str| -> Vec<String> {
+        list_json["vettedPackages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|g| g["synchronizerId"].as_str() == Some(sync_id))
+            .and_then(|g| g["packages"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["packageId"].as_str().map(String::from))
+            .collect()
+    };
+    assert!(
+        vetted_on(&sync_a).contains(&ADMIN_PING_PACKAGE_ID.to_string()),
+        "ADMIN_PING_PACKAGE_ID missing on syncA: {list_json}"
+    );
+    assert!(
+        vetted_on(&sync_b).contains(&ADMIN_PING_PACKAGE_ID.to_string()),
+        "ADMIN_PING_PACKAGE_ID missing on syncB: {list_json}"
+    );
+}

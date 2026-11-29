@@ -79,13 +79,20 @@ impl<'a> Machine<'a> {
     fn apply_operands(&mut self, op: OperandOp, mut values: Vec<Value>) -> Result<(), EvalError> {
         let world = self.world;
         // the interface value is always the last operand of the pure forms
-        let take_iface = |values: &mut Vec<Value>| match values.pop() {
-            Some(Value::Iface {
-                package_id,
-                template,
-                payload,
-            }) => Ok((package_id, template, payload)),
-            _ => Err(EvalError::unsupported()),
+        let take_iface = |values: &mut Vec<Value>| {
+            let mut popped = values.pop();
+            match &mut popped {
+                Some(Value::Iface {
+                    package_id,
+                    template,
+                    payload,
+                }) => Ok((
+                    std::mem::take(package_id),
+                    std::mem::take(template),
+                    Box::new(std::mem::replace(payload.as_mut(), Value::Unit)),
+                )),
+                _ => Err(EvalError::unsupported()),
+            }
         };
         let wrong_template = |what: &str, template: &str, wanted: &str| {
             EvalError::Host(format!("{what}: the value is a {template}, not a {wanted}"))
@@ -99,17 +106,21 @@ impl<'a> Machine<'a> {
                 });
             }
             OperandOp::FromAny { key } => {
+                let mut popped = values.pop();
                 let Some(Value::Any {
                     key: actual,
                     payload,
-                }) = values.pop()
+                }) = &mut popped
                 else {
                     return Err(EvalError::unsupported());
                 };
                 if actual == UNRESOLVED_TYPE {
                     return Err(EvalError::unsupported());
                 }
-                self.control = Control::Value(Value::Optional((actual == key).then_some(payload)));
+                self.control = Control::Value(Value::Optional(
+                    (*actual == key)
+                        .then(|| Box::new(std::mem::replace(payload.as_mut(), Value::Unit))),
+                ));
             }
             OperandOp::TemplateTypeRep => {
                 let (package_id, template, _) = take_iface(&mut values)?;
@@ -290,9 +301,11 @@ impl<'a> Machine<'a> {
             } => {
                 let guard = if has_guard { values.pop() } else { None };
                 let arg = values.pop().ok_or(EvalError::unsupported())?;
-                let Some(Value::ContractId(cid)) = values.pop() else {
+                let mut popped_cid = values.pop();
+                let Some(Value::ContractId(cid)) = &mut popped_cid else {
                     return Err(EvalError::unsupported());
                 };
+                let cid = std::mem::take(cid);
                 check_nesting(&arg)?;
                 let host = self.host.as_deref_mut().ok_or(EvalError::unsupported())?;
                 let result = host.exercise_interface(&ExerciseInterfaceRequest {
@@ -329,9 +342,11 @@ impl<'a> Machine<'a> {
                 self.control = Control::Value(result);
             }
             OperandOp::FetchInterface { interface } => {
-                let Some(Value::ContractId(cid)) = values.pop() else {
+                let mut popped_cid = values.pop();
+                let Some(Value::ContractId(cid)) = &mut popped_cid else {
                     return Err(EvalError::unsupported());
                 };
+                let cid = std::mem::take(cid);
                 let iface_fq = format!("{}:{}", interface.package_id, interface.template_id);
                 let host = self.host.as_deref_mut().ok_or(EvalError::unsupported())?;
                 let fetched = host.fetch_contract(&cid, Some(&iface_fq))?;
@@ -382,7 +397,12 @@ impl<'a> Machine<'a> {
 
     #[inline(never)]
     pub(super) fn step_expr(&mut self, expr: Expr) -> Result<(), EvalError> {
+        let outer_loc = expr.location;
         let expr = self.resolve_interned_expr(expr)?;
+        if crate::trace::is_trace_active() {
+            self.record_location(expr.location.as_ref().or(outer_loc.as_ref()));
+        }
+        let action_loc = expr.location.or(outer_loc);
         let Some(sum) = expr.sum else {
             return Err(EvalError::unsupported());
         };
@@ -842,7 +862,7 @@ impl<'a> Machine<'a> {
                 // can be run later, wherever the value ends up (see `Kont::Run`).
                 self.control = Control::Value(Value::Action {
                     expr: Box::new(Expr {
-                        location: None,
+                        location: action_loc,
                         sum: Some(expr::Sum::Update(upd)),
                     }),
                     env: self.env.clone(),

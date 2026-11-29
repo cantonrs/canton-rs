@@ -2,6 +2,7 @@
 //! Run through `scripts/verify-merkle-views.sh`: the console encrypts (and prints) with its own ciphers and decrypts what
 //! Rust wrote to `tests/oracle/view-crypto/rust-vectors.txt`; this file checks Rust against both.
 #![cfg(feature = "sequencer-tests")]
+#![allow(clippy::unwrap_used, reason = "integration test")]
 use canton_participant::view_crypto::{
     aes_gcm_decrypt, aes_gcm_encrypt, ecies_decrypt, ecies_encrypt,
 };

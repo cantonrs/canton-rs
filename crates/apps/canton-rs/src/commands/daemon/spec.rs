@@ -211,6 +211,7 @@ pub(crate) fn build_daemon_spec(
                 .and_then(|(_, p)| p.parse::<u16>().ok());
 
             let mut argv = vec![
+                "node".into(),
                 "sequencer".into(),
                 "run-bft".into(),
                 "--name".into(),
@@ -334,6 +335,7 @@ pub(crate) fn build_daemon_spec(
             let (seq_name, _, seq_url) = &seq_endpoints[idx % seq_endpoints.len()];
             let status = port_of("mediators", mediator, "admin-api.port").unwrap_or(0);
             let mut argv = vec![
+                "node".into(),
                 "mediator".into(),
                 "run".into(),
                 "--sequencer-url".into(),
@@ -445,6 +447,7 @@ pub(crate) fn build_daemon_spec(
         let admin = port_of("sequencers", sequencer, "admin-api.port");
         let mport = port_of("sequencers", sequencer, "metrics.port");
         let mut seq_argv = vec![
+            "node".into(),
             "sequencer".into(),
             "run".into(),
             "--bind".into(),
@@ -544,6 +547,7 @@ pub(crate) fn build_daemon_spec(
 
             let status = port_of("mediators", mediator, "admin-api.port").unwrap_or(0);
             let mut med_argv = vec![
+                "node".into(),
                 "mediator".into(),
                 "run".into(),
                 "--sequencer-url".into(),
@@ -675,6 +679,7 @@ pub(crate) fn build_daemon_spec(
         let admin_port = port_of("participants", participant, "admin-api.port");
 
         let mut argv = vec![
+            "node".into(),
             "json-api".into(),
             "--canton-conf".into(),
             config_path.display().to_string(),

@@ -124,11 +124,10 @@ impl SequencerService for SequencerServiceImpl {
                 asked.member
             )));
         }
-        Ok(Response::new(Box::pin(self.sequencer.subscribe_until(
-            member,
-            asked.timestamp,
-            Some(expires_at),
-        ))))
+        let stream =
+            self.sequencer
+                .try_subscribe_until(member, asked.timestamp, Some(expires_at))?;
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn acknowledge_signed(

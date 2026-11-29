@@ -35,28 +35,39 @@ mod submit;
 mod types;
 mod v1_json;
 
+pub(crate) use commit::standalone_envelopes_for_commits;
 pub use context::{arrival, set_arrival, CommandIdentity, REQUEST_TIME_OUT};
 pub(crate) use context::{
     capture_engine_events, clear_protocol_update_id, current_disclosed_contracts, current_read_as,
-    disclosed_contract_by_id, enter_command, enter_external_authorization, enter_v1_recording,
-    enter_v2_command, enter_v2_prepare_dry_run, is_v2_prepare_dry_run, take_dry_run_commits,
-    take_last_commit_remapped_cids, take_protocol_update_id, translate_payload,
-    with_exercise_by_key, CapturedJournal,
+    disclosed_contract_by_id, enter_command, enter_external_authorization,
+    enter_package_selection_preference, enter_v1_recording, enter_v2_command,
+    enter_v2_prepare_dry_run, find_downgrade_defined_optionals, is_v2_prepare_dry_run,
+    take_dry_run_commits, take_last_commit_remapped_cids, take_protocol_update_id,
+    translate_payload_typed, with_exercise_by_key, CapturedJournal,
 };
 #[cfg(feature = "protocol")]
 pub(crate) use context::{
     current_command, current_external_authorization, current_v1_recording_id,
     set_protocol_remapped_cids, set_protocol_update_id,
 };
+pub use dar_loader::PackageResolutionReason;
 pub(crate) use types::{
     map_codec_error, map_exec_error, root_exercise_actors, BatchUndo, LedgerUndo,
     TemplateResolution,
 };
 pub use types::{
     ApiError, DarPackageInfo, GenericContract, HostedParty, LfPackage, PackagesResponse,
-    ProtocolCommitter, ReassignCommand, ReassignOutcome, RemoteApplied, RemoteCreated,
-    RemoteTxEvent, RemoteTxExercise, SignedTopologyRecord, TransactionCommit,
+    ProtocolCommitter, ProtocolRoutingView, ProtocolVettedPackage, ProtocolVettedState,
+    ReassignCommand, ReassignOutcome, RemoteApplied, RemoteCreated, RemoteTxEvent,
+    RemoteTxExercise, SignedTopologyRecord, SimulationLimitContext, TransactionCommit,
 };
+
+/// Default maximum concurrent `POST /_simulate` requests per service (`RT-020`).
+pub const DEFAULT_MAX_CONCURRENT_SIMULATIONS: usize = 4;
+/// Default cumulative CEK step budget across all commands and choices in one `POST /_simulate` request (`RT-020`).
+pub const DEFAULT_SIMULATE_STEP_LIMIT: u64 = 5_000_000;
+/// Default wall-clock execution deadline in milliseconds for one `POST /_simulate` request (`RT-020`).
+pub const DEFAULT_SIMULATE_TIMEOUT_MS: u64 = 10_000;
 
 pub struct ExecutionService {
     pub(crate) ledger: RwLock<SingleContractLedger>,
@@ -71,8 +82,9 @@ pub struct ExecutionService {
     /// Every loaded DAR's main package: `(package name, main package id)`. `dar_info` keeps only the last DAR, so a
     /// package-name template reference (`#name:Module:Entity`) of an earlier DAR must resolve through this list (S-TX-004).
     pub(crate) package_names: RwLock<Vec<(String, String, String)>>,
-    /// Raw DAR bytes recorded in load order so checkpoint restore can rebuild `lf_packages` directly.
-    pub(crate) dar_blobs: RwLock<Vec<Vec<u8>>>,
+    /// Raw DAR bytes recorded in load order (shared via [`Arc<[u8]>`] with `v2.loaded_dars` to
+    /// eliminate duplicate full-DAR copies and `O(N^2)` clones on upload, RT-003 / M-008).
+    pub(crate) dar_blobs: RwLock<Vec<Arc<[u8]>>>,
     /// A logical clock that stamps the arrival of every HTTP request and the completion of every committed transaction, so a
     /// contract consumed by a submission that finished AFTER another one arrived can be reported as locked, not as missing.
     pub(crate) clock: AtomicU64,
@@ -110,12 +122,29 @@ pub struct ExecutionService {
     pub(crate) quiesced: AtomicBool,
     /// Active HTTP/gRPC write/command requests currently executing on this service (`S-DX-004`).
     pub(crate) in_flight_writes: AtomicUsize,
+    /// Active `POST /_simulate` requests currently executing on this service (`RT-020`).
+    pub(crate) active_simulations: AtomicUsize,
+    /// Maximum concurrent `POST /_simulate` requests admitted before returning `429` (`RT-020`).
+    pub(crate) max_concurrent_simulations: AtomicUsize,
+    /// Cumulative CEK step limit shared across all commands/choices in one `POST /_simulate` (`RT-020`).
+    pub(crate) simulate_step_limit: AtomicU64,
+    /// Wall-clock timeout in milliseconds for one `POST /_simulate` request (`RT-020`).
+    pub(crate) simulate_timeout_ms: AtomicU64,
 }
 
 /// RAII guard tracking one active write/command call against [`ExecutionService::in_flight_writes`].
 pub(crate) struct WriteGuard<'a>(&'a AtomicUsize);
 
 impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// RAII guard tracking one active `POST /_simulate` call against [`ExecutionService::active_simulations`] (`RT-020`).
+pub(crate) struct SimulationGuard<'a>(&'a AtomicUsize);
+
+impl Drop for SimulationGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -173,6 +202,10 @@ impl ExecutionService {
             observability: crate::observability::ObservabilityState::default(),
             quiesced: AtomicBool::new(false),
             in_flight_writes: AtomicUsize::new(0),
+            active_simulations: AtomicUsize::new(0),
+            max_concurrent_simulations: AtomicUsize::new(DEFAULT_MAX_CONCURRENT_SIMULATIONS),
+            simulate_step_limit: AtomicU64::new(DEFAULT_SIMULATE_STEP_LIMIT),
+            simulate_timeout_ms: AtomicU64::new(DEFAULT_SIMULATE_TIMEOUT_MS),
         })
     }
 
@@ -237,12 +270,244 @@ impl ExecutionService {
             observability: crate::observability::ObservabilityState::default(),
             quiesced: AtomicBool::new(false),
             in_flight_writes: AtomicUsize::new(0),
+            active_simulations: AtomicUsize::new(0),
+            max_concurrent_simulations: AtomicUsize::new(DEFAULT_MAX_CONCURRENT_SIMULATIONS),
+            simulate_step_limit: AtomicU64::new(DEFAULT_SIMULATE_STEP_LIMIT),
+            simulate_timeout_ms: AtomicU64::new(DEFAULT_SIMULATE_TIMEOUT_MS),
         }
+    }
+
+    /// Creates an isolated point-in-time read-only snapshot of ledger, contract, package, and party
+    /// state for `POST /_simulate` (`S-SIM-003`, `S-A1`, `SM-07`).
+    ///
+    /// [CANTON-NOTE: INVARIANT] Acquires only brief `.read()` locks in the same lock order as
+    /// `apply_commit` (`generic_contracts` -> `active_state` -> `ledger`), NEVER acquires
+    /// `v2_submit_lock` or any `.write()` lock, and releases all locks before returning so concurrent
+    /// live submissions proceed without blocking and see zero phantom mutations.
+    pub(crate) fn read_snapshot_for_simulation(&self) -> Result<Self, ApiError> {
+        let poisoned = |what: &str| ApiError::Internal(format!("{what} lock poisoned"));
+        let (generic_contracts, active_state, ledger, lf_packages, dar_info, package_names) = {
+            let g = self
+                .generic_contracts
+                .read()
+                .map_err(|_| poisoned("generic_contracts"))?;
+            let a = self
+                .active_state
+                .read()
+                .map_err(|_| poisoned("active_state"))?;
+            let l = self.ledger.read().map_err(|_| poisoned("ledger"))?;
+            let pkgs = self
+                .lf_packages
+                .read()
+                .map_err(|_| poisoned("lf_packages"))?;
+            let di = self.dar_info.read().map_err(|_| poisoned("dar_info"))?;
+            let pnames = self
+                .package_names
+                .read()
+                .map_err(|_| poisoned("package_names"))?;
+            (
+                g.clone(),
+                a.clone(),
+                l.clone(),
+                pkgs.clone(),
+                di.clone(),
+                pnames.clone(),
+            )
+        };
+        let sync_id = self.v2.synchronizer_id();
+        let participant_id = self.v2.participant_id();
+        let parties = self
+            .v2
+            .parties
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let remote_parties = self
+            .v2
+            .remote_parties
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let official_parties = self.v2.official_parties.load(Ordering::SeqCst);
+        let v2_packages = self
+            .v2
+            .packages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let dar_ever_loaded = self.v2.dar_ever_loaded.load(Ordering::SeqCst);
+        let external_parties = self
+            .v2
+            .external_parties
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let ledger_end = self.v2.ledger_end.load(Ordering::SeqCst);
+        let creation_seq = self.creation_seq_counter.load(Ordering::SeqCst);
+        let contract_counter = self.contract_counter.load(Ordering::SeqCst);
+
+        let v2 = crate::v2::V2State::try_new_with_exex_rng(|buf| {
+            buf.fill(0);
+            Ok::<_, &str>(())
+        })
+        .map_err(ApiError::Internal)?;
+        if let Ok(mut p) = v2.participant.write() {
+            *p = participant_id;
+        }
+        *v2.synchronizer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sync_id;
+        *v2.parties
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = parties;
+        *v2.remote_parties
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = remote_parties;
+        v2.official_parties
+            .store(official_parties, Ordering::SeqCst);
+        *v2.packages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = v2_packages;
+        v2.dar_ever_loaded.store(dar_ever_loaded, Ordering::SeqCst);
+        *v2.external_parties
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = external_parties;
+        v2.ledger_end.store(ledger_end, Ordering::SeqCst);
+
+        Ok(Self {
+            ledger: RwLock::new(ledger),
+            active_state: RwLock::new(active_state),
+            journal: RwLock::new(LedgerJournal::new()),
+            dedup_store: RwLock::new(DeduplicationStore::new()),
+            update_stream: RwLock::new(Vec::new()),
+            offset_counter: AtomicU64::new(1),
+            event_counter: AtomicU64::new(1),
+            contract_counter: Arc::new(AtomicU64::new(contract_counter)),
+            dar_info: RwLock::new(dar_info),
+            package_names: RwLock::new(package_names),
+            dar_blobs: RwLock::new(Vec::new()),
+            clock: AtomicU64::new(0),
+            consumed_at: RwLock::new(HashMap::new()),
+            lf_packages: RwLock::new(lf_packages),
+            generic_contracts: RwLock::new(generic_contracts),
+            creation_seq_counter: AtomicU64::new(creation_seq),
+            v2,
+            v2_submit_lock: std::sync::Mutex::new(()),
+            auth: RwLock::new(None),
+            traffic_enforcement: std::sync::atomic::AtomicBool::new(false),
+            http_list_max_elements_limit: RwLock::new(None),
+            http_list_wait_time_ms: RwLock::new(None),
+            persist: std::sync::Mutex::new(None),
+            batch: std::sync::Mutex::new(None),
+            persist_failed: std::sync::atomic::AtomicBool::new(false),
+            committer: RwLock::new(None),
+            recorder: RwLock::new(None),
+            snapshot_every: AtomicU64::new(0),
+            observability: crate::observability::ObservabilityState::default(),
+            quiesced: AtomicBool::new(false),
+            in_flight_writes: AtomicUsize::new(0),
+            active_simulations: AtomicUsize::new(0),
+            max_concurrent_simulations: AtomicUsize::new(DEFAULT_MAX_CONCURRENT_SIMULATIONS),
+            simulate_step_limit: AtomicU64::new(DEFAULT_SIMULATE_STEP_LIMIT),
+            simulate_timeout_ms: AtomicU64::new(DEFAULT_SIMULATE_TIMEOUT_MS),
+        })
     }
 
     /// Sets or clears the quiesce gate rejecting new write/command submissions (`S-DX-004`).
     pub fn set_quiesced(&self, quiesced: bool) {
         self.quiesced.store(quiesced, Ordering::SeqCst);
+    }
+
+    /// Configures the maximum number of concurrent `POST /_simulate` requests (`RT-020`).
+    pub fn set_max_concurrent_simulations(&self, limit: usize) {
+        self.max_concurrent_simulations
+            .store(limit, Ordering::SeqCst);
+    }
+
+    /// Returns the configured concurrent `POST /_simulate` limit (`RT-020`).
+    pub fn max_concurrent_simulations(&self) -> usize {
+        self.max_concurrent_simulations.load(Ordering::SeqCst)
+    }
+
+    /// Configures the cumulative CEK step budget for `POST /_simulate` (`RT-020`).
+    pub fn set_simulate_step_limit(&self, limit: u64) {
+        self.simulate_step_limit.store(limit, Ordering::SeqCst);
+    }
+
+    /// Returns the configured cumulative CEK step budget for `POST /_simulate` (`RT-020`).
+    pub fn simulate_step_limit(&self) -> u64 {
+        self.simulate_step_limit.load(Ordering::SeqCst)
+    }
+
+    /// Configures the wall-clock execution timeout (milliseconds) for `POST /_simulate` (`RT-020`).
+    pub fn set_simulate_timeout_ms(&self, timeout_ms: u64) {
+        self.simulate_timeout_ms.store(timeout_ms, Ordering::SeqCst);
+    }
+
+    /// Returns the configured wall-clock execution timeout (milliseconds) for `POST /_simulate` (`RT-020`).
+    pub fn simulate_timeout_ms(&self) -> u64 {
+        self.simulate_timeout_ms.load(Ordering::SeqCst)
+    }
+
+    /// Acquires one concurrent simulation slot or returns `Err(())` when saturated (`RT-020`).
+    pub(crate) fn try_enter_simulation(&self) -> Result<SimulationGuard<'_>, ()> {
+        let limit = self.max_concurrent_simulations.load(Ordering::SeqCst);
+        if limit == 0 {
+            return Err(());
+        }
+        self.active_simulations
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                (cur < limit).then_some(cur + 1)
+            })
+            .map(|_| SimulationGuard(&self.active_simulations))
+            .map_err(|_| ())
+    }
+
+    /// Returns raw pointer addresses of loaded [`LfPackage`] `Arc` entries (`RT-020` / `M-008` sharing verification).
+    pub fn lf_package_arc_ptrs(&self) -> Vec<usize> {
+        self.lf_packages
+            .read()
+            .map(|pkgs| pkgs.iter().map(|p| Arc::as_ptr(p) as usize).collect())
+            .unwrap_or_default()
+    }
+
+    /// Builds a simulation snapshot and returns its [`LfPackage`] `Arc` pointers (`RT-020` `NC-RT020-2`).
+    pub fn simulation_snapshot_lf_package_ptrs(&self) -> Result<Vec<usize>, ApiError> {
+        let snap = self.read_snapshot_for_simulation()?;
+        Ok(snap.lf_package_arc_ptrs())
+    }
+
+    /// Returns the current number of entries in `update_stream` (`RT-029`).
+    pub fn update_stream_len(&self) -> usize {
+        self.update_stream.read().map(|u| u.len()).unwrap_or(0)
+    }
+
+    /// Returns the current number of entries in `journal` (`RT-029`).
+    pub fn journal_len(&self) -> usize {
+        self.journal.read().map(|j| j.len()).unwrap_or(0)
+    }
+
+    /// Returns the current number of entries in `dedup_store` (`RT-029`).
+    pub fn dedup_store_len(&self) -> usize {
+        self.dedup_store
+            .read()
+            .map(|d| d.entries().len())
+            .unwrap_or(0)
+    }
+
+    /// Returns the current number of entries in `v2.created_offsets` (`RT-029`).
+    pub fn v2_created_offsets_len(&self) -> usize {
+        self.v2.created_offsets.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Returns the current number of buffered entries in `v2.updates` (`RT-029`).
+    pub fn v2_updates_len(&self) -> usize {
+        self.v2.updates.lock().map(|u| u.len()).unwrap_or(0)
+    }
+
+    /// Returns the active synchronizer ID configured on `v2` state.
+    pub fn v2_synchronizer_id(&self) -> String {
+        self.v2.synchronizer_id()
     }
 
     /// Returns whether new write/command submissions are currently refused.
@@ -327,7 +592,9 @@ impl ExecutionService {
     }
 
     /// Physically removes inactive contracts archived at or below `prune_up_to`,
-    /// along with updates, completions, and deduplication records up to `prune_up_to` (`U-17`).
+    /// along with updates, completions, deduplication records, `update_stream`, `journal`,
+    /// `dedup_store`, `created_offsets`, and `UpdateRecorder::created_at` up to `prune_up_to`
+    /// (`U-17`, `RT-029`).
     pub(crate) fn evict_pruned_up_to(&self, prune_up_to: u64) {
         self.v2.exex.notify_pruned(prune_up_to);
         let mut archived_le = std::collections::BTreeSet::new();
@@ -347,20 +614,46 @@ impl ExecutionService {
                 }
             }
             updates.retain(|u| u.offset > prune_up_to);
+            let target_cap = updates.len().saturating_mul(2).max(64);
+            if updates.capacity() > target_cap {
+                updates.shrink_to(target_cap);
+            }
         }
         if let Ok(mut completions) = self.v2.completions.lock() {
             completions.retain(|c| c.offset > prune_up_to);
+            let target_cap = completions.len().saturating_mul(2).max(64);
+            if completions.capacity() > target_cap {
+                completions.shrink_to(target_cap);
+            }
         }
         if let Ok(mut dedup) = self.v2.dedup.lock() {
             dedup.retain(|_, (off, _, _)| *off > prune_up_to);
+            let target_cap = dedup.len().saturating_mul(2).max(64);
+            if dedup.capacity() > target_cap {
+                dedup.shrink_to(target_cap);
+            }
         }
+        // [CANTON-NOTE: INVARIANT] RT-029: Prune legacy/auxiliary ledgers (`update_stream`,
+        // `journal`, `dedup_store`) unconditionally before checking `candidates.is_empty()` so
+        // non-archiving updates below `prune_up_to` are also reclaimed.
+        if let Ok(mut stream) = self.update_stream.write() {
+            stream.retain(|t| t.offset > prune_up_to);
+            let target_cap = stream.len().saturating_mul(2).max(64);
+            if stream.capacity() > target_cap {
+                stream.shrink_to(target_cap);
+            }
+        }
+        if let Ok(mut journal) = self.journal.write() {
+            journal.prune(prune_up_to.saturating_add(1));
+        }
+        if let Ok(mut dedup_store) = self.dedup_store.write() {
+            dedup_store.prune_up_to(prune_up_to);
+        }
+
         let candidates: Vec<String> = archived_le
             .difference(&retained_above_cids)
             .cloned()
             .collect();
-        if candidates.is_empty() {
-            return;
-        }
         let mut evicted = Vec::new();
         if let Ok(mut generic) = self.generic_contracts.write() {
             for cid in &candidates {
@@ -368,6 +661,22 @@ impl ExecutionService {
                     generic.remove(cid);
                     evicted.push(cid.clone());
                 }
+            }
+            if let Ok(mut created_offsets) = self.v2.created_offsets.lock() {
+                for cid in &evicted {
+                    created_offsets.remove(cid);
+                }
+                created_offsets.retain(|cid, (off, _)| {
+                    *off > prune_up_to || generic.get(cid).is_some_and(|c| c.active)
+                });
+                let target_cap = created_offsets.len().saturating_mul(2).max(64);
+                if created_offsets.capacity() > target_cap {
+                    created_offsets.shrink_to(target_cap);
+                }
+            }
+            let target_cap = generic.len().saturating_mul(2).max(64);
+            if generic.capacity() > target_cap {
+                generic.shrink_to(target_cap);
             }
         }
         if !evicted.is_empty() {
@@ -379,6 +688,15 @@ impl ExecutionService {
             if let Ok(mut cons) = self.consumed_at.write() {
                 for cid in &evicted {
                     cons.remove(cid);
+                }
+                let target_cap = cons.len().saturating_mul(2).max(64);
+                if cons.capacity() > target_cap {
+                    cons.shrink_to(target_cap);
+                }
+            }
+            if let Ok(rec) = self.recorder.read() {
+                if let Some(recorder) = rec.as_ref() {
+                    recorder.forget_created_at(&evicted);
                 }
             }
         }
@@ -712,6 +1030,39 @@ impl ExecutionService {
         committer.sync_vetted_packages(synchronizer_id, vetted_pkg_ids)
     }
 
+    /// Broadcasts an updated set of vetted package entries (with optional validity bounds) through
+    /// the protocol committer, returning the resolved logical synchronizer ID when available.
+    pub fn sync_vetted_entries(
+        &self,
+        synchronizer_id: Option<&str>,
+        entries: &[ProtocolVettedPackage],
+    ) -> Result<Option<String>, ApiError> {
+        let Some(committer) = self.committer.read().ok().and_then(|c| c.clone()) else {
+            return Ok(None);
+        };
+        committer.sync_vetted_entries(synchronizer_id, entries)
+    }
+
+    /// Returns the authoritative topology vetting state for the resolved target synchronizer when a
+    /// protocol committer backs this service (`None` in non-protocol / mock mode).
+    pub fn protocol_vetted_state(
+        &self,
+        synchronizer_id: Option<&str>,
+    ) -> Option<Result<ProtocolVettedState, ApiError>> {
+        let committer = self.committer.read().ok().and_then(|c| c.clone())?;
+        committer.vetted_state_for(synchronizer_id)
+    }
+
+    /// Returns authoritative topology vetting states across all connected protocol synchronizers
+    /// (empty in non-protocol / mock mode).
+    pub fn protocol_all_vetted_states(&self) -> Vec<ProtocolVettedState> {
+        self.committer
+            .read()
+            .ok()
+            .and_then(|c| c.as_ref().map(|c| c.all_vetted_states()))
+            .unwrap_or_default()
+    }
+
     /// Number of pending topology changes waiting to become effective in the protocol runtime.
     pub fn pending_topology_changes(&self) -> usize {
         self.committer
@@ -974,8 +1325,55 @@ impl ExecutionService {
                 self.v2.set_participant_id(&uid);
             }
         }
+        // [CANTON-NOTE: SEMANTICS] Reconcile Ledger API package vetting state and topology serial
+        // with the backing protocol node's authoritative topology on attach/restart (U-61-R2-F3).
+        crate::v2_packages::sync_v2_packages_from_topology(self, committer.as_ref());
         if let Ok(mut c) = self.committer.write() {
             *c = Some(committer);
         }
+    }
+
+    /// Read-only snapshot of `(local_participant_id, routing_views)` for `POST /_diagnose/routing` (`S-DIAG-004`).
+    ///
+    /// Queries the attached [`ProtocolCommitter`] when available; otherwise synthesizes a single
+    /// synchronizer view from local `V2State` without mutating any ledger or topology state (`INV-2`).
+    pub fn routing_views(&self) -> (String, Vec<ProtocolRoutingView>) {
+        let committer = self.committer.read().ok().and_then(|c| c.clone());
+        let local_uid = committer
+            .as_ref()
+            .and_then(|c| c.participant_id())
+            .unwrap_or_else(|| self.v2_state().participant_id());
+        if let Some(views) = committer.as_ref().and_then(|c| c.routing_views()) {
+            return (local_uid, views);
+        }
+        let state = self.v2_state();
+        let sync_id = state.synchronizer_id();
+        let remote: std::collections::BTreeSet<String> = state
+            .remote_parties
+            .lock()
+            .map(|r| r.clone())
+            .unwrap_or_default();
+        let parties: Vec<String> = state.parties.lock().map(|p| p.clone()).unwrap_or_default();
+        let mut hosting = std::collections::BTreeMap::new();
+        for party in parties {
+            if remote.contains(&party) {
+                hosting.insert(party, (1, vec![("remote".to_string(), 1)]));
+            } else {
+                hosting.insert(party, (1, vec![(local_uid.clone(), 1)]));
+            }
+        }
+        for party in remote {
+            hosting
+                .entry(party)
+                .or_insert_with(|| (1, vec![("remote".to_string(), 1)]));
+        }
+        (
+            local_uid,
+            vec![ProtocolRoutingView {
+                synchronizer_id: sync_id,
+                hosting,
+                pending_serials: std::collections::BTreeMap::new(),
+            }],
+        )
     }
 }

@@ -18,8 +18,8 @@ use crate::commands::exit_code::{exit_with_message, EXIT_MISMATCH, EXIT_PREFLIGH
 use crate::commands::json_http;
 
 use super::cli::{
-    ContractsAction, ContractsCliArgs, ContractsLsArgs, ContractsWatchArgs, StatusFormatArg,
-    TxAction, TxCliArgs, TxDiffArgs, TxLsArgs, TxReplayArgs,
+    ContractsAction, ContractsCliArgs, ContractsLsArgs, ContractsWatchArgs, QueryConnectionArgs,
+    StatusFormatArg, TxAction, TxCliArgs, TxDiffArgs, TxLsArgs, TxReplayArgs,
 };
 use super::creds::{
     ensure_dev_admin_rights, resolve_cli_auth, CliAuthTarget, ExplicitTokenArgs, ResolvedCliAuth,
@@ -146,7 +146,7 @@ fn parse_event_template_id(val: Option<&Json>) -> Option<(String, String)> {
     Some((pkg.to_string(), format!("{module}:{entity}")))
 }
 
-fn canonical_template_string(val: Option<&Json>) -> String {
+pub(crate) fn canonical_template_string(val: Option<&Json>) -> String {
     match parse_event_template_id(val) {
         Some((pkg, local)) => format!("{pkg}:{local}"),
         None => val
@@ -210,12 +210,12 @@ pub fn parse_http_url(raw: &str) -> Result<EndpointTarget, String> {
     })
 }
 
-struct ResolvedQueryEndpoint {
-    target: EndpointTarget,
-    participant: Option<String>,
+pub(crate) struct ResolvedQueryEndpoint {
+    pub(crate) target: EndpointTarget,
+    pub(crate) participant: Option<String>,
 }
 
-fn resolve_query_endpoint(
+pub(crate) fn resolve_query_endpoint(
     url: Option<&str>,
     name: Option<&str>,
     state_dir: Option<&Path>,
@@ -273,7 +273,7 @@ pub(crate) fn resolve_endpoint(
     resolve_query_endpoint(url, name, state_dir, participant).map(|r| r.target)
 }
 
-fn resolve_query_auth(
+pub(crate) fn resolve_query_auth(
     resolved: &ResolvedQueryEndpoint,
     url: Option<&str>,
     name: Option<&str>,
@@ -291,7 +291,7 @@ fn resolve_query_auth(
     })
 }
 
-fn build_event_format(
+pub(crate) fn build_event_format(
     party: &str,
     template: Option<&TemplateFilterSpec>,
     interfaces: &[String],
@@ -345,7 +345,7 @@ fn build_event_format(
     })
 }
 
-fn parse_u64_json(v: Option<&Json>) -> Option<u64> {
+pub(crate) fn parse_u64_json(v: Option<&Json>) -> Option<u64> {
     v.and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse::<u64>().ok()))
 }
 
@@ -369,38 +369,56 @@ fn fetch_ledger_end(ep: &EndpointTarget, token: Option<&str>) -> Result<u64, Str
         .ok_or_else(|| format!("missing `offset` in /v2/state/ledger-end response: {resp}"))
 }
 
+fn validate_query_connection(conn: &QueryConnectionArgs) -> Result<(), String> {
+    if conn.token_env.is_some() && conn.token_file.is_some() {
+        return Err(exit_with_message(
+            EXIT_PREFLIGHT,
+            "cannot combine --token-env with --token-file",
+        ));
+    }
+    Ok(())
+}
+
 /// Dispatches `canton-rs daemon contracts <action>`.
 pub fn cmd_contracts(args: ContractsCliArgs) -> Result<(), String> {
+    validate_query_connection(&args.conn)?;
     match args.action {
-        ContractsAction::Ls(a) => cmd_contracts_ls(a),
-        ContractsAction::Watch(a) => cmd_contracts_watch(a),
+        ContractsAction::Ls(a) => cmd_contracts_ls(&args.conn, a),
+        ContractsAction::Watch(a) => cmd_contracts_watch(&args.conn, a),
     }
 }
 
 /// Dispatches `canton-rs daemon tx <action>`.
 pub fn cmd_tx(args: TxCliArgs) -> Result<(), String> {
     match args.action {
-        TxAction::Ls(a) => cmd_tx_ls(a),
-        TxAction::Replay(a) => cmd_tx_replay(a),
+        TxAction::Ls(a) => {
+            validate_query_connection(&args.conn)?;
+            cmd_tx_ls(&args.conn, a)
+        }
+        TxAction::Replay(a) => {
+            validate_query_connection(&args.conn)?;
+            cmd_tx_replay(&args.conn, a)
+        }
+        TxAction::Explain(a) => super::tx_explain::cmd_tx_explain(&args.conn, a),
         TxAction::Diff(a) => cmd_tx_diff(a),
     }
 }
 
-fn cmd_contracts_ls(args: ContractsLsArgs) -> Result<(), String> {
+fn cmd_contracts_ls(conn: &QueryConnectionArgs, args: ContractsLsArgs) -> Result<(), String> {
     let resolved = resolve_query_endpoint(
-        args.url.as_deref(),
-        args.name.as_deref(),
-        args.state_dir.as_deref(),
-        args.participant.as_deref(),
+        conn.url.as_deref(),
+        conn.name.as_deref(),
+        conn.state_dir.as_deref(),
+        conn.participant.as_deref(),
     )?;
     let auth = resolve_query_auth(
         &resolved,
-        args.url.as_deref(),
-        args.name.as_deref(),
-        args.state_dir.as_deref(),
+        conn.url.as_deref(),
+        conn.name.as_deref(),
+        conn.state_dir.as_deref(),
         ExplicitTokenArgs {
-            token_env: args.token_env.as_deref(),
-            token_file: args.token_file.as_deref(),
+            token_env: conn.token_env.as_deref(),
+            token_file: conn.token_file.as_deref(),
         },
     )?;
     let token = auth.as_ref().map(|a| a.token.as_str());
@@ -512,21 +530,21 @@ fn cmd_contracts_ls(args: ContractsLsArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_contracts_watch(args: ContractsWatchArgs) -> Result<(), String> {
+fn cmd_contracts_watch(conn: &QueryConnectionArgs, args: ContractsWatchArgs) -> Result<(), String> {
     let resolved = resolve_query_endpoint(
-        args.url.as_deref(),
-        args.name.as_deref(),
-        args.state_dir.as_deref(),
-        args.participant.as_deref(),
+        conn.url.as_deref(),
+        conn.name.as_deref(),
+        conn.state_dir.as_deref(),
+        conn.participant.as_deref(),
     )?;
     let auth = resolve_query_auth(
         &resolved,
-        args.url.as_deref(),
-        args.name.as_deref(),
-        args.state_dir.as_deref(),
+        conn.url.as_deref(),
+        conn.name.as_deref(),
+        conn.state_dir.as_deref(),
         ExplicitTokenArgs {
-            token_env: args.token_env.as_deref(),
-            token_file: args.token_file.as_deref(),
+            token_env: conn.token_env.as_deref(),
+            token_file: conn.token_file.as_deref(),
         },
     )?;
     let token = auth.as_ref().map(|a| a.token.as_str());
@@ -620,13 +638,13 @@ enum WsFrame {
     Close,
 }
 
-struct WsClient {
+pub(crate) struct WsClient {
     stream: TcpStream,
     buf: Vec<u8>,
 }
 
 impl WsClient {
-    async fn connect(
+    pub(crate) async fn connect(
         host: &str,
         port: u16,
         path: &str,
@@ -782,7 +800,7 @@ impl WsClient {
         Ok(Some(frame))
     }
 
-    async fn read_message(&mut self) -> io::Result<Option<Vec<u8>>> {
+    pub(crate) async fn read_message(&mut self) -> io::Result<Option<Vec<u8>>> {
         let mut acc = Vec::new();
         let mut in_fragment = false;
         loop {
@@ -821,7 +839,11 @@ impl WsClient {
         }
     }
 
-    async fn write_masked_frame(&mut self, first_byte: u8, payload: &[u8]) -> io::Result<()> {
+    pub(crate) async fn write_masked_frame(
+        &mut self,
+        first_byte: u8,
+        payload: &[u8],
+    ) -> io::Result<()> {
         let mut out = Vec::with_capacity(payload.len() + 14);
         out.push(first_byte);
         if payload.len() < 126 {
@@ -842,7 +864,7 @@ impl WsClient {
         self.stream.flush().await
     }
 
-    async fn close_and_drain(mut self) {
+    pub(crate) async fn close_and_drain(mut self) {
         let mut close_payload = Vec::with_capacity(5);
         close_payload.extend_from_slice(&1000u16.to_be_bytes());
         close_payload.extend_from_slice(b"bye");
@@ -855,6 +877,10 @@ impl WsClient {
             }
         })
         .await;
+        let _ = self.stream.shutdown().await;
+    }
+
+    pub(crate) async fn shutdown_stream(&mut self) {
         let _ = self.stream.shutdown().await;
     }
 }
@@ -1028,21 +1054,21 @@ fn event_inner_and_kind(ev: &Json) -> Option<(&'static str, &Json)> {
     }
 }
 
-fn cmd_tx_ls(args: TxLsArgs) -> Result<(), String> {
+fn cmd_tx_ls(conn: &QueryConnectionArgs, args: TxLsArgs) -> Result<(), String> {
     let resolved = resolve_query_endpoint(
-        args.url.as_deref(),
-        args.name.as_deref(),
-        args.state_dir.as_deref(),
-        args.participant.as_deref(),
+        conn.url.as_deref(),
+        conn.name.as_deref(),
+        conn.state_dir.as_deref(),
+        conn.participant.as_deref(),
     )?;
     let auth = resolve_query_auth(
         &resolved,
-        args.url.as_deref(),
-        args.name.as_deref(),
-        args.state_dir.as_deref(),
+        conn.url.as_deref(),
+        conn.name.as_deref(),
+        conn.state_dir.as_deref(),
         ExplicitTokenArgs {
-            token_env: args.token_env.as_deref(),
-            token_file: args.token_file.as_deref(),
+            token_env: conn.token_env.as_deref(),
+            token_file: conn.token_file.as_deref(),
         },
     )?;
     let token = auth.as_ref().map(|a| a.token.as_str());
@@ -1208,21 +1234,21 @@ fn render_replay_tree(events: &[Json]) {
     }
 }
 
-fn cmd_tx_replay(args: TxReplayArgs) -> Result<(), String> {
+fn cmd_tx_replay(conn: &QueryConnectionArgs, args: TxReplayArgs) -> Result<(), String> {
     let resolved = resolve_query_endpoint(
-        args.url.as_deref(),
-        args.name.as_deref(),
-        args.state_dir.as_deref(),
-        args.participant.as_deref(),
+        conn.url.as_deref(),
+        conn.name.as_deref(),
+        conn.state_dir.as_deref(),
+        conn.participant.as_deref(),
     )?;
     let auth = resolve_query_auth(
         &resolved,
-        args.url.as_deref(),
-        args.name.as_deref(),
-        args.state_dir.as_deref(),
+        conn.url.as_deref(),
+        conn.name.as_deref(),
+        conn.state_dir.as_deref(),
         ExplicitTokenArgs {
-            token_env: args.token_env.as_deref(),
-            token_file: args.token_file.as_deref(),
+            token_env: conn.token_env.as_deref(),
+            token_file: conn.token_file.as_deref(),
         },
     )?;
     let token = auth.as_ref().map(|a| a.token.as_str());

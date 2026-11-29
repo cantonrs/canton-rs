@@ -2,7 +2,8 @@
 
 use std::sync::Mutex;
 
-use lf_eval::typed_json::format_timestamp_micros;
+use lf_eval::scan_state::parse_micros;
+use lf_eval::typed_json::{format_timestamp_micros, format_timestamp_trimmed};
 use serde_json::{json, Value as Json};
 
 use crate::scan_api::Response;
@@ -327,14 +328,18 @@ fn dispatch_app_route(
                 .as_str()
                 .or_else(|| json["receiver"].as_str())
                 .ok_or_else(|| SpliceAppError::BadRequest("missing 'receiver_party_id'".into()))?;
-            let provider = json["provider_party_id"].as_str();
-            let expires_in = json["expires_in_micros"]
-                .as_i64()
-                .unwrap_or(30 * 24 * 3600 * 1_000_000);
+            let provider = json["provider_party_id"]
+                .as_str()
+                .or_else(|| json["provider"].as_str());
+            let expires_in = parse_preapproval_expires_in_micros(&json, rt.now_micros())?;
+            let expires_at_micros = rt.now_micros().saturating_add(expires_in);
             let cid = rt.create_transfer_preapproval(receiver, provider, expires_in)?;
             Ok(json_response(
                 200,
-                &json!({ "transfer_preapproval_contract_id": cid }),
+                &json!({
+                    "transfer_preapproval_contract_id": cid,
+                    "expires_at": format_timestamp_trimmed(expires_at_micros),
+                }),
             ))
         }
         ("GET", "/v0/admin/transfer-preapprovals") => {
@@ -465,7 +470,10 @@ fn dispatch_parameterized_route(
         match method {
             "GET" => return Ok(json_response(200, &rt.lookup_transfer_preapproval(&party)?)),
             "DELETE" => {
-                rt.cancel_transfer_preapproval(&party, None)?;
+                let json = parse_body()?;
+                let actor = query_param(query, "actor")
+                    .or_else(|| json["actor"].as_str().map(String::from));
+                rt.cancel_transfer_preapproval(&party, actor.as_deref())?;
                 return Ok(json_response(200, &json!({})));
             }
             _ => {}
@@ -553,6 +561,45 @@ fn is_scan_route(route: &str) -> bool {
             | "/v2/state/acs"
     ) || route.starts_with("/v2/updates/")
         || route.starts_with("/v0/events/")
+        || route.starts_with("/v0/transfer-preapprovals/by-party/")
+}
+
+fn parse_preapproval_expires_in_micros(
+    json: &Json,
+    now_micros: i64,
+) -> Result<i64, SpliceAppError> {
+    if let Some(v) = json.get("expires_in_micros") {
+        let us = v.as_i64().ok_or_else(|| {
+            SpliceAppError::BadRequest("'expires_in_micros' must be an integer".into())
+        })?;
+        return Ok(us);
+    }
+    if let Some(v) = json
+        .get("expires_in_secs")
+        .or_else(|| json.get("expires_secs"))
+    {
+        let secs = v.as_i64().ok_or_else(|| {
+            SpliceAppError::BadRequest("'expires_in_secs' must be an integer".into())
+        })?;
+        return secs.checked_mul(1_000_000).ok_or_else(|| {
+            SpliceAppError::BadRequest("'expires_in_secs' overflows microseconds".into())
+        });
+    }
+    if let Some(v) = json.get("expires_at") {
+        let target_micros = if let Some(s) = v.as_str() {
+            parse_micros(s).map_err(|e| {
+                SpliceAppError::BadRequest(format!("invalid 'expires_at' timestamp: {e}"))
+            })?
+        } else if let Some(us) = v.as_i64() {
+            us
+        } else {
+            return Err(SpliceAppError::BadRequest(
+                "'expires_at' must be an RFC3339 string or integer microseconds".into(),
+            ));
+        };
+        return Ok(target_micros.saturating_sub(now_micros));
+    }
+    Ok(30 * 24 * 3600 * 1_000_000)
 }
 
 pub(super) fn json_response(status: u16, body: &Json) -> Response {

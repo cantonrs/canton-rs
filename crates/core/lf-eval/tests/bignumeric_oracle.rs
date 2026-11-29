@@ -90,7 +90,7 @@ fn u10_bignumeric_arithmetic_error_is_catchable_in_engine() {
     let div_res = engine
         .exercise_as(&["alice"], &cid1, "TryDivZero", &Value::Unit)
         .expect("TryDivZero should catch ArithmeticError");
-    match div_res {
+    match &div_res {
         Value::Text(msg) => assert!(
             msg.starts_with("caught:") && !msg.trim().is_empty(),
             "unexpected caught ArithmeticError message: {msg:?}"
@@ -113,7 +113,7 @@ fn u10_bignumeric_arithmetic_error_is_catchable_in_engine() {
     let ovf_res = engine
         .exercise_as(&["alice"], &cid2, "TryOverflow", &Value::Unit)
         .expect("TryOverflow should catch ArithmeticError");
-    match ovf_res {
+    match &ovf_res {
         Value::Text(msg) => assert!(
             msg.starts_with("caught:") && !msg.trim().is_empty(),
             "unexpected caught overflow ArithmeticError message: {msg:?}"

@@ -596,8 +596,9 @@ impl SpliceAppRuntime {
         if let Err(e) = self.sync_ledger() {
             return e.to_response();
         }
+        let now_micros = self.now_micros;
         match self.ensure_cached_scan() {
-            Ok(history) => history.handle(method, path, body),
+            Ok(history) => history.handle_at(method, path, body, now_micros),
             Err(e) => Response {
                 status: 500,
                 content_type: "application/json",

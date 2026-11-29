@@ -901,10 +901,15 @@ impl TopologyStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for signed in transactions {
             if let Some(journal) = self.journal.get() {
-                journal.write(&format!(
+                if let Err(err) = journal.write(&format!(
                     "A {sequenced} {}",
                     crate::persistence::hex(&prost::Message::encode_to_vec(signed))
-                ));
+                )) {
+                    crate::diag::diag_eprintln!(
+                        "JOURNAL write failed for topology append at {sequenced}: {err}"
+                    );
+                    break;
+                }
             }
             inner.tracker.apply(&tw::stored_form(signed));
             inner.push(signed.clone(), sequenced);
@@ -920,10 +925,15 @@ impl TopologyStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(journal) = self.journal.get() {
-            journal.write(&format!(
+            if let Err(err) = journal.write(&format!(
                 "B {sequenced} {}",
                 crate::persistence::hex(content)
-            ));
+            )) {
+                crate::diag::diag_eprintln!(
+                    "JOURNAL write failed for topology broadcast at {sequenced}: {err}"
+                );
+                return None;
+            }
         }
         // one broadcast is one batch: its mapping checks read the state before it
         inner.tracker.begin_batch();

@@ -98,14 +98,43 @@ pub struct InterfaceInspection {
 
 /// Loads a `.dar` archive while enforcing `R-A1` (`id(pkg) == sha256(payload(pkg))` -> `exit = 3` on mismatch).
 pub fn load_dar_verified(path: &Path) -> Result<LoadedDar, String> {
-    lf_archive::load_dar_file_allow_dev(path).map_err(|e| match e {
+    let bytes = std::fs::read(path).map_err(|e| {
+        exit_with_message(
+            EXIT_PREFLIGHT,
+            format!("Error reading DAR from {}: {e}", path.display()),
+        )
+    })?;
+    load_dar_verified_bytes(&bytes, &path.display().to_string())
+}
+
+/// Parses and verifies a `.dar` archive from an already-read in-memory byte slice, enforcing
+/// `R-A1` (`id(pkg) == sha256(payload(pkg))` -> `exit = 3` on mismatch) without re-opening the
+/// file on disk (`RT-008` zero-TOCTOU invariant).
+pub fn load_dar_verified_bytes(bytes: &[u8], label: &str) -> Result<LoadedDar, String> {
+    lf_archive::parse_loaded_dar_allow_dev(std::io::Cursor::new(bytes)).map_err(|e| match e {
         DarError::Decode(DecodeError::PackageIdMismatch { .. }) => exit_with_message(
             EXIT_MISMATCH,
-            format!("DAR package id hash mismatch in {}: {e}", path.display()),
+            format!("DAR package id hash mismatch in {label}: {e}"),
+        ),
+        DarError::Decode(DecodeError::UnsupportedMajorVersion(ref major)) => exit_with_message(
+            EXIT_PREFLIGHT,
+            format!(
+                "incompatible Daml-LF version in {label}: got Daml-LF {major}.x, but canton-rs (Canton 3.7.2) supports Daml-LF 2.1–2.4 (rebuild or use a Canton 3 / Daml-LF 2 DAR)"
+            ),
+        ),
+        DarError::Decode(DecodeError::UnsupportedMinorVersion(ref minor)) => exit_with_message(
+            EXIT_PREFLIGHT,
+            format!(
+                "incompatible Daml-LF version in {label}: got Daml-LF 2.{minor}, but canton-rs (Canton 3.7.2) supports Daml-LF 2.1–2.4 (plus 2.dev)"
+            ),
+        ),
+        DarError::Decode(DecodeError::UnsupportedFeature(ref detail)) => exit_with_message(
+            EXIT_PREFLIGHT,
+            format!("incompatible Daml-LF feature in {label}: {detail}"),
         ),
         other => exit_with_message(
             EXIT_PREFLIGHT,
-            format!("Error reading DAR from {}: {other}", path.display()),
+            format!("Error reading DAR from {label}: {other}"),
         ),
     })
 }

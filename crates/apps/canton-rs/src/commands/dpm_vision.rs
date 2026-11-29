@@ -81,7 +81,7 @@ pub struct AuditPackVerifyArgs {
 
     /// Expected signer Ed25519 public key (64 hex chars). Without it only integrity is checked: the
     /// signature is verified under the key the capsule itself carries.
-    #[arg(long)]
+    #[arg(long = "expected-signer-hex", alias = "expected-signer-key-hex")]
     pub expected_signer_key_hex: Option<String>,
 
     /// Emit machine-readable JSON summary.
@@ -247,7 +247,7 @@ pub fn execute_audit_pack(args: AuditPackArgs) -> Result<(), String> {
                 let verdict = match summary.signer {
                     SignerCheck::PinnedKey => "VERIFIED (signed by the expected key)",
                     SignerCheck::EmbeddedKeyOnly => {
-                        "INTEGRITY ONLY (signature checked against the key inside the capsule; signer identity NOT verified, pass --expected-signer-key-hex)"
+                        "INTEGRITY ONLY (signature checked against the key inside the capsule; signer identity NOT verified, pass --expected-signer-hex)"
                     }
                 };
                 println!("Audit Capsule Verification:      {verdict}");

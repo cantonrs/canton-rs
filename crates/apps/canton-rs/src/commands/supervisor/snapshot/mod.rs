@@ -23,6 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use canton_participant::pgconn::{connect as pg_connect, PgTarget};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use super::cli::{
@@ -238,11 +239,107 @@ pub fn ensure_pg_schema_exists(base_pg_url: &str, schema: &str) -> Result<(), St
         .map_err(|_| "PostgreSQL schema setup worker panicked".to_string())?
 }
 
-/// Atomically writes `bytes` to `path` with mode `0600` (`0700` parent directory).
+/// Separates any plaintext password from a PostgreSQL URI (`postgres://user:pass@host/db` or
+/// `?password=...`) so `pg_dump`/`psql` receive credentials via `PGPASSWORD` env instead of
+/// child process `argv` (`RT-017`).
+pub fn split_pg_url_password(pg_url: &str) -> (String, Option<String>) {
+    let clean = strip_pg_schema_param(pg_url);
+    let Some(scheme_pos) = clean.find("://") else {
+        return (clean, None);
+    };
+    let scheme_end = scheme_pos + 3;
+    let scheme_prefix = &clean[..scheme_end];
+    let rest = &clean[scheme_end..];
+    let (before_query, query_opt) = match rest.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (rest, None),
+    };
+    let (authority, path_tail) = match before_query.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (before_query, None),
+    };
+    let mut extracted_pw: Option<String> = None;
+    let new_authority = match authority.rsplit_once('@') {
+        Some((userinfo, hostport)) => match userinfo.split_once(':') {
+            Some((user, secret)) => {
+                extracted_pw = Some(percent_decode_pg_secret(secret));
+                format!("{user}@{hostport}")
+            }
+            None => authority.to_string(),
+        },
+        None => authority.to_string(),
+    };
+    let mut kept_query: Vec<&str> = Vec::new();
+    if let Some(q) = query_opt {
+        for part in q.split('&') {
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = part.split_once('=') {
+                if k.eq_ignore_ascii_case("password") {
+                    if extracted_pw.is_none() {
+                        extracted_pw = Some(percent_decode_pg_secret(v));
+                    }
+                    continue;
+                }
+            }
+            kept_query.push(part);
+        }
+    }
+    let mut rebuilt = format!("{scheme_prefix}{new_authority}");
+    if let Some(p) = path_tail {
+        rebuilt.push('/');
+        rebuilt.push_str(p);
+    }
+    if !kept_query.is_empty() {
+        rebuilt.push('?');
+        rebuilt.push_str(&kept_query.join("&"));
+    }
+    (rebuilt, extracted_pw)
+}
+
+fn percent_decode_pg_secret(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Atomically writes `bytes` to `path` with mode `0600` (`0700` parent directory), refusing
+/// symlinks and opening the temp file with a CSPRNG suffix + `O_CREAT | O_EXCL` (`RT-017`).
 pub fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("missing parent directory for {}", path.display()))?;
+    if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "refusing to write inside symlink directory {}",
+            parent.display()
+        ));
+    }
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("refusing to overwrite symlink {}", path.display()));
+    }
     if !parent.exists() {
         let mut builder = DirBuilder::new();
         builder.recursive(true);
@@ -253,17 +350,24 @@ pub fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-    let tmp = parent.join(format!(".{fname}.tmp.{}", std::process::id()));
+    let mut nonce = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let tmp = parent.join(format!(
+        ".{fname}.tmp.{}.{}",
+        std::process::id(),
+        hex::encode(nonce)
+    ));
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     opts.mode(0o600);
     let mut f = opts
         .open(&tmp)
         .map_err(|e| format!("open {}: {e}", tmp.display()))?;
-    f.write_all(bytes)
-        .and_then(|_| f.sync_all())
-        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()));
+    }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("rename {} -> {}: {e}", tmp.display(), path.display())
@@ -284,8 +388,10 @@ pub fn save_startup_recipe(
         .unwrap_or_else(|_| PathBuf::from("."));
 
     let (mode, manifest_file, canton_conf_file) = if let Some(ref f) = args.file {
-        let bytes = fs::read(f).map_err(|e| format!("read manifest {}: {e}", f.display()))?;
-        atomic_write_0600(&state_dir.join("manifest.yaml"), &bytes)?;
+        let raw =
+            fs::read_to_string(f).map_err(|e| format!("read manifest {}: {e}", f.display()))?;
+        let rewritten = super::manifest::resolve_manifest_dars_for_state_dir(&raw, f);
+        atomic_write_0600(&state_dir.join("manifest.yaml"), rewritten.as_bytes())?;
         let dotenv_path = f.parent().map(|p| p.join(".env"));
         if let Some(envp) = dotenv_path.filter(|p| p.is_file()) {
             if let Ok(eb) = fs::read(envp) {
@@ -314,9 +420,10 @@ pub fn save_startup_recipe(
         )
     } else {
         let default_yaml = Path::new("canton-daemon.yaml");
-        let bytes = fs::read(default_yaml)
+        let raw = fs::read_to_string(default_yaml)
             .map_err(|e| format!("read manifest {}: {e}", default_yaml.display()))?;
-        atomic_write_0600(&state_dir.join("manifest.yaml"), &bytes)?;
+        let rewritten = super::manifest::resolve_manifest_dars_for_state_dir(&raw, default_yaml);
+        atomic_write_0600(&state_dir.join("manifest.yaml"), rewritten.as_bytes())?;
         ("mode_a".to_string(), "manifest.yaml".to_string(), None)
     };
 
@@ -357,6 +464,15 @@ pub fn save_startup_recipe(
         });
     }
 
+    let resolved_cli_dar = args.dar.as_ref().map(|p| {
+        let abs = if p.is_absolute() {
+            p.clone()
+        } else {
+            launch_cwd.join(p)
+        };
+        fs::canonicalize(&abs).unwrap_or(abs)
+    });
+
     let recipe = DaemonRecipe {
         schema: "canton-rs.daemon-recipe/1".to_string(),
         mode,
@@ -373,7 +489,7 @@ pub fn save_startup_recipe(
         metrics_bind: args.metrics_bind.clone(),
         profile: args.profile.clone(),
         group: args.group.clone(),
-        dar: args.dar.clone(),
+        dar: resolved_cli_dar,
         xray: args.xray,
         no_restart: args.no_restart,
         strict_config: args.strict_config,
@@ -456,8 +572,12 @@ fn relaunch_from_recipe(
     if recipe.state_in_files {
         cmd.arg("--state-in-files");
     }
+    // [CANTON-NOTE: INVARIANT] RT-017: pass PostgreSQL URL via `CANTON_RS_DAEMON_PG_URL` env
+    // instead of `--pg-url` child `argv` so passwords are never visible in `ps`/`/proc/*/cmdline`.
     if let Some(url) = pg_url {
-        cmd.args(["--pg-url", url]);
+        cmd.env("CANTON_RS_DAEMON_PG_URL", url);
+    } else {
+        cmd.env_remove("CANTON_RS_DAEMON_PG_URL");
     }
     if let Some(mp) = recipe.metrics_port {
         cmd.args(["--metrics-port", &mp.to_string()]);
@@ -472,7 +592,12 @@ fn relaunch_from_recipe(
         cmd.args(["--group", &recipe.group.join(",")]);
     }
     if let Some(dar) = &recipe.dar {
-        cmd.args(["--dar"]).arg(dar);
+        let resolved_dar = if dar.is_relative() && state_dir.join(dar).is_file() {
+            state_dir.join(dar)
+        } else {
+            dar.clone()
+        };
+        cmd.args(["--dar"]).arg(resolved_dar);
     }
     if recipe.xray {
         cmd.arg("--xray");

@@ -320,6 +320,18 @@ impl PackageSignature {
         Ok(out)
     }
 
+    /// The signature of every package of a [`crate::SharedLoadedDar`], by package id (M-008).
+    pub fn of_shared_dar(
+        dar: &crate::SharedLoadedDar,
+    ) -> Result<BTreeMap<String, PackageSignature>, TypeError> {
+        let mut out = BTreeMap::new();
+        for (id, package) in &dar.packages {
+            let lf = dar.package_versions.get(id).map_or("2.1", String::as_str);
+            out.insert(id.clone(), Self::from_package(id, package, lf)?);
+        }
+        Ok(out)
+    }
+
     pub fn meta(&self) -> PackageMeta {
         PackageMeta {
             name: self.name.clone(),

@@ -95,6 +95,11 @@ impl CekMachine {
         }
     }
 
+    /// Number of CEK steps executed by this machine widened to `u64` (`S-SIM-003`).
+    pub const fn steps_taken(&self) -> u64 {
+        self.steps_taken as u64
+    }
+
     /// Emits a host need and generates a fresh one-shot resume token (AT-L04).
     pub fn request_need(&mut self, need: Need) -> ExecutionStatus {
         let token = NEXT_TOKEN.fetch_add(1, Ordering::SeqCst);

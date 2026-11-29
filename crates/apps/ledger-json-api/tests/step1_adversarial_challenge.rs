@@ -1,8 +1,9 @@
 //! Step 1 Empirical Adversarial Challenge Test Suite
 //!
 //! Validates Step 1 G3 residual:
-//! "로드된 DAR 요청이 service.rs의 'Transfer' / 'SplitTransfer' 팔에 도달하지 않게 잠금.
-//!  그 팔에 떨어지지 않는 테스트. 미로드 DAR 폴백을 남기면 그 사실만 테스트로 고정."
+//! "Lock loaded DAR requests so they never reach the legacy 'Transfer' / 'SplitTransfer' arms
+//!  in service.rs. Verify they do not fall through to those arms; if an unloaded DAR fallback
+//!  remains, pin that behavior explicitly in tests."
 //!
 //! Adversarial challenge vectors tested:
 //! 1. Non-existent contract ID rejection (404 ContractNotActive, never reaches legacy SingleContractLedger)

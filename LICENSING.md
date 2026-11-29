@@ -6,7 +6,7 @@ This repository is licensed as a whole under the Apache License, Version 2.0 ([`
 
 1. **Single repository-wide license (`Apache-2.0`)**: All Rust crates, scripts, documentation, and test fixtures in this repository are licensed under the Apache License, Version 2.0. Every workspace crate declares `license = "Apache-2.0"` in its `Cargo.toml`.
 2. **Apache-2.0 Section 4 compliance**: Distributions must retain a copy of [`LICENSE-APACHE`](LICENSE-APACHE), [`NOTICE`](NOTICE), and all copyright, patent, trademark, and attribution notices, and mark modified files where applicable.
-3. **Upstream attribution**: Files copied or derived from Digital Asset's Apache-2.0 repositories (Canton, Daml, Splice) carry explicit provenance records in the table below, in `doc/traceability/scala-rust-map.md`, and in source comments.
+3. **Upstream attribution**: Files copied or derived from Digital Asset's Apache-2.0 repositories (Canton, Daml, Splice) carry explicit provenance records in the table below, in `doc/porting/canton-3.7.2/traceability/scala-rust-map.md`, and in source comments.
 4. **Third-party crates & trademarks**: External crate dependencies and bundled third-party artifacts retain their respective licenses. Trademarks (including Canton and Daml) are not granted by this license.
 
 ## Separately Sourced Paths

@@ -78,26 +78,52 @@ fn a_value_that_does_not_fit_its_type_is_refused() {
         .template(world.main_package_id(), "AssetHolding:AssetHolding")
         .unwrap();
     // a field missing
-    let Value::Record { tycon, mut fields } = sample(1) else {
+    let mut s = sample(1);
+    let Value::Record { tycon, fields } = &mut s else {
         unreachable!()
     };
     fields.pop();
-    assert!(forms(&types, &ty, &Value::Record { tycon, fields })
-        .unwrap_err()
-        .contains("fields"));
+    assert!(forms(
+        &types,
+        &ty,
+        &Value::Record {
+            tycon: tycon.clone(),
+            fields: std::mem::take(fields),
+        }
+    )
+    .unwrap_err()
+    .contains("fields"));
     // a text where a party is declared
-    let Value::Record { tycon, mut fields } = sample(1) else {
+    let mut s = sample(1);
+    let Value::Record { tycon, fields } = &mut s else {
         unreachable!()
     };
     fields[0].1 = Value::Text("x".into());
-    assert!(forms(&types, &ty, &Value::Record { tycon, fields }).is_err());
+    assert!(forms(
+        &types,
+        &ty,
+        &Value::Record {
+            tycon: tycon.clone(),
+            fields: std::mem::take(fields),
+        }
+    )
+    .is_err());
     // a numeric whose digits would be lost at the declared scale is not rounded
-    let Value::Record { tycon, mut fields } = sample(1) else {
+    let mut s = sample(1);
+    let Value::Record { tycon, fields } = &mut s else {
         unreachable!()
     };
     fields[4].1 = Value::Numeric {
         coeff: 1,
         scale: 12,
     };
-    assert!(forms(&types, &ty, &Value::Record { tycon, fields }).is_err());
+    assert!(forms(
+        &types,
+        &ty,
+        &Value::Record {
+            tycon: tycon.clone(),
+            fields: std::mem::take(fields),
+        }
+    )
+    .is_err());
 }

@@ -1,6 +1,7 @@
 //! G5 5.6d-2 (S-NET-009): the contract id derivation of Rust (contract salt, LF contract hash, Unicum, suffix, authentication
 //! data) equals the one of the node's Scala classes. Run through `scripts/verify-merkle-views.sh`.
 #![cfg(feature = "sequencer-tests")]
+#![allow(clippy::unwrap_used, reason = "integration test")]
 use canton_participant::contract_id::{
     contract_id, contract_id_suffix, contract_salt, derive_contract_discriminator,
     derive_node_seed, derive_transaction_seed, lf_contract_hash, unicum, HashValue, SaltInputs,

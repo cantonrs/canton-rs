@@ -18,6 +18,19 @@ impl Consensus {
     /// A request the sequencer of this node was sent (`BftBlockOrderer.send`: the tag `send`, the message id, the signed submission as payload): it waits to be made
     /// into a batch. Returns false when the mempool is full and the request is refused (`MempoolModule`, `RequestRejected.QueueFull`).
     pub fn order_request(&self, tag: &str, message_id: &str, payload: Vec<u8>) -> bool {
+        // [CANTON-NOTE: DEFENSIVE] Apply backpressure before accepting new mempool items when the
+        // consensus node's `pending_proofs` queue is full during a quorum stall (`RT-030`).
+        if let Ok(guard) = self.node.try_lock() {
+            if let Some(node) = guard.as_ref() {
+                if node.pending_proofs_len() >= canton_bft_orderer::node::MAX_PENDING_PROOFS {
+                    crate::diag::diag_eprintln!(
+                        "MEMPOOL consensus proof queue full ({}): request {message_id} refused",
+                        canton_bft_orderer::node::MAX_PENDING_PROOFS
+                    );
+                    return false;
+                }
+            }
+        }
         let mut mempool = lock_or_recover(&self.mempool, "mempool");
         if mempool.len() >= MAX_MEMPOOL_QUEUE_SIZE {
             crate::diag::diag_eprintln!(
@@ -217,7 +230,14 @@ impl Consensus {
             proof
         };
         if let Some(n) = lock_critical(&self.node, "node")?.as_mut() {
-            n.queue_proof(proof);
+            if let Err(full) = n.queue_proof(proof) {
+                crate::diag::diag_eprintln!(
+                    "AVAILABILITY consensus proof queue full ({}/{}): backpressure active",
+                    full.queued,
+                    full.limit
+                );
+                return Ok(());
+            }
             crate::diag::diag_eprintln!(
                 "AVAILABILITY a batch is available: its proof waits for this node's next block"
             );

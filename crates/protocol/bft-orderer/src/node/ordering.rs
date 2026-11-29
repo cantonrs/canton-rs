@@ -70,7 +70,7 @@ impl ConsensusNode {
     ) {
         // both parts have to be there (an empty block carries an empty one): the nodes refuse the message otherwise
         if pp.block.is_none() || pp.bft_time_canonical_commit_set.is_none() {
-            self.events.push(Event::Dropped(
+            self.push_event(Event::Dropped(
                 "a pre-prepare without its block or commit set".into(),
             ));
             return;
@@ -88,14 +88,14 @@ impl ConsensusNode {
             .map(|b| b.proofs.clone())
             .unwrap_or_default();
         if let Err(why) = self.check_proofs(&proofs) {
-            self.events.push(Event::Dropped(format!(
+            self.push_event(Event::Dropped(format!(
                 "a pre-prepare for block {block} with proofs that do not hold: {why}"
             )));
             return;
         }
         let empty = proofs.is_empty();
         if std::env::var_os("BFT_NODE_DUMP").is_some() {
-            self.events.push(Event::Dropped(format!(
+            self.push_event(Event::Dropped(format!(
                 "DUMP pre-prepare block {block} evidence {} hash {}",
                 hex_of(&signed.message),
                 hex_of(&hash)
@@ -223,7 +223,7 @@ impl ConsensusNode {
                 self.punished.insert(leader.to_string());
             }
         }
-        self.events.push(Event::BlockOrdered {
+        self.push_event(Event::BlockOrdered {
             epoch,
             block,
             empty,
@@ -276,7 +276,7 @@ impl ConsensusNode {
             self.next_output_block += 1;
             let is_last_in_epoch =
                 block == self.epoch.info.start_block_number + self.epoch.info.length - 1;
-            self.events.push(Event::BlockOutput {
+            self.push_event(Event::BlockOutput {
                 epoch: self.epoch.info.number,
                 block,
                 bft_time_micros: time,
@@ -367,7 +367,7 @@ impl ConsensusNode {
         self.reset_segments(now_ms);
         self.next_slot_index = 0;
         self.propose_not_before_ms = now_ms + EMPTY_BLOCK_CREATION_MILLIS;
-        self.events.push(Event::EpochStarted {
+        self.push_event(Event::EpochStarted {
             epoch: info.number,
             start_block: info.start_block_number,
         });
@@ -431,7 +431,15 @@ impl ConsensusNode {
                     Vec::new()
                 } else {
                     let take = self.pending_proofs.len().min(MAX_PROOFS_PER_PROPOSAL);
-                    self.pending_proofs.drain(..take).collect()
+                    let drained: Vec<_> = self.pending_proofs.drain(..take).collect();
+                    if self.pending_proofs.capacity() > 256
+                        && self.pending_proofs.len().saturating_mul(4)
+                            < self.pending_proofs.capacity()
+                    {
+                        self.pending_proofs
+                            .shrink_to(self.pending_proofs.len().max(64));
+                    }
+                    drained
                 },
             },
             bft::CanonicalCommitSet {

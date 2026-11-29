@@ -1793,7 +1793,13 @@ fn an_unassignment_whose_submitter_is_not_a_stakeholder_is_rejected() {
 #[test]
 fn an_unassignment_for_a_party_the_submitting_participant_does_not_host_is_rejected() {
     let b = build(ParticipantIdentity::generate("unassign-host"));
-    let mut rt = holding_here(following(&b, &[]), &b);
+    // Host `erin` on another active participant (not `b.me`) so `RecipientsValidator` (`check_stakeholders_hosted`, FO-F5)
+    // passes and `ReassignmentValidation.checkSubmitter` rejects because `b.me` does not host `erin`.
+    let other = ParticipantIdentity::generate("unassign-other-host");
+    let erin_on_other =
+        b.me.party_hosting_at_serial("erin", &[(&other.uid(), 1)], 1);
+    let other_vetted = other.vetting_transaction(std::slice::from_ref(&b.stored.package_id));
+    let mut rt = holding_here(following(&b, &[erin_on_other, other_vetted]), &b);
     let step = rt
         .step(&delivery(unassignment_of(&b, &b.erin), REQUEST))
         .unwrap();
@@ -3817,8 +3823,9 @@ fn fail_closed_a1_empty_reassigning_participants_abstains() {
     );
 }
 
-/// Fail-closed audit A6: a reassignment whose submitter is hosted on the synchronizer, but another stakeholder has no active
-/// hosts in topology, must be rejected (`StakeholderNotHosted`) rather than silently skipped.
+/// Fail-closed audit A6 (FO-F5): a reassignment whose submitter is hosted on the synchronizer, but another stakeholder has no
+/// active hosts in topology, must be rejected as `Outcome::Malformed` (`LOCAL_VERDICT_MALFORMED_PAYLOAD: WrongRecipients`,
+/// empty `confirming_parties`) for BOTH reassigning and non-reassigning participants (`RecipientsValidator.computeInactivePartyPositions`).
 #[test]
 fn fail_closed_a6_unhosted_non_submitter_stakeholder_on_reassignment_is_rejected() {
     use canton_participant::contract_id::HashValue;
@@ -3871,22 +3878,39 @@ fn fail_closed_a6_unhosted_non_submitter_stakeholder_on_reassignment_is_rejected
         &mut Counter(91),
     )
     .expect("build create with ghost observer");
-    let (envelopes, _) = unassignment_built(&b, SYNC, &b.erin, &[&b.me.uid()], &created.instance);
-    let mut rt = following(&b, &[erin_hosted(&b, 1), sample_vetted(&b)]);
-    rt.ledger
-        .import(&created.contract_id_hex, "AssetHolding:AssetHolding")
-        .unwrap();
-    let step = rt.step(&delivery(envelopes, REQUEST)).unwrap();
-    assert!(
-        rejected_with(&step, "StakeholderNotHosted"),
-        "expected StakeholderNotHosted rejection, got {:?} {:?}",
-        outcome(&step),
-        step.notes
-    );
+
+    // Test BOTH reassigning (self in reassigning_participant_uids) AND non-reassigning (empty list) participants!
+    let me_uid = b.me.uid();
+    for (idx, (role, reassigning)) in [
+        ("reassigning", vec![me_uid.as_str()]),
+        ("non-reassigning", vec![]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (envelopes, _) = unassignment_built(&b, SYNC, &b.erin, &reassigning, &created.instance);
+        let mut rt = following(&b, &[erin_hosted(&b, 1), sample_vetted(&b)]);
+        rt.ledger
+            .import(&created.contract_id_hex, "AssetHolding:AssetHolding")
+            .unwrap();
+        let step = rt.step(&delivery(envelopes, REQUEST + idx as i64)).unwrap();
+        assert!(
+            malformed_with(&step, "WrongRecipients")
+                && malformed_with(&step, "LOCAL_VERDICT_MALFORMED_PAYLOAD"),
+            "{role}: expected Malformed(WrongRecipients), got {:?} {:?}",
+            outcome(&step),
+            step.notes
+        );
+        assert!(
+            step.to_send[0].decision().confirming_parties.is_empty(),
+            "{role}: Malformed WrongRecipients must have empty confirming_parties, got {:?}",
+            step.to_send[0].decision().confirming_parties
+        );
+    }
 }
 
 /// Fail-closed audit Group B: a runtime configured with `follow_topology: true` whose topology state was never loaded must
-/// return an explicit error instead of silently falling back to manual-mode skips.
+/// return an explicit error on BOTH `Runtime::step` and `Runtime::receive` instead of silently falling back to manual-mode skips.
 #[test]
 fn fail_closed_group_b_follow_topology_without_loaded_tracker_returns_err() {
     let b = build(ParticipantIdentity::generate("audit-group-b"));
@@ -3907,17 +3931,27 @@ fn fail_closed_group_b_follow_topology_without_loaded_tracker_returns_err() {
     let mut rt = Runtime::open_in(config, engine, None, 0).unwrap();
     let err = rt
         .step(&delivered(&b, REQUEST))
-        .expect_err("follow_topology=true without loaded topology must fail closed");
+        .expect_err("step with follow_topology=true without loaded topology must fail closed");
     assert!(
         err.contains("follow_topology=true"),
-        "expected follow_topology=true error, got: {err}"
+        "expected follow_topology=true error from step, got: {err}"
+    );
+    let recv_err = rt
+        .receive(b"")
+        .expect_err("receive with follow_topology=true without loaded topology must fail closed");
+    assert!(
+        format!("{recv_err:?}").contains("follow_topology=true"),
+        "expected follow_topology=true error from receive, got: {recv_err:?}"
     );
 }
 
-/// UNRESOLVED U-21: a truncated exhaustive key query (`lookupNByKey` with `found.len() < n`) is caught and rejected by the
-/// Rust confirming participant — both when an omitted active contract is in `core_inputs` (Layer 1) and when it lives only
-/// in the participant's ACS (Layer 2) — while honest exhaustive (`[c2, c1]` for `n=10`) and non-exhaustive (`[c2]` for `n=1`)
-/// queries are approved.
+/// UNRESOLVED U-21 (`FO-F1`, `FO-F2`, `FO-F3`, `FO-F6`): Canton 3.7.2 NUCK verification on the Rust confirming participant:
+/// - Layer 1 (view-internal `ReplayContractLookup.otherContracts`): truncated exhaustive query omitting a `core_inputs` contract -> `Malformed(KeyDiffers)` (must fail if `l.missed_in_view` is bypassed).
+/// - `FO-F1 (ii)` (`LedgerConsistencyIntegrationTest:919-940`): undisclosed active ACS contract NOT in `core_inputs` with empty exhaustive `QueryN` -> `Approve`.
+/// - `FO-F1 (i)` (`ContractKeyIntegrationTest:237-256`): multi-root archive in root 0 then exhaustive `QueryN` in root 1 omitting archived contract -> `Approve`.
+/// - `FO-F1 (iii)` (`NextGenInternalConsistencyChecker:58-80`): root 0 uses active keyed contract without consuming, root 1 exhaustive `QueryN` omits it -> `Malformed(InconsistentContractKey)`.
+/// - `FO-F3 (c)` (`NextGenInternalConsistencyCheckerTest:79-90`): cross-view `resolved_keys` order mismatch -> `Malformed(InconsistentContractKey)`.
+/// - `FO-F2` (`TransactionView:579-599`, `LedgerConsistencyIntegrationTest:942-958`): non-exhaustive `QueryN(1, "k")` resolving to a `core_inputs` contract with key `"other"` -> `Malformed`.
 #[test]
 fn u21_truncated_exhaustive_key_query_is_rejected_by_rust_receiver() {
     use canton_participant::contract_id::HashValue;
@@ -4004,36 +4038,81 @@ fn u21_truncated_exhaustive_key_query_is_rejected_by_rust_receiver() {
     let c2 = make_item("k", "b", 12);
     let c_other = make_item("other", "x", 13);
 
-    // Seed c1, c2, c_other into Runtime::ledger via approved create effects so Ledger::active_keys indexes them.
-    let config = Config {
-        member: me.member(),
-        encryption_fingerprint: me.encryption_fingerprint(),
-        encryption_secret: *me.encryption_secret(),
-        hosted_parties: vec![erin.clone(), me.uid()],
-        timeouts: Timeouts::default(),
-        submitter_keys: vec![raw_key(&me)],
-        mediator_keys: vec![],
-        peer_encryption_keys: Default::default(),
-        physical_synchronizer_id: SYNC.into(),
-        follow_topology: false,
-        topology_change_delay_micros: 250_000,
+    let open_rt = || {
+        let config = Config {
+            member: me.member(),
+            encryption_fingerprint: me.encryption_fingerprint(),
+            encryption_secret: *me.encryption_secret(),
+            hosted_parties: vec![erin.clone(), me.uid()],
+            timeouts: Timeouts::default(),
+            submitter_keys: vec![raw_key(&me)],
+            mediator_keys: vec![],
+            peer_encryption_keys: Default::default(),
+            physical_synchronizer_id: SYNC.into(),
+            follow_topology: false,
+            topology_change_delay_micros: 250_000,
+        };
+        let mut rt = Runtime::open(config, Engine::load(&qdar).unwrap(), None, 0).unwrap();
+        for (idx, c) in [&c1, &c2, &c_other].iter().enumerate() {
+            let req = REQUEST - 100 + idx as i64;
+            rt.ledger
+                .begin(
+                    req,
+                    canton_participant::view_acs::Effects {
+                        consumes: Vec::new(),
+                        creates: vec![(c.contract_id_hex.clone(), "QueryN:Item".into())],
+                        instances: vec![c.instance.clone()],
+                        remote_events: Vec::new(),
+                    },
+                )
+                .unwrap();
+            assert!(rt.ledger.resolve(req, true).unwrap());
+        }
+        rt
     };
-    let mut rt = Runtime::open(config, Engine::load(&qdar).unwrap(), None, 0).unwrap();
-    for (idx, c) in [&c1, &c2, &c_other].iter().enumerate() {
-        let req = REQUEST - 100 + idx as i64;
-        rt.ledger
-            .begin(
-                req,
-                canton_participant::view_acs::Effects {
-                    consumes: Vec::new(),
-                    creates: vec![(c.contract_id_hex.clone(), "QueryN:Item".into())],
-                    instances: vec![c.instance.clone()],
-                    remote_events: Vec::new(),
-                },
-            )
-            .unwrap();
-        assert!(rt.ledger.resolve(req, true).unwrap());
-    }
+
+    let make_key_use = |wanted: &str, stated: &[StoredContract]| KeyUse {
+        package_name: "querynkey-view".into(),
+        package_id: pkg_id.clone(),
+        module: vec!["QueryN".into()],
+        name: vec!["Item".into()],
+        value: LfValue::Record(vec![
+            LfValue::Party(erin.clone()),
+            LfValue::Text(wanted.into()),
+        ]),
+        hash_value: HashValue::Record {
+            module: vec!["DA".into(), "Types".into()],
+            name: vec!["Tuple2".into()],
+            fields: vec![
+                ("_1".into(), HashValue::Party(erin.clone())),
+                ("_2".into(), HashValue::Text(wanted.into())),
+            ],
+        },
+        maintainers: vec![erin.clone()],
+        contract_id: stated.first().map(|c| c.contract_id_hex.clone()),
+    };
+
+    let submit_tx = |rt: &mut Runtime, req_ts: i64, tx: Transaction| {
+        let member = me.member();
+        let built = build_transaction(
+            &ctx,
+            &tx,
+            std::slice::from_ref(&host),
+            &|_: &str| [member.clone()].into(),
+            std::slice::from_ref(&erin),
+            &format!("q-{req_ts}"),
+            NOW,
+            None,
+            &mut Counter((req_ts % 200) as u64),
+        )
+        .expect("build QueryN transaction");
+        let envelopes: Vec<Addressed> = built
+            .envelopes
+            .into_iter()
+            .filter(|(to, _)| to.contains(&member))
+            .collect();
+        rt.step(&delivery(envelopes, req_ts)).unwrap()
+    };
 
     let send_query = |rt: &mut Runtime,
                       req_ts: i64,
@@ -4041,26 +4120,7 @@ fn u21_truncated_exhaustive_key_query_is_rejected_by_rust_receiver() {
                       n: i64,
                       wanted: &str,
                       stated: Vec<StoredContract>| {
-        let key_use = KeyUse {
-            package_name: "querynkey-view".into(),
-            package_id: pkg_id.clone(),
-            module: vec!["QueryN".into()],
-            name: vec!["Item".into()],
-            value: LfValue::Record(vec![
-                LfValue::Party(erin.clone()),
-                LfValue::Text(wanted.into()),
-            ]),
-            hash_value: HashValue::Record {
-                module: vec!["DA".into(), "Types".into()],
-                name: vec!["Tuple2".into()],
-                fields: vec![
-                    ("_1".into(), HashValue::Party(erin.clone())),
-                    ("_2".into(), HashValue::Text(wanted.into())),
-                ],
-            },
-            maintainers: vec![erin.clone()],
-            contract_id: stated.first().map(|c| c.contract_id_hex.clone()),
-        };
+        let key_use = make_key_use(wanted, &stated);
         let tx = Transaction {
             nodes: vec![
                 Action::Exercise {
@@ -4084,28 +4144,13 @@ fn u21_truncated_exhaustive_key_query_is_rejected_by_rust_receiver() {
             package_preference: Default::default(),
             ledger_time: None,
         };
-        let member = me.member();
-        let built = build_transaction(
-            &ctx,
-            &tx,
-            std::slice::from_ref(&host),
-            &|_: &str| [member.clone()].into(),
-            std::slice::from_ref(&erin),
-            &format!("q-{req_ts}"),
-            NOW,
-            None,
-            &mut Counter((req_ts % 200) as u64),
-        )
-        .expect("build QueryN transaction");
-        let envelopes: Vec<Addressed> = built
-            .envelopes
-            .into_iter()
-            .filter(|(to, _)| to.contains(&member))
-            .collect();
-        rt.step(&delivery(envelopes, req_ts)).unwrap()
+        submit_tx(rt, req_ts, tx)
     };
 
+    let mut rt = open_rt();
+
     // 1) Layer 1 (intra-view omission): exercising c1 (key "k") with n=10 but only stating [c2] omits c1 in core_inputs.
+    //    With Layer 2 ACS global check removed (FO-F1), ONLY `l.missed_in_view` catches this!
     let step_l1 = send_query(&mut rt, REQUEST, &c1, 10, "k", vec![c2.clone()]);
     assert!(
         malformed_with(&step_l1, "KeyDiffers"),
@@ -4114,13 +4159,14 @@ fn u21_truncated_exhaustive_key_query_is_rejected_by_rust_receiver() {
         step_l1.notes
     );
 
-    // 2) Layer 2 (ACS-only omission): exercising c_other (key "other") with n=10 but only stating [c2] omits c1 from ACS.
-    let step_l2 = send_query(&mut rt, REQUEST + 1, &c_other, 10, "k", vec![c2.clone()]);
-    assert!(
-        malformed_with(&step_l2, "KeyDiffers"),
-        "Layer 2 truncated QueryN(10) omitting ACS contract c1 must be malformed KeyDiffers, got {:?} {:?}",
-        outcome(&step_l2),
-        step_l2.notes
+    // 2) FO-F1 (ii): undisclosed active ACS contracts (c1, c2) NOT in core_inputs with empty exhaustive QueryN(10, "k") -> Approve
+    //    (Canton 3.7.2 `LedgerConsistencyIntegrationTest.scala:919-940`).
+    let step_undisclosed_empty = send_query(&mut rt, REQUEST + 1, &c_other, 10, "k", vec![]);
+    assert_eq!(
+        outcome(&step_undisclosed_empty),
+        Outcome::Approve,
+        "undisclosed active ACS contracts omitted from empty exhaustive QueryN must be approved per Canton 3.7.2: {:?}",
+        step_undisclosed_empty.notes
     );
 
     // 3) Honest exhaustive QueryN(10) stating both [c2, c1] is approved.
@@ -4130,7 +4176,7 @@ fn u21_truncated_exhaustive_key_query_is_rejected_by_rust_receiver() {
         &c_other,
         10,
         "k",
-        vec![c2.clone(), c1],
+        vec![c2.clone(), c1.clone()],
     );
     assert_eq!(
         outcome(&step_ok_all),
@@ -4140,12 +4186,160 @@ fn u21_truncated_exhaustive_key_query_is_rejected_by_rust_receiver() {
     );
 
     // 4) Honest non-exhaustive QueryN(1) stating [c2] (1 == limit) is approved even though c1 also has key "k".
-    let step_ok_non_exh = send_query(&mut rt, REQUEST + 3, &c_other, 1, "k", vec![c2]);
+    let step_ok_non_exh = send_query(&mut rt, REQUEST + 3, &c_other, 1, "k", vec![c2.clone()]);
     assert_eq!(
         outcome(&step_ok_non_exh),
         Outcome::Approve,
         "honest non-exhaustive QueryN(1) must be approved: {:?}",
         step_ok_non_exh.notes
+    );
+
+    // 5) FO-F2: non-exhaustive QueryN(1, "k") resolving to core_input c_other (which has key "other") -> Malformed!
+    let step_wrong_key = send_query(
+        &mut rt,
+        REQUEST + 4,
+        &c_other,
+        1,
+        "k",
+        vec![c_other.clone()],
+    );
+    assert!(
+        malformed_with(&step_wrong_key, "LOCAL_VERDICT_FAILED_MODEL_CONFORMANCE_CHECK"),
+        "FO-F2 non-exhaustive QueryN(1, \"k\") resolving to contract with key \"other\" must be Malformed, got {:?} {:?}",
+        outcome(&step_wrong_key),
+        step_wrong_key.notes
+    );
+
+    // 6) FO-F1 (iii): cross-view inconsistency — root 0 uses active c1 (key "k") without consuming,
+    //    root 1 exhaustive QueryN(10, "k") omits c1 -> Malformed(InconsistentContractKey)!
+    let key_use_c2 = make_key_use("k", std::slice::from_ref(&c2));
+    let tx_cross_inconsistent = Transaction {
+        nodes: vec![
+            Action::Fetch {
+                contract: c1.clone(),
+                actors: vec![erin.clone()],
+                interface_id: None,
+            },
+            Action::Exercise {
+                contract: c_other.clone(),
+                choice: "QueryN".into(),
+                interface_id: None,
+                consuming: false,
+                actors: vec![erin.clone()],
+                choice_observers: Vec::new(),
+                argument: Some(LfValue::Record(vec![
+                    LfValue::Int64(10),
+                    LfValue::Text("k".into()),
+                ])),
+                children: vec![2],
+            },
+            Action::Lookup(key_use_c2, vec![c2.clone()]),
+        ],
+        roots: vec![0, 1],
+        keys: Vec::new(),
+        temp_ids: Default::default(),
+        package_preference: Default::default(),
+        ledger_time: None,
+    };
+    let step_cross_bad = submit_tx(&mut rt, REQUEST + 5, tx_cross_inconsistent);
+    assert!(
+        malformed_with(&step_cross_bad, "InconsistentContractKey"),
+        "FO-F1 cross-view inconsistency (root 0 fetches c1, root 1 exhaustive query omits c1) must be Malformed, got {:?} {:?}",
+        outcome(&step_cross_bad),
+        step_cross_bad.notes
+    );
+
+    // 7) FO-F3 (c): cross-view resolved_keys order mismatch — root 0 states [c2, c1], root 1 states [c1, c2] -> Malformed!
+    let ku_21 = make_key_use("k", &[c2.clone(), c1.clone()]);
+    let ku_12 = make_key_use("k", &[c1.clone(), c2.clone()]);
+    let tx_order_bad = Transaction {
+        nodes: vec![
+            Action::Exercise {
+                contract: c_other.clone(),
+                choice: "QueryN".into(),
+                interface_id: None,
+                consuming: false,
+                actors: vec![erin.clone()],
+                choice_observers: Vec::new(),
+                argument: Some(LfValue::Record(vec![
+                    LfValue::Int64(10),
+                    LfValue::Text("k".into()),
+                ])),
+                children: vec![1],
+            },
+            Action::Lookup(ku_21, vec![c2.clone(), c1.clone()]),
+            Action::Exercise {
+                contract: c_other.clone(),
+                choice: "QueryN".into(),
+                interface_id: None,
+                consuming: false,
+                actors: vec![erin.clone()],
+                choice_observers: Vec::new(),
+                argument: Some(LfValue::Record(vec![
+                    LfValue::Int64(10),
+                    LfValue::Text("k".into()),
+                ])),
+                children: vec![3],
+            },
+            Action::Lookup(ku_12, vec![c1.clone(), c2.clone()]),
+        ],
+        roots: vec![0, 2],
+        keys: Vec::new(),
+        temp_ids: Default::default(),
+        package_preference: Default::default(),
+        ledger_time: None,
+    };
+    let step_order_bad = submit_tx(&mut rt, REQUEST + 6, tx_order_bad);
+    assert!(
+        malformed_with(&step_order_bad, "InconsistentContractKey"),
+        "FO-F3(c) cross-view order tampering ([c2,c1] vs [c1,c2]) must be Malformed, got {:?} {:?}",
+        outcome(&step_order_bad),
+        step_order_bad.notes
+    );
+
+    // 8) FO-F1 (i): multi-root archive-then-exhaustive-query -> Approve!
+    //    Root 0 archives c1 (consuming Archive choice); Root 1 exhaustive QueryN(10, "k") returns [c2].
+    let mut rt_archive = open_rt();
+    let ku_c2_after_archive = make_key_use("k", std::slice::from_ref(&c2));
+    let tx_archive_then_query = Transaction {
+        nodes: vec![
+            Action::Exercise {
+                contract: c1,
+                choice: "Archive".into(),
+                interface_id: None,
+                consuming: true,
+                actors: vec![erin.clone()],
+                choice_observers: Vec::new(),
+                argument: Some(LfValue::Record(vec![])),
+                children: vec![],
+            },
+            Action::Exercise {
+                contract: c_other,
+                choice: "QueryN".into(),
+                interface_id: None,
+                consuming: false,
+                actors: vec![erin.clone()],
+                choice_observers: Vec::new(),
+                argument: Some(LfValue::Record(vec![
+                    LfValue::Int64(10),
+                    LfValue::Text("k".into()),
+                ])),
+                children: vec![2],
+            },
+            Action::Lookup(ku_c2_after_archive, vec![c2]),
+        ],
+        roots: vec![0, 1],
+        keys: Vec::new(),
+        temp_ids: Default::default(),
+        package_preference: Default::default(),
+        ledger_time: None,
+    };
+    let step_archive_ok = submit_tx(&mut rt_archive, REQUEST + 7, tx_archive_then_query);
+    assert_eq!(
+        outcome(&step_archive_ok),
+        Outcome::Approve,
+        "FO-F1 multi-root archive-then-exhaustive-query must be approved: {:?}",
+        step_archive_ok.notes
     );
 }
 
@@ -4658,4 +4852,3030 @@ fn u60_c3_completed_assignment_refuses_replay_even_after_leaving_and_across_rest
     }
 
     let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+/// FO-F4 (A2): wire-encoded `AssignmentCommonData` with empty `source_physical_synchronizer_id` or missing
+/// `unassignment_ts` (`None`) fails wire deserialization (`read_tree`), returning `Outcome::Malformed` with empty
+/// `confirming_parties` for BOTH reassigning and non-reassigning participants through `Runtime::step`.
+#[test]
+fn fail_closed_a2_wire_assignment_missing_source_or_unassignment_ts_is_malformed() {
+    use canton_participant::confirmation_wire::root_hash_message_of_type;
+    use canton_participant::merkle_wire::{inner_hash, wire_salt, Tree};
+    use canton_participant::reassignment_wire::{assignment_view, Reassigned};
+    use canton_participant::topology_wire::versioned;
+    use canton_participant::view_message::encrypted_view_message_of_type;
+    use canton_proto::com::digitalasset::canton::protocol::v30::{
+        AssignmentCommonData, ReassignmentSubmitterMetadata, ReassignmentViewTree, Stakeholders,
+        ViewType,
+    };
+    use prost::Message;
+
+    let b = build(ParticipantIdentity::generate("audit-a2-wire"));
+    let me_uid = b.me.uid();
+    let valid_ts = Some(prost_types::Timestamp {
+        seconds: NOW.div_euclid(1_000_000),
+        nanos: (NOW.rem_euclid(1_000_000) * 1000) as i32,
+    });
+    let mut seq = 0i64;
+    for (label, source_psid, ts) in [
+        ("empty source_physical_synchronizer_id", "", valid_ts),
+        (
+            "invalid source_physical_synchronizer_id",
+            "bad-psid",
+            valid_ts,
+        ),
+        ("missing unassignment_ts", "sync-a::1220aa::37-0", None),
+    ] {
+        for (role, reassigning) in [
+            ("reassigning", vec![me_uid.clone()]),
+            ("non-reassigning", vec![]),
+        ] {
+            seq += 1;
+            let mut rng = Counter(900 + seq as u64);
+            let common_salt = rng.fresh("csalt");
+            let common_proto = AssignmentCommonData {
+                salt: Some(wire_salt(&common_salt)),
+                source_physical_synchronizer_id: source_psid.to_string(),
+                target_physical_synchronizer_id: SYNC.to_string(),
+                unassignment_ts: ts,
+                stakeholders: Some(Stakeholders {
+                    all: vec![b.erin.clone()],
+                    signatories: vec![b.erin.clone()],
+                }),
+                uuid: "00000000-0000-4000-8000-0000000000a2".into(),
+                target_mediator_group: 0,
+                submitter_metadata: Some(ReassignmentSubmitterMetadata {
+                    submitter: b.erin.clone(),
+                    submitting_participant_uid: me_uid.clone(),
+                    command_id: format!("a2-{seq}"),
+                    submission_id: String::new(),
+                    user_id: "rust-user".into(),
+                    workflow_id: String::new(),
+                }),
+                reassigning_participant_uids: reassigning,
+            };
+            let common_bytes = versioned(common_proto.encode_to_vec(), 30);
+            let view_leaf = assignment_view(
+                "00",
+                &[Reassigned {
+                    contract_id: &b.stored.contract_id_hex,
+                    encoded: &b.stored.instance,
+                    source_validation_package_id: &b.stored.package_id,
+                    target_validation_package_id: &b.stored.package_id,
+                    counter: 1,
+                }],
+                &rng.fresh("vsalt"),
+            );
+            let view_tree_node = Tree::leaf(&view_leaf);
+            let common_hash = {
+                let mut h = canton_algo::hash::PurposeHash::new(26);
+                h.add_byte_string(&common_salt).unwrap();
+                h.add_byte_string(&common_bytes).unwrap();
+                let mut out = vec![0x12, 0x20];
+                out.extend_from_slice(&h.finish().unwrap());
+                out
+            };
+            let root_hash = inner_hash(&[&common_hash, &view_tree_node.hash]);
+            let tree_proto = ReassignmentViewTree {
+                common_data: common_bytes,
+                participant_data: Some(view_tree_node.node),
+            };
+            let tree_bytes = versioned(tree_proto.encode_to_vec(), 30);
+            let sig = b.me.signing_key.sign_bytes(&root_hash);
+            let enc = encrypted_view_message_of_type(
+                ViewType::Assignment,
+                &tree_bytes,
+                &view_tree_node.hash,
+                &rng.fresh("rnd")[..16].try_into().unwrap(),
+                &rng.fresh("iv")[..12].try_into().unwrap(),
+                &[canton_participant::view_message::Recipient {
+                    encryption_spki: b.me.encryption_spki(),
+                    fingerprint: &b.me.encryption_fingerprint(),
+                    ecies_iv: rng.fresh("eiv")[..16].try_into().unwrap(),
+                    ecies_ephemeral_scalar: rng.fresh("eeph"),
+                }],
+                SYNC,
+                Some(sig),
+            );
+            let rhm = root_hash_message_of_type(ViewType::Assignment, &root_hash, SYNC, NOW);
+            let envelopes = vec![
+                (vec![b.me.member()], enc),
+                (vec![b.me.member(), "MGR::0".into()], rhm),
+            ];
+            let mut rt = configured(&b);
+            let step = rt.step(&delivery(envelopes, REQUEST + seq)).unwrap();
+            assert!(
+                malformed_with(&step, "LOCAL_VERDICT_MALFORMED_PAYLOAD"),
+                "{label} ({role}): expected Malformed, got {:?} {:?}",
+                outcome(&step),
+                step.notes
+            );
+            assert!(
+                step.to_send[0].decision().confirming_parties.is_empty(),
+                "{label} ({role}): Malformed must have empty confirming_parties, got {:?}",
+                step.to_send[0].decision().confirming_parties
+            );
+        }
+    }
+}
+
+/// FO-F6 (A7-1 & A7-2):
+/// - A7-1: a Fetch view carrying a valid fetched input plus a corrupt non-consumed `core_input` must fail closed (`Outcome::Malformed`).
+/// - A7-2: a Create view carrying non-empty `core_inputs` must fail closed (`Outcome::Malformed` containing `ActionDiffers`).
+#[test]
+fn fail_closed_a7_fetch_corrupt_core_input_and_create_nonempty_core_inputs_rejected() {
+    use canton_participant::confirmation_wire::root_hash_message_of_type;
+    use canton_participant::merkle_wire::{
+        common_metadata, create_description, fetch_description, gen_transaction_tree, merkle_seq,
+        participant_metadata, submitter_metadata, view_common_data, view_node,
+        view_participant_data_of, QuorumSpec, Seq, SubmitterInfo, Tree,
+    };
+    use canton_participant::view_message::{encrypted_view_message_of_type, light_view_tree};
+    use canton_proto::com::digitalasset::canton::protocol::v30::ViewType;
+
+    let b = build(ParticipantIdentity::generate("audit-a7"));
+    let me_uid = b.me.uid();
+    let wrap_and_step = |rt: &mut Runtime,
+                         vpd: canton_participant::merkle_wire::LeafNode,
+                         req_ts: i64,
+                         seed_base: u64| {
+        let mut rng = Counter(seed_base);
+        let submitter = submitter_metadata(
+            &SubmitterInfo {
+                act_as: vec![&b.erin],
+                user_id: "rust-user",
+                command_id: "a7-cmd",
+                submitting_participant_uid: &me_uid,
+                submission_id: None,
+                dedup_duration: (60, 0),
+                max_sequencing_time_micros: NOW + 60_000_000,
+            },
+            &rng.fresh("sub"),
+        );
+        let common = common_metadata(
+            SYNC,
+            0,
+            &rng.fresh("com"),
+            "00000000-0000-4000-8000-0000000000a7",
+        );
+        let participant = participant_metadata(NOW, NOW, None, &rng.fresh("pm"));
+        let mut informees = vec![b.erin.as_str(), me_uid.as_str()];
+        informees.sort();
+        let quorum = QuorumSpec {
+            confirmers: informees.iter().map(|p| (*p, 1)).collect(),
+            threshold: informees.len() as i32,
+        };
+        let vcd = view_common_data(&informees, &[quorum], &rng.fresh("vcd"));
+        let vn = view_node(&Tree::leaf(&vcd), &Tree::leaf(&vpd), &Seq::default());
+        let root_views = merkle_seq(std::slice::from_ref(&vn));
+        let tree = gen_transaction_tree(
+            &Tree::leaf(&submitter),
+            &Tree::leaf(&common),
+            &Tree::leaf(&participant),
+            &root_views,
+        );
+        let sig = b.me.signing_key.sign_bytes(&tree.root_hash);
+        let enc = encrypted_view_message_of_type(
+            ViewType::Transaction,
+            &light_view_tree(&tree),
+            &vn.hash,
+            &rng.fresh("rnd")[..16].try_into().unwrap(),
+            &rng.fresh("iv")[..12].try_into().unwrap(),
+            &[canton_participant::view_message::Recipient {
+                encryption_spki: b.me.encryption_spki(),
+                fingerprint: &b.me.encryption_fingerprint(),
+                ecies_iv: rng.fresh("eiv")[..16].try_into().unwrap(),
+                ecies_ephemeral_scalar: rng.fresh("eeph"),
+            }],
+            SYNC,
+            Some(sig),
+        );
+        let rhm = root_hash_message_of_type(ViewType::Transaction, &tree.root_hash, SYNC, NOW);
+        let envelopes = vec![
+            (vec![b.me.member()], enc),
+            (vec![b.me.member(), "MGR::0".into()], rhm),
+        ];
+        rt.step(&delivery(envelopes, req_ts)).unwrap()
+    };
+
+    // A7-1: Fetch view with valid input contract + corrupt non-consumed extra core_input -> Malformed!
+    let mut rt_fetch = holding_here(configured(&b), &b);
+    let tmpl = format!("{}:AssetHolding:AssetHolding", b.stored.package_id);
+    let corrupt_bytes = b"corrupt-non-consumed-core-input";
+    let fetch_vpd = view_participant_data_of(
+        &[(&b.stored.instance, false), (corrupt_bytes, false)],
+        &[],
+        Vec::new(),
+        Vec::new(),
+        fetch_description(&b.stored.contract_id_hex, &[&b.erin], &tmpl, None),
+        &Counter(950).fresh("vpd-fetch"),
+        false,
+    );
+    let step_fetch = wrap_and_step(&mut rt_fetch, fetch_vpd, REQUEST, 951);
+    assert!(
+        malformed_with(&step_fetch, "LOCAL_VERDICT_FAILED_MODEL_CONFORMANCE_CHECK"),
+        "A7-1 Fetch view with corrupt non-consumed core_input must fail model conformance as Malformed, got {:?} {:?}",
+        outcome(&step_fetch),
+        step_fetch.notes
+    );
+
+    // A7-2: Create view with non-empty core_inputs -> Malformed(ActionDiffers)!
+    let mut rt_create = configured(&b);
+    let create_vpd = view_participant_data_of(
+        &[(&b.stored.instance, false)],
+        &[(&b.stored.instance, false)],
+        Vec::new(),
+        Vec::new(),
+        create_description(&b.stored.contract_id_hex, &[9u8; 32]),
+        &Counter(960).fresh("vpd-create"),
+        false,
+    );
+    let step_create = wrap_and_step(&mut rt_create, create_vpd, REQUEST + 1, 961);
+    assert!(
+        malformed_with(&step_create, "ActionDiffers"),
+        "A7-2 Create view with non-empty core_inputs must be Malformed(ActionDiffers), got {:?} {:?}",
+        outcome(&step_create),
+        step_create.notes
+    );
+}
+
+/// U-21 (2a, 2b, 2c): end-to-end `Runtime::step` verification of:
+/// - Root Fetch `by_key: true` (enforces cross-view key order that `by_key: false` misses; rejects keyless or unresolved `by_key`);
+/// - Root Exercise `by_key: true` (enforces cross-view key order that `by_key: false` misses; rejects keyless or unresolved `by_key`);
+/// - Rolled-back root views in `check_contract_state` (`[consume c, rollback(fetch c)]` -> `UsedAfterArchive`; positive control `[rollback(fetch c), consume c]` -> `Approve`);
+/// - Rolled-back root views & caught `try` body (`Lookup:Driver.Try`) in `KeyStateMachine` and `check_contract_state`.
+#[test]
+fn u21_by_key_and_rolled_back_root_and_try_views_enforce_consistency() {
+    use canton_participant::confirmation_wire::root_hash_message_of_type;
+    use canton_participant::contract_id::{lf_contract_key_hash, HashValue};
+    use canton_participant::contract_wire::LfValue;
+    use canton_participant::merkle_wire::{
+        common_metadata, exercise_description_with_by_key, fetch_description_with_by_key,
+        gen_transaction_tree, merkle_seq, participant_metadata, submitter_metadata,
+        view_common_data, view_node, view_participant_data_of, ExerciseSpec, LeafNode, QuorumSpec,
+        Seq, SubmitterInfo, Tree,
+    };
+    use canton_participant::submit::NewKey;
+    use canton_participant::view_message::{encrypted_view_message_of_type, light_view_tree};
+    use canton_participant::view_tree::KeyUse;
+    use canton_proto::com::digitalasset::canton::protocol::v30::ViewType;
+    use canton_proto::com::digitalasset::canton::protocol::v31::{
+        view_participant_data::KeyResolutionWithMaintainers, GlobalKey,
+    };
+    use canton_proto::com::digitalasset::daml::lf::{transaction::Versioned, value::Identifier};
+    use prost::Message;
+
+    let qdar = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../contracts/fixtures/querynkey/target/querynkey-view.dar");
+    let qworld = World::open(&qdar).unwrap();
+    let qpkg = qworld.main_package_id().to_string();
+    let me = ParticipantIdentity::generate("u21-gaps");
+    let erin = me.party_id("erin");
+    let me_uid = me.uid();
+    let ctx = Context {
+        identity: &me,
+        synchronizer: SYNC,
+        mediator_group: 0,
+        user_id: "u21-gaps",
+    };
+    let host = Peer {
+        member: me.member(),
+        encryption_spki: me.encryption_spki().to_vec(),
+        fingerprint: me.encryption_fingerprint(),
+    };
+    let make_item = |label: &str, note: &str, seed: u64| -> StoredContract {
+        let key_val = LfValue::Record(vec![
+            LfValue::Party(erin.clone()),
+            LfValue::Text(label.into()),
+        ]);
+        let key_hash_val = HashValue::Record {
+            module: vec!["DA".into(), "Types".into()],
+            name: vec!["Tuple2".into()],
+            fields: vec![
+                ("_1".into(), HashValue::Party(erin.clone())),
+                ("_2".into(), HashValue::Text(label.into())),
+            ],
+        };
+        let built = build_create(
+            &ctx,
+            &Create {
+                package_name: "querynkey-view",
+                package_id: &qpkg,
+                module: vec!["QueryN".into()],
+                name: vec!["Item".into()],
+                arg: LfValue::Record(vec![
+                    LfValue::Party(erin.clone()),
+                    LfValue::Text(label.into()),
+                    LfValue::Text(note.into()),
+                ]),
+                hash_arg: HashValue::Record {
+                    module: vec!["QueryN".into()],
+                    name: vec!["Item".into()],
+                    fields: vec![
+                        ("owner".into(), HashValue::Party(erin.clone())),
+                        ("label".into(), HashValue::Text(label.into())),
+                        ("note".into(), HashValue::Text(note.into())),
+                    ],
+                },
+                signatories: vec![erin.clone()],
+                stakeholders: vec![erin.clone()],
+                hosts: vec![host.clone()],
+                command_id: format!("create-{label}-{note}"),
+                key: Some(NewKey {
+                    value: key_val,
+                    hash_value: key_hash_val,
+                    maintainers: vec![erin.clone()],
+                }),
+            },
+            NOW,
+            &mut Counter(seed),
+        )
+        .expect("build Item create");
+        StoredContract {
+            contract_id_hex: built.contract_id_hex,
+            instance: built.instance,
+            package_id: qpkg.clone(),
+            module: vec!["QueryN".into()],
+            name: vec!["Item".into()],
+            signatories: vec![erin.clone()],
+            stakeholders: vec![erin.clone()],
+        }
+    };
+    let c1 = make_item("k", "a", 21);
+    let c2 = make_item("k", "b", 22);
+    let c_other = make_item("other", "x", 23);
+
+    let open_rt = || {
+        let config = Config {
+            member: me.member(),
+            encryption_fingerprint: me.encryption_fingerprint(),
+            encryption_secret: *me.encryption_secret(),
+            hosted_parties: vec![erin.clone(), me_uid.clone()],
+            timeouts: Timeouts::default(),
+            submitter_keys: vec![raw_key(&me)],
+            mediator_keys: vec![],
+            peer_encryption_keys: Default::default(),
+            physical_synchronizer_id: SYNC.into(),
+            follow_topology: false,
+            topology_change_delay_micros: 250_000,
+        };
+        let mut rt = Runtime::open(config, Engine::load(&qdar).unwrap(), None, 0).unwrap();
+        for (idx, c) in [&c1, &c2, &c_other].iter().enumerate() {
+            let req = REQUEST - 100 + idx as i64;
+            rt.ledger
+                .begin(
+                    req,
+                    canton_participant::view_acs::Effects {
+                        consumes: Vec::new(),
+                        creates: vec![(c.contract_id_hex.clone(), "QueryN:Item".into())],
+                        instances: vec![c.instance.clone()],
+                        remote_events: Vec::new(),
+                    },
+                )
+                .unwrap();
+            assert!(rt.ledger.resolve(req, true).unwrap());
+        }
+        rt
+    };
+
+    let make_key_use = |wanted: &str, target: Option<&StoredContract>| KeyUse {
+        package_name: "querynkey-view".into(),
+        package_id: qpkg.clone(),
+        module: vec!["QueryN".into()],
+        name: vec!["Item".into()],
+        value: LfValue::Record(vec![
+            LfValue::Party(erin.clone()),
+            LfValue::Text(wanted.into()),
+        ]),
+        hash_value: HashValue::Record {
+            module: vec!["DA".into(), "Types".into()],
+            name: vec!["Tuple2".into()],
+            fields: vec![
+                ("_1".into(), HashValue::Party(erin.clone())),
+                ("_2".into(), HashValue::Text(wanted.into())),
+            ],
+        },
+        maintainers: vec![erin.clone()],
+        contract_id: target.map(|c| c.contract_id_hex.clone()),
+    };
+
+    let resolved_entry = |wanted: &str, ids: &[&str]| {
+        let key_val = LfValue::Record(vec![
+            LfValue::Party(erin.clone()),
+            LfValue::Text(wanted.into()),
+        ]);
+        let key_hash = lf_contract_key_hash(
+            "querynkey-view",
+            &["QueryN".into()],
+            &["Item".into()],
+            &HashValue::Record {
+                module: vec!["DA".into(), "Types".into()],
+                name: vec!["Tuple2".into()],
+                fields: vec![
+                    ("_1".into(), HashValue::Party(erin.clone())),
+                    ("_2".into(), HashValue::Text(wanted.into())),
+                ],
+            },
+        );
+        KeyResolutionWithMaintainers {
+            key: Some(GlobalKey {
+                template_id: Identifier {
+                    package_id: qpkg.clone(),
+                    module_name: vec!["QueryN".into()],
+                    name: vec!["Item".into()],
+                }
+                .encode_to_vec(),
+                key: Versioned {
+                    version: "2".into(),
+                    payload: key_val.encode(),
+                }
+                .encode_to_vec(),
+                package_name: "querynkey-view".into(),
+                hash: key_hash.to_vec(),
+            }),
+            maintainers: vec![erin.clone()],
+            contract_ids: ids.iter().map(|s| (*s).to_string()).collect(),
+        }
+    };
+
+    let submit_tx = |rt: &mut Runtime, req_ts: i64, tx: Transaction| {
+        let member = me.member();
+        let built = build_transaction(
+            &ctx,
+            &tx,
+            std::slice::from_ref(&host),
+            &|_: &str| [member.clone()].into(),
+            std::slice::from_ref(&erin),
+            &format!("u21-gap-{req_ts}"),
+            NOW,
+            None,
+            &mut Counter((req_ts % 500) as u64 + 10),
+        )
+        .expect("build transaction");
+        let envelopes: Vec<Addressed> = built
+            .envelopes
+            .into_iter()
+            .filter(|(to, _)| to.contains(&member))
+            .collect();
+        rt.step(&delivery(envelopes, req_ts)).unwrap()
+    };
+
+    // Helper: wrap one or more custom root ViewParticipantData leaves into a valid signed request.
+    let step_custom_roots = |rt: &mut Runtime, vpds: Vec<LeafNode>, req_ts: i64, seed: u64| {
+        let mut rng = Counter(seed);
+        let submitter = submitter_metadata(
+            &SubmitterInfo {
+                act_as: vec![&erin],
+                user_id: "u21-gaps",
+                command_id: &format!("custom-{req_ts}"),
+                submitting_participant_uid: &me_uid,
+                submission_id: None,
+                dedup_duration: (60, 0),
+                max_sequencing_time_micros: NOW + 60_000_000,
+            },
+            &rng.fresh("sub"),
+        );
+        let common = common_metadata(
+            SYNC,
+            0,
+            &rng.fresh("com"),
+            &format!("00000000-0000-4000-8000-{req_ts:012x}"),
+        );
+        let participant = participant_metadata(NOW, NOW, None, &rng.fresh("pm"));
+        let mut informees = vec![erin.as_str(), me_uid.as_str()];
+        informees.sort();
+        let quorum = QuorumSpec {
+            confirmers: informees.iter().map(|p| (*p, 1)).collect(),
+            threshold: informees.len() as i32,
+        };
+        let vnodes: Vec<Tree> = vpds
+            .iter()
+            .map(|vpd| {
+                let vcd =
+                    view_common_data(&informees, std::slice::from_ref(&quorum), &rng.fresh("vcd"));
+                view_node(&Tree::leaf(&vcd), &Tree::leaf(vpd), &Seq::default())
+            })
+            .collect();
+        let full_root_views = merkle_seq(&vnodes);
+        let full_tree = gen_transaction_tree(
+            &Tree::leaf(&submitter),
+            &Tree::leaf(&common),
+            &Tree::leaf(&participant),
+            &full_root_views,
+        );
+        let sig = me.signing_key.sign_bytes(&full_tree.root_hash);
+        let mut envelopes: Vec<Addressed> = Vec::new();
+        for (idx, vn) in vnodes.iter().enumerate() {
+            let masked: Vec<Tree> = vnodes
+                .iter()
+                .enumerate()
+                .map(|(j, other)| {
+                    if j == idx {
+                        other.clone()
+                    } else {
+                        Tree::blinded(other.hash.clone())
+                    }
+                })
+                .collect();
+            let light_tree = gen_transaction_tree(
+                &Tree::leaf(&submitter),
+                &Tree::leaf(&common),
+                &Tree::leaf(&participant),
+                &merkle_seq(&masked),
+            );
+            assert_eq!(light_tree.root_hash, full_tree.root_hash);
+            let enc = encrypted_view_message_of_type(
+                ViewType::Transaction,
+                &light_view_tree(&light_tree),
+                &vn.hash,
+                &rng.fresh("rnd")[..16].try_into().unwrap(),
+                &rng.fresh("iv")[..12].try_into().unwrap(),
+                &[canton_participant::view_message::Recipient {
+                    encryption_spki: me.encryption_spki(),
+                    fingerprint: &me.encryption_fingerprint(),
+                    ecies_iv: rng.fresh("eiv")[..16].try_into().unwrap(),
+                    ecies_ephemeral_scalar: rng.fresh("eeph"),
+                }],
+                SYNC,
+                Some(sig.clone()),
+            );
+            envelopes.push((vec![me.member()], enc));
+        }
+        let rhm = root_hash_message_of_type(ViewType::Transaction, &full_tree.root_hash, SYNC, NOW);
+        envelopes.push((vec![me.member(), "MGR::0".into()], rhm));
+        rt.step(&delivery(envelopes, req_ts)).unwrap()
+    };
+
+    let item_tmpl = format!("{qpkg}:QueryN:Item");
+    let query_arg = |n: i64, wanted: &str| {
+        Versioned {
+            version: "2".into(),
+            payload: LfValue::Record(vec![LfValue::Int64(n), LfValue::Text(wanted.into())])
+                .encode(),
+        }
+        .encode_to_vec()
+    };
+    let archive_arg = Versioned {
+        version: "2".into(),
+        payload: LfValue::Record(vec![]).encode(),
+    }
+    .encode_to_vec();
+
+    // --- (2a-1) Root Fetch `by_key`: enforces cross-view key order that `by_key: false` misses ---
+    let make_query_then_fetch = |target: &StoredContract, by_key: bool| Transaction {
+        nodes: vec![
+            Action::Exercise {
+                contract: c_other.clone(),
+                choice: "QueryN".into(),
+                interface_id: None,
+                consuming: false,
+                actors: vec![erin.clone()],
+                choice_observers: Vec::new(),
+                argument: Some(LfValue::Record(vec![
+                    LfValue::Int64(10),
+                    LfValue::Text("k".into()),
+                ])),
+                children: vec![1],
+            },
+            Action::Lookup(make_key_use("k", Some(&c2)), vec![c2.clone(), c1.clone()]),
+            Action::Fetch {
+                contract: target.clone(),
+                actors: vec![erin.clone()],
+                interface_id: None,
+            },
+        ],
+        roots: vec![0, 2],
+        keys: if by_key {
+            vec![(2, make_key_use("k", Some(target)))]
+        } else {
+            Vec::new()
+        },
+        temp_ids: Default::default(),
+        package_preference: Default::default(),
+        ledger_time: None,
+    };
+    // Negative: Root 0 queries [c2, c1], Root 1 fetches c1 by_key=true -> InconsistentContractKey!
+    let mut rt = open_rt();
+    let s_fetch_bk_bad = submit_tx(&mut rt, REQUEST, make_query_then_fetch(&c1, true));
+    assert!(
+        malformed_with(&s_fetch_bk_bad, "InconsistentContractKey"),
+        "Root Fetch by_key=true on non-head c1 must fail InconsistentContractKey, got {:?} {:?}",
+        outcome(&s_fetch_bk_bad),
+        s_fetch_bk_bad.notes
+    );
+    // Contrast: same tx with by_key=false -> Approve!
+    let s_fetch_id_ok = submit_tx(
+        &mut open_rt(),
+        REQUEST + 1,
+        make_query_then_fetch(&c1, false),
+    );
+    assert_eq!(outcome(&s_fetch_id_ok), Outcome::Approve);
+    // Positive: Root Fetch by_key=true on head c2 -> Approve!
+    let s_fetch_bk_ok = submit_tx(
+        &mut open_rt(),
+        REQUEST + 2,
+        make_query_then_fetch(&c2, true),
+    );
+    assert_eq!(outcome(&s_fetch_bk_ok), Outcome::Approve);
+    // Negative: Root Fetch by_key=true missing resolved_keys -> KeyDiffers!
+    let fetch_missing_rk = view_participant_data_of(
+        &[(&c1.instance, false)],
+        &[],
+        Vec::new(),
+        Vec::new(),
+        fetch_description_with_by_key(&c1.contract_id_hex, &[&erin], &item_tmpl, None, true),
+        &Counter(301).fresh("vpd"),
+        false,
+    );
+    let s_fetch_no_rk = step_custom_roots(&mut open_rt(), vec![fetch_missing_rk], REQUEST + 3, 302);
+    assert!(
+        malformed_with(&s_fetch_no_rk, "KeyDiffers"),
+        "Root Fetch by_key=true without resolved_keys must fail KeyDiffers, got {:?} {:?}",
+        outcome(&s_fetch_no_rk),
+        s_fetch_no_rk.notes
+    );
+
+    // --- (2a-2) Root Exercise `by_key`: enforces cross-view key order that `by_key: false` misses ---
+    let make_query_then_ex = |target: &StoredContract, by_key: bool| Transaction {
+        nodes: vec![
+            Action::Exercise {
+                contract: c_other.clone(),
+                choice: "QueryN".into(),
+                interface_id: None,
+                consuming: false,
+                actors: vec![erin.clone()],
+                choice_observers: Vec::new(),
+                argument: Some(LfValue::Record(vec![
+                    LfValue::Int64(10),
+                    LfValue::Text("k".into()),
+                ])),
+                children: vec![1],
+            },
+            Action::Lookup(make_key_use("k", Some(&c2)), vec![c2.clone(), c1.clone()]),
+            Action::Exercise {
+                contract: target.clone(),
+                choice: "Archive".into(),
+                interface_id: None,
+                consuming: true,
+                actors: vec![erin.clone()],
+                choice_observers: Vec::new(),
+                argument: Some(LfValue::Record(vec![])),
+                children: vec![],
+            },
+        ],
+        roots: vec![0, 2],
+        keys: if by_key {
+            vec![(2, make_key_use("k", Some(target)))]
+        } else {
+            Vec::new()
+        },
+        temp_ids: Default::default(),
+        package_preference: Default::default(),
+        ledger_time: None,
+    };
+    // Negative: Root 0 queries [c2, c1], Root 1 exercises c1 by_key=true -> InconsistentContractKey!
+    let s_ex_bk_bad = submit_tx(&mut open_rt(), REQUEST + 4, make_query_then_ex(&c1, true));
+    assert!(
+        malformed_with(&s_ex_bk_bad, "InconsistentContractKey"),
+        "Root Exercise by_key=true on non-head c1 must fail InconsistentContractKey, got {:?} {:?}",
+        outcome(&s_ex_bk_bad),
+        s_ex_bk_bad.notes
+    );
+    // Contrast: same tx with by_key=false -> Approve!
+    let s_ex_id_ok = submit_tx(&mut open_rt(), REQUEST + 5, make_query_then_ex(&c1, false));
+    assert_eq!(outcome(&s_ex_id_ok), Outcome::Approve);
+    // Positive: Root Exercise by_key=true on head c2 -> Approve!
+    let s_ex_bk_ok = submit_tx(&mut open_rt(), REQUEST + 6, make_query_then_ex(&c2, true));
+    assert_eq!(outcome(&s_ex_bk_ok), Outcome::Approve);
+    // Negative: Root Exercise by_key=true missing resolved_keys -> KeyDiffers!
+    let ex_missing_rk = view_participant_data_of(
+        &[(&c1.instance, true)],
+        &[],
+        Vec::new(),
+        Vec::new(),
+        exercise_description_with_by_key(
+            &ExerciseSpec {
+                contract_id_hex: &c1.contract_id_hex,
+                template_id: &item_tmpl,
+                choice: "Archive",
+                chosen_value: &archive_arg,
+                actors: &[&erin],
+                node_seed: &[7u8; 32],
+                interface_id: None,
+                package_preference: &[],
+            },
+            true,
+        ),
+        &Counter(305).fresh("vpd"),
+        false,
+    );
+    let s_ex_no_rk = step_custom_roots(&mut open_rt(), vec![ex_missing_rk], REQUEST + 7, 306);
+    assert!(
+        malformed_with(&s_ex_no_rk, "KeyDiffers"),
+        "Root Exercise by_key=true without resolved_keys must fail KeyDiffers, got {:?} {:?}",
+        outcome(&s_ex_no_rk),
+        s_ex_no_rk.notes
+    );
+
+    // --- (2a-3) Keyless contract with `by_key: true` on Fetch AND Exercise -> KeyDiffers ---
+    {
+        let b = build(ParticipantIdentity::generate("u21-keyless-bk"));
+        let b_uid = b.me.uid();
+        let tmpl = format!("{}:AssetHolding:AssetHolding", b.stored.package_id);
+        let step_single = |rt: &mut Runtime, vpd: LeafNode, req_ts: i64, seed: u64| {
+            let mut rng = Counter(seed);
+            let submitter = submitter_metadata(
+                &SubmitterInfo {
+                    act_as: vec![&b.erin],
+                    user_id: "rust-user",
+                    command_id: "keyless-bk",
+                    submitting_participant_uid: &b_uid,
+                    submission_id: None,
+                    dedup_duration: (60, 0),
+                    max_sequencing_time_micros: NOW + 60_000_000,
+                },
+                &rng.fresh("sub"),
+            );
+            let common = common_metadata(
+                SYNC,
+                0,
+                &rng.fresh("com"),
+                "00000000-0000-4000-8000-0000000000b1",
+            );
+            let participant = participant_metadata(NOW, NOW, None, &rng.fresh("pm"));
+            let mut informees = vec![b.erin.as_str(), b_uid.as_str()];
+            informees.sort();
+            let quorum = QuorumSpec {
+                confirmers: informees.iter().map(|p| (*p, 1)).collect(),
+                threshold: informees.len() as i32,
+            };
+            let vcd = view_common_data(&informees, &[quorum], &rng.fresh("vcd"));
+            let vn = view_node(&Tree::leaf(&vcd), &Tree::leaf(&vpd), &Seq::default());
+            let tree = gen_transaction_tree(
+                &Tree::leaf(&submitter),
+                &Tree::leaf(&common),
+                &Tree::leaf(&participant),
+                &merkle_seq(std::slice::from_ref(&vn)),
+            );
+            let sig = b.me.signing_key.sign_bytes(&tree.root_hash);
+            let enc = encrypted_view_message_of_type(
+                ViewType::Transaction,
+                &light_view_tree(&tree),
+                &vn.hash,
+                &rng.fresh("rnd")[..16].try_into().unwrap(),
+                &rng.fresh("iv")[..12].try_into().unwrap(),
+                &[canton_participant::view_message::Recipient {
+                    encryption_spki: b.me.encryption_spki(),
+                    fingerprint: &b.me.encryption_fingerprint(),
+                    ecies_iv: rng.fresh("eiv")[..16].try_into().unwrap(),
+                    ecies_ephemeral_scalar: rng.fresh("eeph"),
+                }],
+                SYNC,
+                Some(sig),
+            );
+            let rhm = root_hash_message_of_type(ViewType::Transaction, &tree.root_hash, SYNC, NOW);
+            rt.step(&delivery(
+                vec![
+                    (vec![b.me.member()], enc),
+                    (vec![b.me.member(), "MGR::0".into()], rhm),
+                ],
+                req_ts,
+            ))
+            .unwrap()
+        };
+        let keyless_fetch = view_participant_data_of(
+            &[(&b.stored.instance, false)],
+            &[],
+            Vec::new(),
+            Vec::new(),
+            fetch_description_with_by_key(&b.stored.contract_id_hex, &[&b.erin], &tmpl, None, true),
+            &Counter(310).fresh("vpd"),
+            false,
+        );
+        let s_kf = step_single(
+            &mut holding_here(configured(&b), &b),
+            keyless_fetch,
+            REQUEST + 8,
+            311,
+        );
+        assert!(
+            malformed_with(&s_kf, "KeyDiffers"),
+            "keyless Fetch by_key=true must fail KeyDiffers, got {:?} {:?}",
+            outcome(&s_kf),
+            s_kf.notes
+        );
+        let keyless_ex = view_participant_data_of(
+            &[(&b.stored.instance, true)],
+            &[],
+            Vec::new(),
+            Vec::new(),
+            exercise_description_with_by_key(
+                &ExerciseSpec {
+                    contract_id_hex: &b.stored.contract_id_hex,
+                    template_id: &tmpl,
+                    choice: "Archive",
+                    chosen_value: &Versioned {
+                        version: "2.1".into(),
+                        payload: LfValue::Record(vec![]).encode(),
+                    }
+                    .encode_to_vec(),
+                    actors: &[&b.erin],
+                    node_seed: &[8u8; 32],
+                    interface_id: None,
+                    package_preference: &[],
+                },
+                true,
+            ),
+            &Counter(312).fresh("vpd"),
+            false,
+        );
+        let s_ke = step_single(
+            &mut holding_here(configured(&b), &b),
+            keyless_ex,
+            REQUEST + 9,
+            313,
+        );
+        assert!(
+            malformed_with(&s_ke, "KeyDiffers"),
+            "keyless Exercise by_key=true must fail KeyDiffers, got {:?} {:?}",
+            outcome(&s_ke),
+            s_ke.notes
+        );
+    }
+
+    // --- (2b) Rolled-back root views in `check_contract_state` & `KeyStateMachine` ---
+    let consume_c1_vpd = |seed: u64| {
+        view_participant_data_of(
+            &[(&c1.instance, true)],
+            &[],
+            Vec::new(),
+            Vec::new(),
+            exercise_description_with_by_key(
+                &ExerciseSpec {
+                    contract_id_hex: &c1.contract_id_hex,
+                    template_id: &item_tmpl,
+                    choice: "Archive",
+                    chosen_value: &archive_arg,
+                    actors: &[&erin],
+                    node_seed: &[5u8; 32],
+                    interface_id: None,
+                    package_preference: &[],
+                },
+                false,
+            ),
+            &Counter(seed).fresh("vpd-consume"),
+            false,
+        )
+    };
+    let fetch_c1_vpd = |by_key: bool, rolled_back: bool, seed: u64| {
+        let rk = if by_key {
+            vec![resolved_entry("k", &[&c1.contract_id_hex])]
+        } else {
+            Vec::new()
+        };
+        view_participant_data_of(
+            &[(&c1.instance, false)],
+            &[],
+            Vec::new(),
+            rk,
+            fetch_description_with_by_key(&c1.contract_id_hex, &[&erin], &item_tmpl, None, by_key),
+            &Counter(seed).fresh("vpd-fetch"),
+            rolled_back,
+        )
+    };
+    let query_vpd = |stated: &[&StoredContract], rolled_back: bool, seed: u64| {
+        let mut inputs: Vec<(&[u8], bool)> = vec![(&c_other.instance, false)];
+        let mut ids: Vec<&str> = Vec::new();
+        for c in stated {
+            inputs.push((&c.instance, false));
+            ids.push(&c.contract_id_hex);
+        }
+        view_participant_data_of(
+            &inputs,
+            &[],
+            Vec::new(),
+            vec![resolved_entry("k", &ids)],
+            exercise_description_with_by_key(
+                &ExerciseSpec {
+                    contract_id_hex: &c_other.contract_id_hex,
+                    template_id: &item_tmpl,
+                    choice: "QueryN",
+                    chosen_value: &query_arg(10, "k"),
+                    actors: &[&erin],
+                    node_seed: &[6u8; 32],
+                    interface_id: None,
+                    package_preference: &[],
+                },
+                false,
+            ),
+            &Counter(seed).fresh("vpd-query"),
+            rolled_back,
+        )
+    };
+
+    // 4a. [consume c1, rollback(fetch c1)] -> UsedAfterArchive!
+    let s_rb_after_archive = step_custom_roots(
+        &mut open_rt(),
+        vec![consume_c1_vpd(320), fetch_c1_vpd(false, true, 321)],
+        REQUEST + 10,
+        322,
+    );
+    assert!(
+        malformed_with(&s_rb_after_archive, "UsedAfterArchive"),
+        "[consume c1, rollback(fetch c1)] must fail UsedAfterArchive, got {:?} {:?}",
+        outcome(&s_rb_after_archive),
+        s_rb_after_archive.notes
+    );
+
+    // 4b. Positive control: [rollback(fetch c1), consume c1] -> Approve!
+    let s_rb_before_archive = step_custom_roots(
+        &mut open_rt(),
+        vec![fetch_c1_vpd(false, true, 323), consume_c1_vpd(324)],
+        REQUEST + 11,
+        325,
+    );
+    assert_eq!(
+        outcome(&s_rb_before_archive),
+        Outcome::Approve,
+        "[rollback(fetch c1), consume c1] must approve: {:?}",
+        s_rb_before_archive.notes
+    );
+
+    // 5a. [consume c1, rollback(query key returning [c1])] -> Malformed!
+    let s_rb_query_archived = step_custom_roots(
+        &mut open_rt(),
+        vec![consume_c1_vpd(330), query_vpd(&[&c1], true, 331)],
+        REQUEST + 12,
+        332,
+    );
+    assert!(
+        malformed_with(
+            &s_rb_query_archived,
+            "LOCAL_VERDICT_FAILED_MODEL_CONFORMANCE_CHECK"
+        ),
+        "[consume c1, rollback(QueryN returning [c1])] must fail conformance, got {:?} {:?}",
+        outcome(&s_rb_query_archived),
+        s_rb_query_archived.notes
+    );
+
+    // 5b. [fetch c1, rollback(exhaustive QueryN omitting c1)] -> KeyStateMachine rejects with InconsistentContractKey!
+    let s_rb_key_omit = step_custom_roots(
+        &mut open_rt(),
+        vec![fetch_c1_vpd(false, false, 333), query_vpd(&[], true, 334)],
+        REQUEST + 13,
+        335,
+    );
+    assert!(
+        malformed_with(&s_rb_key_omit, "InconsistentContractKey"),
+        "[fetch c1, rollback(empty exhaustive QueryN)] must fail InconsistentContractKey, got {:?} {:?}",
+        outcome(&s_rb_key_omit),
+        s_rb_key_omit.notes
+    );
+
+    // 5c. [QueryN returning [c2, c1], rollback(Fetch c1 by_key=true)] -> KeyStateMachine rejects with InconsistentContractKey!
+    let s_rb_fetch_bk = step_custom_roots(
+        &mut open_rt(),
+        vec![
+            query_vpd(&[&c2, &c1], false, 336),
+            fetch_c1_vpd(true, true, 337),
+        ],
+        REQUEST + 14,
+        338,
+    );
+    assert!(
+        malformed_with(&s_rb_fetch_bk, "InconsistentContractKey"),
+        "[QueryN [c2,c1], rollback(Fetch c1 by_key=true)] must fail InconsistentContractKey, got {:?} {:?}",
+        outcome(&s_rb_fetch_bk),
+        s_rb_fetch_bk.notes
+    );
+
+    // 5d. Positive control: [consume c1, rollback(QueryN returning [c2])] -> Approve!
+    let s_rb_query_ok = step_custom_roots(
+        &mut open_rt(),
+        vec![consume_c1_vpd(339), query_vpd(&[&c2], true, 340)],
+        REQUEST + 15,
+        341,
+    );
+    assert_eq!(
+        outcome(&s_rb_query_ok),
+        Outcome::Approve,
+        "[consume c1, rollback(QueryN returning [c2])] must approve: {:?}",
+        s_rb_query_ok.notes
+    );
+
+    // --- (2c) Caught `try` body (`Lookup:Driver.Try` in `lookup-view.dar`) ---
+    {
+        let ldar = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../contracts/fixtures/lookup/target/lookup-view.dar");
+        let lworld = World::open(&ldar).unwrap();
+        let lpkg = lworld.main_package_id().to_string();
+        let lme = ParticipantIdentity::generate("u21-try");
+        let lhost = Peer {
+            member: lme.member(),
+            encryption_spki: lme.encryption_spki().to_vec(),
+            fingerprint: lme.encryption_fingerprint(),
+        };
+        let alice = lme.party_id("alice");
+        let lctx = Context {
+            identity: &lme,
+            synchronizer: SYNC,
+            mediator_group: 0,
+            user_id: "u21-try",
+        };
+        let held_built = build_create(
+            &lctx,
+            &Create {
+                package_name: "lookup-view",
+                package_id: &lpkg,
+                module: vec!["Lookup".into()],
+                name: vec!["Held".into()],
+                arg: LfValue::Record(vec![
+                    LfValue::Party(alice.clone()),
+                    LfValue::Party(alice.clone()),
+                ]),
+                hash_arg: HashValue::Record {
+                    module: vec!["Lookup".into()],
+                    name: vec!["Held".into()],
+                    fields: vec![
+                        ("r".into(), HashValue::Party(alice.clone())),
+                        ("a".into(), HashValue::Party(alice.clone())),
+                    ],
+                },
+                signatories: vec![alice.clone()],
+                stakeholders: vec![alice.clone()],
+                hosts: vec![lhost.clone()],
+                command_id: "create-held".into(),
+                key: None,
+            },
+            NOW,
+            &mut Counter(350),
+        )
+        .unwrap();
+        let held = StoredContract {
+            contract_id_hex: held_built.contract_id_hex,
+            instance: held_built.instance,
+            package_id: lpkg.clone(),
+            module: vec!["Lookup".into()],
+            name: vec!["Held".into()],
+            signatories: vec![alice.clone()],
+            stakeholders: vec![alice.clone()],
+        };
+        let driver_built = build_create(
+            &lctx,
+            &Create {
+                package_name: "lookup-view",
+                package_id: &lpkg,
+                module: vec!["Lookup".into()],
+                name: vec!["Driver".into()],
+                arg: LfValue::Record(vec![LfValue::Party(alice.clone())]),
+                hash_arg: HashValue::Record {
+                    module: vec!["Lookup".into()],
+                    name: vec!["Driver".into()],
+                    fields: vec![("a".into(), HashValue::Party(alice.clone()))],
+                },
+                signatories: vec![alice.clone()],
+                stakeholders: vec![alice.clone()],
+                hosts: vec![lhost.clone()],
+                command_id: "create-driver".into(),
+                key: None,
+            },
+            NOW,
+            &mut Counter(351),
+        )
+        .unwrap();
+        let driver = StoredContract {
+            contract_id_hex: driver_built.contract_id_hex,
+            instance: driver_built.instance,
+            package_id: lpkg,
+            module: vec!["Lookup".into()],
+            name: vec!["Driver".into()],
+            signatories: vec![alice.clone()],
+            stakeholders: vec![alice.clone()],
+        };
+        let open_try_rt = || {
+            let config = Config {
+                member: lme.member(),
+                encryption_fingerprint: lme.encryption_fingerprint(),
+                encryption_secret: *lme.encryption_secret(),
+                hosted_parties: vec![alice.clone(), lme.uid()],
+                timeouts: Timeouts::default(),
+                submitter_keys: vec![raw_key(&lme)],
+                mediator_keys: vec![],
+                peer_encryption_keys: Default::default(),
+                physical_synchronizer_id: SYNC.into(),
+                follow_topology: false,
+                topology_change_delay_micros: 250_000,
+            };
+            let mut rt = Runtime::open(config, Engine::load(&ldar).unwrap(), None, 0).unwrap();
+            for (idx, (c, tmpl)) in [(&held, "Lookup:Held"), (&driver, "Lookup:Driver")]
+                .iter()
+                .enumerate()
+            {
+                let req = REQUEST - 50 + idx as i64;
+                rt.ledger
+                    .begin(
+                        req,
+                        canton_participant::view_acs::Effects {
+                            consumes: Vec::new(),
+                            creates: vec![(c.contract_id_hex.clone(), (*tmpl).into())],
+                            instances: vec![c.instance.clone()],
+                            remote_events: Vec::new(),
+                        },
+                    )
+                    .unwrap();
+                assert!(rt.ledger.resolve(req, true).unwrap());
+            }
+            rt
+        };
+        let run_try_tx = |rt: &mut Runtime, req_ts: i64, consume_first: bool| {
+            let tx = Transaction {
+                nodes: vec![
+                    Action::Exercise {
+                        contract: held.clone(),
+                        choice: "Archive".into(),
+                        interface_id: None,
+                        consuming: true,
+                        actors: vec![alice.clone()],
+                        choice_observers: Vec::new(),
+                        argument: Some(LfValue::Record(vec![])),
+                        children: vec![],
+                    },
+                    Action::Exercise {
+                        contract: driver.clone(),
+                        choice: "Try".into(),
+                        interface_id: None,
+                        consuming: false,
+                        actors: vec![alice.clone()],
+                        choice_observers: Vec::new(),
+                        argument: Some(LfValue::Record(vec![LfValue::ContractId(
+                            held.contract_id_hex.clone(),
+                        )])),
+                        children: vec![2],
+                    },
+                    Action::Rollback { children: vec![3] },
+                    Action::Fetch {
+                        contract: held.clone(),
+                        actors: vec![alice.clone()],
+                        interface_id: None,
+                    },
+                ],
+                roots: if consume_first {
+                    vec![0, 1]
+                } else {
+                    vec![1, 0]
+                },
+                keys: Vec::new(),
+                temp_ids: Default::default(),
+                package_preference: Default::default(),
+                ledger_time: None,
+            };
+            let member = lme.member();
+            let built = build_transaction(
+                &lctx,
+                &tx,
+                std::slice::from_ref(&lhost),
+                &|_: &str| [member.clone()].into(),
+                std::slice::from_ref(&alice),
+                &format!("try-{req_ts}"),
+                NOW,
+                None,
+                &mut Counter(360 + (req_ts % 100) as u64),
+            )
+            .expect("build Driver.Try tx");
+            let envelopes: Vec<Addressed> = built
+                .envelopes
+                .into_iter()
+                .filter(|(to, _)| to.contains(&member))
+                .collect();
+            rt.step(&delivery(envelopes, req_ts)).unwrap()
+        };
+        // Negative: [Archive(held), Driver.Try(try { fetch held; throw Undo })] -> UsedAfterArchive!
+        let s_try_bad = run_try_tx(&mut open_try_rt(), REQUEST + 16, true);
+        assert!(
+            malformed_with(&s_try_bad, "UsedAfterArchive"),
+            "[consume held, Driver.Try(fetch held)] must fail UsedAfterArchive, got {:?} {:?}",
+            outcome(&s_try_bad),
+            s_try_bad.notes
+        );
+        // Positive control: [Driver.Try(try { fetch held; throw Undo }), Archive(held)] -> Approve!
+        let s_try_ok = run_try_tx(&mut open_try_rt(), REQUEST + 17, false);
+        assert_eq!(
+            outcome(&s_try_ok),
+            Outcome::Approve,
+            "[Driver.Try(fetch held), consume held] must approve: {:?}",
+            s_try_ok.notes
+        );
+    }
+
+    // --- (2c-keyed) Caught `try` body executing `queryNByKey` / `fetchByKey` end-to-end through `Runtime::step` ---
+    {
+        use lf_archive::proto::daml_lf_2::{
+            self, builtin_lit, def_data_type, expr, r#type, BuiltinCon, BuiltinType, DefDataType,
+            DefTemplate, Expr, FieldWithType, InternedDottedName, Module, ModuleId, Package,
+            PackageMetadata, SelfOrImportedPackageId, TemplateChoice, Type, TypeConId, Unit,
+            VarWithType,
+        };
+        use std::collections::HashMap;
+
+        let (mut strs, mut dns) = (Vec::<String>::new(), Vec::<InternedDottedName>::new());
+        let mut s = |t: &str| -> i32 {
+            strs.iter().position(|x| x == t).unwrap_or_else(|| {
+                strs.push(t.into());
+                strs.len() - 1
+            }) as i32
+        };
+        let mut dn = |t: &str| -> i32 {
+            let segs: Vec<i32> = t.split('.').map(&mut s).collect();
+            dns.iter()
+                .position(|d| d.segments_interned_str == segs)
+                .unwrap_or_else(|| {
+                    dns.push(InternedDottedName {
+                        segments_interned_str: segs,
+                    });
+                    dns.len() - 1
+                }) as i32
+        };
+        let ex = |sum: expr::Sum| Expr {
+            sum: Some(sum),
+            ..Default::default()
+        };
+        let upd = |sum: daml_lf_2::update::Sum| {
+            ex(expr::Sum::Update(Box::new(daml_lf_2::Update {
+                sum: Some(sum),
+            })))
+        };
+        let tcon = |m: i32, n: i32| TypeConId {
+            module: Some(ModuleId {
+                package_id: Some(SelfOrImportedPackageId {
+                    sum: Some(daml_lf_2::self_or_imported_package_id::Sum::SelfPackageId(
+                        Unit {},
+                    )),
+                }),
+                module_name_interned_dname: m,
+            }),
+            name_interned_dname: n,
+        };
+        let (m_dn, item_dn, err_dn, pkg_name_s, pkg_ver_s) = (
+            dn("M"),
+            dn("Item"),
+            dn("Boom"),
+            s("try-key-pkg"),
+            s("0.0.1"),
+        );
+        let (this_s, owner_s, tag_s, arg_s, self_s, key_s, ex_s, r_s) = (
+            s("this"),
+            s("owner"),
+            s("tag"),
+            s("arg"),
+            s("self"),
+            s("key"),
+            s("ex"),
+            s("r"),
+        );
+        let (arch_s, try_q_s, try_f_s) = (s("Archive"), s("TryQuery"), s("TryFetchByKey"));
+        let item_tc = tcon(m_dn, item_dn);
+        let err_ty = Type {
+            sum: Some(r#type::Sum::Con(r#type::Con {
+                tycon: Some(tcon(m_dn, err_dn)),
+                args: vec![],
+            })),
+        };
+        let party_ty = Type {
+            sum: Some(r#type::Sum::Builtin(r#type::Builtin {
+                builtin: BuiltinType::Party as i32,
+                args: vec![],
+            })),
+        };
+        let text_ty = Type {
+            sum: Some(r#type::Sum::Builtin(r#type::Builtin {
+                builtin: BuiltinType::Text as i32,
+                args: vec![],
+            })),
+        };
+        let unit_ty = Type {
+            sum: Some(r#type::Sum::Builtin(r#type::Builtin {
+                builtin: BuiltinType::Unit as i32,
+                args: vec![],
+            })),
+        };
+        let owner_e = ex(expr::Sum::RecProj(Box::new(expr::RecProj {
+            tycon: None,
+            field_interned_str: owner_s,
+            record: Some(Box::new(ex(expr::Sum::VarInternedStr(this_s)))),
+        })));
+        let list1 = |v: Expr| {
+            ex(expr::Sum::Cons(Box::new(expr::Cons {
+                r#type: None,
+                front: vec![v],
+                tail: Some(Box::new(ex(expr::Sum::Nil(expr::Nil { r#type: None })))),
+            })))
+        };
+        let unit_e = ex(expr::Sum::BuiltinCon(BuiltinCon::ConUnit as i32));
+        let app1 = |f: Expr, a: Expr| {
+            ex(expr::Sum::App(Box::new(expr::App {
+                fun: Some(Box::new(f)),
+                args: vec![a],
+            })))
+        };
+        let wrap_try = |op: Expr| {
+            let body = upd(daml_lf_2::update::Sum::Block(Box::new(daml_lf_2::Block {
+                bindings: vec![daml_lf_2::Binding {
+                    binder: Some(VarWithType {
+                        var_interned_str: r_s,
+                        r#type: None,
+                    }),
+                    bound: Some(op),
+                }],
+                body: Some(Box::new(ex(expr::Sum::Throw(Box::new(expr::Throw {
+                    return_type: None,
+                    exception_type: Some(err_ty.clone()),
+                    exception_expr: Some(Box::new(unit_e.clone())),
+                }))))),
+            })));
+            upd(daml_lf_2::update::Sum::TryCatch(Box::new(
+                daml_lf_2::update::TryCatch {
+                    return_type: None,
+                    try_expr: Some(Box::new(body)),
+                    var_interned_str: ex_s,
+                    catch_expr: Some(Box::new(ex(expr::Sum::OptionalSome(Box::new(
+                        expr::OptionalSome {
+                            r#type: None,
+                            value: Some(Box::new(upd(daml_lf_2::update::Sum::Pure(Box::new(
+                                daml_lf_2::Pure {
+                                    r#type: None,
+                                    expr: Some(Box::new(unit_e.clone())),
+                                },
+                            ))))),
+                        },
+                    ))))),
+                },
+            )))
+        };
+        let try_query_op = app1(
+            app1(
+                upd(daml_lf_2::update::Sum::QueryNByKey(
+                    daml_lf_2::update::QueryNByKey {
+                        template: Some(item_tc),
+                    },
+                )),
+                ex(expr::Sum::BuiltinLit(daml_lf_2::BuiltinLit {
+                    sum: Some(builtin_lit::Sum::Int64(10)),
+                })),
+            ),
+            owner_e.clone(),
+        );
+        let try_fetch_op = app1(
+            upd(daml_lf_2::update::Sum::FetchByKey(
+                daml_lf_2::update::RetrieveByKey {
+                    template: Some(item_tc),
+                },
+            )),
+            owner_e.clone(),
+        );
+        let mk_choice = |name_s: i32, consuming: bool, body: Expr| TemplateChoice {
+            name_interned_str: name_s,
+            consuming,
+            controllers: Some(list1(owner_e.clone())),
+            arg_binder: Some(VarWithType {
+                var_interned_str: arg_s,
+                r#type: Some(unit_ty.clone()),
+            }),
+            ret_type: Some(unit_ty.clone()),
+            self_binder_interned_str: self_s,
+            update: Some(body),
+            ..Default::default()
+        };
+        let tmpl = DefTemplate {
+            tycon_interned_dname: item_dn,
+            param_interned_str: this_s,
+            precond: Some(ex(expr::Sum::BuiltinCon(BuiltinCon::ConTrue as i32))),
+            signatories: Some(list1(owner_e.clone())),
+            observers: Some(ex(expr::Sum::Nil(expr::Nil { r#type: None }))),
+            choices: vec![
+                mk_choice(
+                    arch_s,
+                    true,
+                    upd(daml_lf_2::update::Sum::Pure(Box::new(daml_lf_2::Pure {
+                        r#type: None,
+                        expr: Some(Box::new(unit_e.clone())),
+                    }))),
+                ),
+                mk_choice(try_q_s, false, wrap_try(try_query_op)),
+                mk_choice(try_f_s, false, wrap_try(try_fetch_op)),
+            ],
+            key: Some(daml_lf_2::def_template::DefKey {
+                r#type: Some(party_ty.clone()),
+                key_expr: Some(owner_e),
+                maintainers: Some(ex(expr::Sum::Abs(Box::new(expr::Abs {
+                    param: vec![VarWithType {
+                        var_interned_str: key_s,
+                        r#type: Some(party_ty.clone()),
+                    }],
+                    body: Some(Box::new(list1(ex(expr::Sum::VarInternedStr(key_s))))),
+                })))),
+            }),
+            ..Default::default()
+        };
+        let item_data = DefDataType {
+            name_interned_dname: item_dn,
+            data_cons: Some(def_data_type::DataCons::Record(def_data_type::Fields {
+                fields: vec![
+                    FieldWithType {
+                        field_interned_str: owner_s,
+                        r#type: Some(party_ty),
+                    },
+                    FieldWithType {
+                        field_interned_str: tag_s,
+                        r#type: Some(text_ty),
+                    },
+                ],
+            })),
+            ..Default::default()
+        };
+        let spkg = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let loaded = lf_archive::LoadedDar {
+            archive: lf_archive::DarArchive {
+                main_dalf_name: "try-key-pkg.dalf".into(),
+                main_package_id: spkg.into(),
+                lf_version: "2.3".into(),
+                package_name: Some("try-key-pkg".into()),
+                package_version: Some("0.0.1".into()),
+                manifest_name: Some("try-key-pkg".into()),
+                manifest_version: Some("0.0.1".into()),
+                dalfs: vec![],
+                modules: vec!["M".into()],
+                module_surfaces: vec![],
+            },
+            packages: HashMap::from([(
+                spkg.into(),
+                Package {
+                    modules: vec![Module {
+                        name_interned_dname: m_dn,
+                        data_types: vec![item_data],
+                        templates: vec![tmpl],
+                        ..Default::default()
+                    }],
+                    interned_strings: strs,
+                    interned_dotted_names: dns,
+                    metadata: Some(PackageMetadata {
+                        name_interned_str: pkg_name_s,
+                        version_interned_str: pkg_ver_s,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )]),
+            package_versions: HashMap::from([(spkg.into(), "2.3".into())]),
+            manifest_dalfs: vec!["try-key-pkg.dalf".into()],
+        };
+        let make_synth_item = |owner: &str, tag: &str, seed: u64| -> StoredContract {
+            let built = build_create(
+                &ctx,
+                &Create {
+                    package_name: "try-key-pkg",
+                    package_id: spkg,
+                    module: vec!["M".into()],
+                    name: vec!["Item".into()],
+                    arg: LfValue::Record(vec![
+                        LfValue::Party(owner.into()),
+                        LfValue::Text(tag.into()),
+                    ]),
+                    hash_arg: HashValue::Record {
+                        module: vec!["M".into()],
+                        name: vec!["Item".into()],
+                        fields: vec![
+                            ("owner".into(), HashValue::Party(owner.into())),
+                            ("tag".into(), HashValue::Text(tag.into())),
+                        ],
+                    },
+                    signatories: vec![owner.into()],
+                    stakeholders: vec![owner.into()],
+                    hosts: vec![host.clone()],
+                    command_id: format!("synth-{tag}"),
+                    key: Some(NewKey {
+                        value: LfValue::Party(owner.into()),
+                        hash_value: HashValue::Party(owner.into()),
+                        maintainers: vec![owner.into()],
+                    }),
+                },
+                NOW,
+                &mut Counter(seed),
+            )
+            .unwrap();
+            StoredContract {
+                contract_id_hex: built.contract_id_hex,
+                instance: built.instance,
+                package_id: spkg.into(),
+                module: vec!["M".into()],
+                name: vec!["Item".into()],
+                signatories: vec![owner.into()],
+                stakeholders: vec![owner.into()],
+            }
+        };
+        let sc1 = make_synth_item(&erin, "a", 370);
+        let sc2 = make_synth_item(&erin, "b", 371);
+        let synth_tmpl = format!("{spkg}:M:Item");
+        let synth_unit_arg = Versioned {
+            version: "2".into(),
+            payload: LfValue::Unit.encode(),
+        }
+        .encode_to_vec();
+        let synth_rk = |ids: &[&str]| {
+            let key_hash = lf_contract_key_hash(
+                "try-key-pkg",
+                &["M".into()],
+                &["Item".into()],
+                &HashValue::Party(erin.clone()),
+            );
+            KeyResolutionWithMaintainers {
+                key: Some(GlobalKey {
+                    template_id: Identifier {
+                        package_id: spkg.into(),
+                        module_name: vec!["M".into()],
+                        name: vec!["Item".into()],
+                    }
+                    .encode_to_vec(),
+                    key: Versioned {
+                        version: "2".into(),
+                        payload: LfValue::Party(erin.clone()).encode(),
+                    }
+                    .encode_to_vec(),
+                    package_name: "try-key-pkg".into(),
+                    hash: key_hash.to_vec(),
+                }),
+                maintainers: vec![erin.clone()],
+                contract_ids: ids.iter().map(|s| (*s).to_string()).collect(),
+            }
+        };
+        let open_synth_rt = || {
+            let mut eng = Engine::empty();
+            eng.add_loaded_dar(&loaded);
+            let config = Config {
+                member: me.member(),
+                encryption_fingerprint: me.encryption_fingerprint(),
+                encryption_secret: *me.encryption_secret(),
+                hosted_parties: vec![erin.clone(), me_uid.clone()],
+                timeouts: Timeouts::default(),
+                submitter_keys: vec![raw_key(&me)],
+                mediator_keys: vec![],
+                peer_encryption_keys: Default::default(),
+                physical_synchronizer_id: SYNC.into(),
+                follow_topology: false,
+                topology_change_delay_micros: 250_000,
+            };
+            let mut rt = Runtime::open(config, eng, None, 0).unwrap();
+            for (idx, c) in [&sc1, &sc2].iter().enumerate() {
+                let req = REQUEST - 30 + idx as i64;
+                rt.ledger
+                    .begin(
+                        req,
+                        canton_participant::view_acs::Effects {
+                            consumes: Vec::new(),
+                            creates: vec![(c.contract_id_hex.clone(), "M:Item".into())],
+                            instances: vec![c.instance.clone()],
+                            remote_events: Vec::new(),
+                        },
+                    )
+                    .unwrap();
+                assert!(rt.ledger.resolve(req, true).unwrap());
+            }
+            rt
+        };
+        let mk_synth_vpd = |target: &StoredContract,
+                            choice: &str,
+                            consuming: bool,
+                            extra_inputs: &[&StoredContract],
+                            rk: Vec<KeyResolutionWithMaintainers>,
+                            seed: u64| {
+            let mut inputs: Vec<(&[u8], bool)> = vec![(&target.instance, consuming)];
+            for extra in extra_inputs {
+                inputs.push((&extra.instance, false));
+            }
+            view_participant_data_of(
+                &inputs,
+                &[],
+                Vec::new(),
+                rk,
+                exercise_description_with_by_key(
+                    &ExerciseSpec {
+                        contract_id_hex: &target.contract_id_hex,
+                        template_id: &synth_tmpl,
+                        choice,
+                        chosen_value: &synth_unit_arg,
+                        actors: &[&erin],
+                        node_seed: &[9u8; 32],
+                        interface_id: None,
+                        package_preference: &[],
+                    },
+                    false,
+                ),
+                &Counter(seed).fresh("vpd-synth"),
+                false,
+            )
+        };
+        // Negative 1: [Fetch(sc1), Exercise(sc2, TryQuery returning [sc2] omitting sc1)] -> KeyStateMachine catches caught `try` QueryNByKey!
+        let fetch_sc1_vpd = view_participant_data_of(
+            &[(&sc1.instance, false)],
+            &[],
+            Vec::new(),
+            Vec::new(),
+            fetch_description_with_by_key(&sc1.contract_id_hex, &[&erin], &synth_tmpl, None, false),
+            &Counter(380).fresh("vpd-fsc1"),
+            false,
+        );
+        let try_q_omit_sc1 = mk_synth_vpd(
+            &sc2,
+            "TryQuery",
+            false,
+            &[],
+            vec![synth_rk(&[&sc2.contract_id_hex])],
+            381,
+        );
+        let s_try_q_bad = step_custom_roots(
+            &mut open_synth_rt(),
+            vec![fetch_sc1_vpd, try_q_omit_sc1],
+            REQUEST + 18,
+            382,
+        );
+        assert!(
+            malformed_with(&s_try_q_bad, "InconsistentContractKey"),
+            "caught try QueryNByKey omitting active sc1 must fail InconsistentContractKey, got {:?} {:?}",
+            outcome(&s_try_q_bad),
+            s_try_q_bad.notes
+        );
+        // Negative 2: [TryQuery returning [sc2, sc1], TryFetchByKey returning [sc1] (non-head)] -> KeyStateMachine catches caught `try` FetchByKey!
+        let try_q_both = mk_synth_vpd(
+            &sc2,
+            "TryQuery",
+            false,
+            &[&sc1],
+            vec![synth_rk(&[&sc2.contract_id_hex, &sc1.contract_id_hex])],
+            383,
+        );
+        let try_f_non_head = mk_synth_vpd(
+            &sc1,
+            "TryFetchByKey",
+            false,
+            &[],
+            vec![synth_rk(&[&sc1.contract_id_hex])],
+            384,
+        );
+        let s_try_f_bad = step_custom_roots(
+            &mut open_synth_rt(),
+            vec![try_q_both, try_f_non_head],
+            REQUEST + 19,
+            385,
+        );
+        assert!(
+            malformed_with(&s_try_f_bad, "InconsistentContractKey"),
+            "caught try FetchByKey resolving to non-head sc1 must fail InconsistentContractKey, got {:?} {:?}",
+            outcome(&s_try_f_bad),
+            s_try_f_bad.notes
+        );
+        // Positive control: [Archive(sc1), TryQuery returning [sc2]] -> Approve!
+        let arch_sc1 = mk_synth_vpd(&sc1, "Archive", true, &[], Vec::new(), 386);
+        let try_q_sc2 = mk_synth_vpd(
+            &sc2,
+            "TryQuery",
+            false,
+            &[],
+            vec![synth_rk(&[&sc2.contract_id_hex])],
+            387,
+        );
+        let s_try_q_ok = step_custom_roots(
+            &mut open_synth_rt(),
+            vec![arch_sc1, try_q_sc2],
+            REQUEST + 20,
+            388,
+        );
+        assert_eq!(
+            outcome(&s_try_q_ok),
+            Outcome::Approve,
+            "[Archive(sc1), caught try QueryNByKey returning [sc2]] must approve: {:?}",
+            s_try_q_ok.notes
+        );
+    }
+}
+
+/// U-21-R3-F1 & U-21-R3-F2 end-to-end security regression tests through `Runtime::step`:
+/// - F1: Forged `GlobalKey.package_name` + matching forged hash on empty `resolved_keys` MUST fail
+///   `KeyDiffers` instead of bypassing `KeyStateMachine`.
+/// - F2: Effectful rolled-back views (`rolled_back=true` Create, `rolled_back=true` consuming Exercise,
+///   and `[Root 0: rolled_back=true Archive(c1), Root 1: QueryN(10, "k")->[]]`) MUST fail `RolledBackEffect`,
+///   while non-effectful rolled-back Fetch/Query views continue to `Approve`.
+#[test]
+fn u21_r3_forged_package_name_and_rolled_back_effects_rejected() {
+    use canton_participant::confirmation_wire::root_hash_message_of_type;
+    use canton_participant::contract_id::{lf_contract_key_hash, HashValue};
+    use canton_participant::contract_wire::LfValue;
+    use canton_participant::merkle_wire::{
+        common_metadata, create_description, exercise_description_with_by_key,
+        fetch_description_with_by_key, gen_transaction_tree, merkle_seq, participant_metadata,
+        submitter_metadata, view_common_data, view_node, view_participant_data_of, ExerciseSpec,
+        LeafNode, QuorumSpec, Seq, SubmitterInfo, Tree,
+    };
+    use canton_participant::submit::NewKey;
+    use canton_participant::view_message::{encrypted_view_message_of_type, light_view_tree};
+    use canton_proto::com::digitalasset::canton::protocol::v30::ViewType;
+    use canton_proto::com::digitalasset::canton::protocol::v31::{
+        view_participant_data::KeyResolutionWithMaintainers, GlobalKey,
+    };
+    use canton_proto::com::digitalasset::daml::lf::{transaction::Versioned, value::Identifier};
+    use prost::Message;
+
+    let qdar = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../contracts/fixtures/querynkey/target/querynkey-view.dar");
+    let qworld = World::open(&qdar).unwrap();
+    let qpkg = qworld.main_package_id().to_string();
+    let me = ParticipantIdentity::generate("u21-r3");
+    let erin = me.party_id("erin");
+    let me_uid = me.uid();
+    let ctx = Context {
+        identity: &me,
+        synchronizer: SYNC,
+        mediator_group: 0,
+        user_id: "u21-r3",
+    };
+    let host = Peer {
+        member: me.member(),
+        encryption_spki: me.encryption_spki().to_vec(),
+        fingerprint: me.encryption_fingerprint(),
+    };
+    let make_item = |label: &str, note: &str, seed: u64| -> StoredContract {
+        let key_val = LfValue::Record(vec![
+            LfValue::Party(erin.clone()),
+            LfValue::Text(label.into()),
+        ]);
+        let key_hash_val = HashValue::Record {
+            module: vec!["DA".into(), "Types".into()],
+            name: vec!["Tuple2".into()],
+            fields: vec![
+                ("_1".into(), HashValue::Party(erin.clone())),
+                ("_2".into(), HashValue::Text(label.into())),
+            ],
+        };
+        let built = build_create(
+            &ctx,
+            &Create {
+                package_name: "querynkey-view",
+                package_id: &qpkg,
+                module: vec!["QueryN".into()],
+                name: vec!["Item".into()],
+                arg: LfValue::Record(vec![
+                    LfValue::Party(erin.clone()),
+                    LfValue::Text(label.into()),
+                    LfValue::Text(note.into()),
+                ]),
+                hash_arg: HashValue::Record {
+                    module: vec!["QueryN".into()],
+                    name: vec!["Item".into()],
+                    fields: vec![
+                        ("owner".into(), HashValue::Party(erin.clone())),
+                        ("label".into(), HashValue::Text(label.into())),
+                        ("note".into(), HashValue::Text(note.into())),
+                    ],
+                },
+                signatories: vec![erin.clone()],
+                stakeholders: vec![erin.clone()],
+                hosts: vec![host.clone()],
+                command_id: format!("r3-create-{label}-{note}"),
+                key: Some(NewKey {
+                    value: key_val,
+                    hash_value: key_hash_val,
+                    maintainers: vec![erin.clone()],
+                }),
+            },
+            NOW,
+            &mut Counter(seed),
+        )
+        .expect("build Item create");
+        StoredContract {
+            contract_id_hex: built.contract_id_hex,
+            instance: built.instance,
+            package_id: qpkg.clone(),
+            module: vec!["QueryN".into()],
+            name: vec!["Item".into()],
+            signatories: vec![erin.clone()],
+            stakeholders: vec![erin.clone()],
+        }
+    };
+    let c1 = make_item("k", "a", 401);
+    let c_other = make_item("other", "x", 402);
+
+    let open_rt = || {
+        let config = Config {
+            member: me.member(),
+            encryption_fingerprint: me.encryption_fingerprint(),
+            encryption_secret: *me.encryption_secret(),
+            hosted_parties: vec![erin.clone(), me_uid.clone()],
+            timeouts: Timeouts::default(),
+            submitter_keys: vec![raw_key(&me)],
+            mediator_keys: vec![],
+            peer_encryption_keys: Default::default(),
+            physical_synchronizer_id: SYNC.into(),
+            follow_topology: false,
+            topology_change_delay_micros: 250_000,
+        };
+        let mut rt = Runtime::open(config, Engine::load(&qdar).unwrap(), None, 0).unwrap();
+        for (idx, c) in [&c1, &c_other].iter().enumerate() {
+            let req = REQUEST - 100 + idx as i64;
+            rt.ledger
+                .begin(
+                    req,
+                    canton_participant::view_acs::Effects {
+                        consumes: Vec::new(),
+                        creates: vec![(c.contract_id_hex.clone(), "QueryN:Item".into())],
+                        instances: vec![c.instance.clone()],
+                        remote_events: Vec::new(),
+                    },
+                )
+                .unwrap();
+            assert!(rt.ledger.resolve(req, true).unwrap());
+        }
+        rt
+    };
+
+    let step_roots = |rt: &mut Runtime, vpds: Vec<LeafNode>, req_ts: i64, seed: u64| {
+        let mut rng = Counter(seed);
+        let submitter = submitter_metadata(
+            &SubmitterInfo {
+                act_as: vec![&erin],
+                user_id: "u21-r3",
+                command_id: &format!("r3-{req_ts}"),
+                submitting_participant_uid: &me_uid,
+                submission_id: None,
+                dedup_duration: (60, 0),
+                max_sequencing_time_micros: NOW + 60_000_000,
+            },
+            &rng.fresh("sub"),
+        );
+        let common = common_metadata(
+            SYNC,
+            0,
+            &rng.fresh("com"),
+            &format!("00000000-0000-4000-8000-{req_ts:012x}"),
+        );
+        let participant = participant_metadata(NOW, NOW, None, &rng.fresh("pm"));
+        let mut informees = vec![erin.as_str(), me_uid.as_str()];
+        informees.sort();
+        let quorum = QuorumSpec {
+            confirmers: informees.iter().map(|p| (*p, 1)).collect(),
+            threshold: informees.len() as i32,
+        };
+        let vnodes: Vec<Tree> = vpds
+            .iter()
+            .map(|vpd| {
+                let vcd =
+                    view_common_data(&informees, std::slice::from_ref(&quorum), &rng.fresh("vcd"));
+                view_node(&Tree::leaf(&vcd), &Tree::leaf(vpd), &Seq::default())
+            })
+            .collect();
+        let full_root_views = merkle_seq(&vnodes);
+        let full_tree = gen_transaction_tree(
+            &Tree::leaf(&submitter),
+            &Tree::leaf(&common),
+            &Tree::leaf(&participant),
+            &full_root_views,
+        );
+        let sig = me.signing_key.sign_bytes(&full_tree.root_hash);
+        let mut envelopes: Vec<Addressed> = Vec::new();
+        for (idx, vn) in vnodes.iter().enumerate() {
+            let masked: Vec<Tree> = vnodes
+                .iter()
+                .enumerate()
+                .map(|(j, other)| {
+                    if j == idx {
+                        other.clone()
+                    } else {
+                        Tree::blinded(other.hash.clone())
+                    }
+                })
+                .collect();
+            let light_tree = gen_transaction_tree(
+                &Tree::leaf(&submitter),
+                &Tree::leaf(&common),
+                &Tree::leaf(&participant),
+                &merkle_seq(&masked),
+            );
+            assert_eq!(light_tree.root_hash, full_tree.root_hash);
+            let enc = encrypted_view_message_of_type(
+                ViewType::Transaction,
+                &light_view_tree(&light_tree),
+                &vn.hash,
+                &rng.fresh("rnd")[..16].try_into().unwrap(),
+                &rng.fresh("iv")[..12].try_into().unwrap(),
+                &[canton_participant::view_message::Recipient {
+                    encryption_spki: me.encryption_spki(),
+                    fingerprint: &me.encryption_fingerprint(),
+                    ecies_iv: rng.fresh("eiv")[..16].try_into().unwrap(),
+                    ecies_ephemeral_scalar: rng.fresh("eeph"),
+                }],
+                SYNC,
+                Some(sig.clone()),
+            );
+            envelopes.push((vec![me.member()], enc));
+        }
+        let rhm = root_hash_message_of_type(ViewType::Transaction, &full_tree.root_hash, SYNC, NOW);
+        envelopes.push((vec![me.member(), "MGR::0".into()], rhm));
+        rt.step(&delivery(envelopes, req_ts)).unwrap()
+    };
+
+    let item_tmpl = format!("{qpkg}:QueryN:Item");
+    let query_arg = Versioned {
+        version: "2".into(),
+        payload: LfValue::Record(vec![LfValue::Int64(10), LfValue::Text("k".into())]).encode(),
+    }
+    .encode_to_vec();
+    let archive_arg = Versioned {
+        version: "2".into(),
+        payload: LfValue::Record(vec![]).encode(),
+    }
+    .encode_to_vec();
+
+    let resolved_entry_with_pkg = |pkg_name: &str, ids: &[&str]| {
+        let key_val = LfValue::Record(vec![
+            LfValue::Party(erin.clone()),
+            LfValue::Text("k".into()),
+        ]);
+        let key_hash = lf_contract_key_hash(
+            pkg_name,
+            &["QueryN".into()],
+            &["Item".into()],
+            &HashValue::Record {
+                module: vec!["DA".into(), "Types".into()],
+                name: vec!["Tuple2".into()],
+                fields: vec![
+                    ("_1".into(), HashValue::Party(erin.clone())),
+                    ("_2".into(), HashValue::Text("k".into())),
+                ],
+            },
+        );
+        KeyResolutionWithMaintainers {
+            key: Some(GlobalKey {
+                template_id: Identifier {
+                    package_id: qpkg.clone(),
+                    module_name: vec!["QueryN".into()],
+                    name: vec!["Item".into()],
+                }
+                .encode_to_vec(),
+                key: Versioned {
+                    version: "2".into(),
+                    payload: key_val.encode(),
+                }
+                .encode_to_vec(),
+                package_name: pkg_name.into(),
+                hash: key_hash.to_vec(),
+            }),
+            maintainers: vec![erin.clone()],
+            contract_ids: ids.iter().map(|s| (*s).to_string()).collect(),
+        }
+    };
+
+    let fetch_c1_vpd = |rolled_back: bool, seed: u64| {
+        view_participant_data_of(
+            &[(&c1.instance, false)],
+            &[],
+            Vec::new(),
+            Vec::new(),
+            fetch_description_with_by_key(&c1.contract_id_hex, &[&erin], &item_tmpl, None, false),
+            &Counter(seed).fresh("vpd-fetch"),
+            rolled_back,
+        )
+    };
+    let query_vpd = |pkg_name: &str, stated: &[&StoredContract], rolled_back: bool, seed: u64| {
+        let mut inputs: Vec<(&[u8], bool)> = vec![(&c_other.instance, false)];
+        let mut ids: Vec<&str> = Vec::new();
+        for c in stated {
+            inputs.push((&c.instance, false));
+            ids.push(&c.contract_id_hex);
+        }
+        view_participant_data_of(
+            &inputs,
+            &[],
+            Vec::new(),
+            vec![resolved_entry_with_pkg(pkg_name, &ids)],
+            exercise_description_with_by_key(
+                &ExerciseSpec {
+                    contract_id_hex: &c_other.contract_id_hex,
+                    template_id: &item_tmpl,
+                    choice: "QueryN",
+                    chosen_value: &query_arg,
+                    actors: &[&erin],
+                    node_seed: &[6u8; 32],
+                    interface_id: None,
+                    package_preference: &[],
+                },
+                false,
+            ),
+            &Counter(seed).fresh("vpd-query"),
+            rolled_back,
+        )
+    };
+    let archive_c1_vpd = |consumed_flag: bool, rolled_back: bool, seed: u64| {
+        view_participant_data_of(
+            &[(&c1.instance, consumed_flag)],
+            &[],
+            Vec::new(),
+            Vec::new(),
+            exercise_description_with_by_key(
+                &ExerciseSpec {
+                    contract_id_hex: &c1.contract_id_hex,
+                    template_id: &item_tmpl,
+                    choice: "Archive",
+                    chosen_value: &archive_arg,
+                    actors: &[&erin],
+                    node_seed: &[5u8; 32],
+                    interface_id: None,
+                    package_preference: &[],
+                },
+                false,
+            ),
+            &Counter(seed).fresh("vpd-arch"),
+            rolled_back,
+        )
+    };
+
+    let any_malformed_with = |step: &Step, text: &str| {
+        assert_eq!(step.to_send.len(), 1, "one answer: {:?}", step.notes);
+        step.to_send[0]
+            .decisions
+            .iter()
+            .any(|d| matches!(&d.outcome, Outcome::Malformed(why) if why.contains(text)))
+    };
+    let all_approved = |step: &Step| {
+        assert_eq!(step.to_send.len(), 1, "one answer: {:?}", step.notes);
+        !step.to_send[0].decisions.is_empty()
+            && step.to_send[0]
+                .decisions
+                .iter()
+                .all(|d| d.outcome == Outcome::Approve)
+    };
+
+    // --- F1: Forged `package_name` + matching forged hash on empty `resolved_keys` -> KeyDiffers ---
+    let s_f1_forged = step_roots(
+        &mut open_rt(),
+        vec![
+            fetch_c1_vpd(false, 410),
+            query_vpd("forged-pkg", &[], false, 411),
+        ],
+        REQUEST + 30,
+        412,
+    );
+    assert!(
+        any_malformed_with(&s_f1_forged, "KeyDiffers"),
+        "forged GlobalKey.package_name on Root 1 must fail KeyDiffers, got {:?} {:?}",
+        s_f1_forged.to_send[0].decisions,
+        s_f1_forged.notes
+    );
+    assert!(
+        !all_approved(&s_f1_forged),
+        "forged GlobalKey.package_name request must not be approved across all views"
+    );
+    // Single-view forged package_name also fails KeyDiffers directly.
+    let s_f1_single = step_roots(
+        &mut open_rt(),
+        vec![query_vpd("forged-pkg", &[], false, 409)],
+        REQUEST + 29,
+        408,
+    );
+    assert!(
+        malformed_with(&s_f1_single, "KeyDiffers"),
+        "single-view forged GlobalKey.package_name must fail KeyDiffers, got {:?} {:?}",
+        outcome(&s_f1_single),
+        s_f1_single.notes
+    );
+    // Contrast: authentic package_name with empty result fails KeyStateMachine (`InconsistentContractKey`).
+    let s_f1_empty = step_roots(
+        &mut open_rt(),
+        vec![
+            fetch_c1_vpd(false, 413),
+            query_vpd("querynkey-view", &[], false, 414),
+        ],
+        REQUEST + 31,
+        415,
+    );
+    assert!(
+        malformed_with(&s_f1_empty, "InconsistentContractKey"),
+        "authentic package_name omitting active c1 must fail InconsistentContractKey, got {:?} {:?}",
+        outcome(&s_f1_empty),
+        s_f1_empty.notes
+    );
+    // Positive control: authentic package_name with [c1] -> Approve across all views.
+    let s_f1_ok = step_roots(
+        &mut open_rt(),
+        vec![
+            fetch_c1_vpd(false, 416),
+            query_vpd("querynkey-view", &[&c1], false, 417),
+        ],
+        REQUEST + 32,
+        418,
+    );
+    assert!(
+        all_approved(&s_f1_ok),
+        "authentic package_name with [c1] must approve all views: {:?} {:?}",
+        s_f1_ok.to_send[0].decisions,
+        s_f1_ok.notes
+    );
+
+    // --- F2-a: `rolled_back = true` Create view -> RolledBackEffect ---
+    let rb_create_vpd = view_participant_data_of(
+        &[],
+        &[(&c1.instance, false)],
+        Vec::new(),
+        Vec::new(),
+        create_description(&c1.contract_id_hex, &[1u8; 32]),
+        &Counter(420).fresh("vpd-rb-create"),
+        true,
+    );
+    let s_f2_create = step_roots(&mut open_rt(), vec![rb_create_vpd], REQUEST + 33, 421);
+    assert!(
+        malformed_with(&s_f2_create, "RolledBackEffect"),
+        "rolled_back=true Create view must fail RolledBackEffect, got {:?} {:?}",
+        outcome(&s_f2_create),
+        s_f2_create.notes
+    );
+
+    // --- F2-b: `rolled_back = true` consuming Exercise (`Archive(c1)`) -> RolledBackEffect ---
+    for (idx, consumed_flag) in [true, false].iter().enumerate() {
+        let s_f2_ex = step_roots(
+            &mut open_rt(),
+            vec![archive_c1_vpd(*consumed_flag, true, 422 + idx as u64)],
+            REQUEST + 34 + idx as i64,
+            425 + idx as u64,
+        );
+        assert!(
+            malformed_with(&s_f2_ex, "RolledBackEffect"),
+            "rolled_back=true Archive(c1) (consumed={consumed_flag}) must fail RolledBackEffect, got {:?} {:?}",
+            outcome(&s_f2_ex),
+            s_f2_ex.notes
+        );
+    }
+
+    // --- F2-c: Exact U-21-R3-F2 bypass `[Root 0: rolled_back=true Archive(c1), Root 1: QueryN(10,"k")->[]]` ---
+    let s_f2_attack = step_roots(
+        &mut open_rt(),
+        vec![
+            archive_c1_vpd(true, true, 430),
+            query_vpd("querynkey-view", &[], false, 431),
+        ],
+        REQUEST + 36,
+        432,
+    );
+    assert!(
+        any_malformed_with(&s_f2_attack, "RolledBackEffect"),
+        "[rolled_back Archive(c1), empty QueryN] must fail RolledBackEffect, got {:?} {:?}",
+        s_f2_attack.to_send[0].decisions,
+        s_f2_attack.notes
+    );
+    assert!(
+        !all_approved(&s_f2_attack),
+        "[rolled_back Archive(c1), empty QueryN] must not approve across all views"
+    );
+
+    // --- F2-d: Positive controls — non-effectful rolled-back Fetch and non-consuming QueryN still Approve ---
+    let s_f2_ok_fetch = step_roots(
+        &mut open_rt(),
+        vec![fetch_c1_vpd(true, 433)],
+        REQUEST + 37,
+        434,
+    );
+    assert!(
+        all_approved(&s_f2_ok_fetch),
+        "non-effectful rolled_back Fetch must approve: {:?} {:?}",
+        s_f2_ok_fetch.to_send[0].decisions,
+        s_f2_ok_fetch.notes
+    );
+    let s_f2_ok_query = step_roots(
+        &mut open_rt(),
+        vec![query_vpd("querynkey-view", &[&c1], true, 435)],
+        REQUEST + 38,
+        436,
+    );
+    assert!(
+        all_approved(&s_f2_ok_query),
+        "non-effectful rolled_back QueryN must approve: {:?} {:?}",
+        s_f2_ok_query.to_send[0].decisions,
+        s_f2_ok_query.notes
+    );
+}
+
+/// U-65 end-to-end integration test through `Runtime::step`:
+/// 1. Same Exercise view querying two templates with **distinct `package_name`s** (`u65-pkg-a`, `u65-pkg-b`)
+///    sharing identical `Module:Template` (`M:Item`) and identical key value (`Party(erin)`) -> `Approve`
+///    (both with distinct contract IDs and with empty results; fails `KeyDiffers` if `package_name` is
+///    dropped from `check_resolved_keys_in_view::find` or if one entry is omitted).
+/// 2. Cross-view `KeyStateMachine`: exhaustive empty query on `u65-pkg-b` does NOT conflict with fetching
+///    `c_a` of `u65-pkg-a` (`Approve`), while fetching `c_b` of `u65-pkg-b` fails `InconsistentContractKey`.
+/// 3. Package upgrade compatibility: `u65-pkg-a` v1 (`pkg_a_v1`) and v2 (`pkg_a_v2`, distinct `package_id`s
+///    sharing `package_name = "u65-pkg-a"`) resolve to the SAME `GlobalKey` entry (`Approve`).
+#[test]
+fn u65_same_view_distinct_package_names_and_upgrade_global_key_conformance() {
+    use canton_participant::confirmation_wire::root_hash_message_of_type;
+    use canton_participant::contract_id::{lf_contract_key_hash, HashValue};
+    use canton_participant::contract_wire::LfValue;
+    use canton_participant::merkle_wire::{
+        common_metadata, exercise_description_with_by_key, fetch_description_with_by_key,
+        gen_transaction_tree, merkle_seq, participant_metadata, submitter_metadata,
+        view_common_data, view_node, view_participant_data_of, ExerciseSpec, LeafNode, QuorumSpec,
+        Seq, SubmitterInfo, Tree,
+    };
+    use canton_participant::submit::NewKey;
+    use canton_participant::view_message::{encrypted_view_message_of_type, light_view_tree};
+    use canton_proto::com::digitalasset::canton::protocol::v30::ViewType;
+    use canton_proto::com::digitalasset::canton::protocol::v31::{
+        view_participant_data::KeyResolutionWithMaintainers, GlobalKey,
+    };
+    use canton_proto::com::digitalasset::daml::lf::{transaction::Versioned, value::Identifier};
+    use lf_archive::proto::daml_lf_2::{
+        self, builtin_lit, def_data_type, expr, r#type, self_or_imported_package_id, BuiltinCon,
+        BuiltinType, DefDataType, DefTemplate, Expr, FieldWithType, InternedDottedName, Module,
+        ModuleId, Package, PackageMetadata, SelfOrImportedPackageId, TemplateChoice, Type,
+        TypeConId, VarWithType,
+    };
+    use prost::Message;
+    use std::collections::HashMap;
+
+    let pkg_a_v1 = "a1".repeat(32);
+    let pkg_b = "b1".repeat(32);
+    let pkg_a_v2 = "a2".repeat(32);
+
+    let build_synth_dar = |pkg_id: &str,
+                           pkg_name: &str,
+                           version: &str,
+                           peer_pkg_id: Option<&str>| {
+        let mut strs: Vec<String> = vec![
+            "".into(),
+            "M".into(),
+            "Item".into(),
+            "owner".into(),
+            "tag".into(),
+            "this".into(),
+            "self".into(),
+            "arg".into(),
+            "key".into(),
+            "r1".into(),
+            "r2".into(),
+            "QuerySelf".into(),
+            "QueryBoth".into(),
+            pkg_name.into(),
+            version.into(),
+        ];
+        let peer_s = peer_pkg_id.map(|p| {
+            let idx = strs.len() as i32;
+            strs.push(p.into());
+            idx
+        });
+        let dns = vec![
+            InternedDottedName {
+                segments_interned_str: vec![1],
+            },
+            InternedDottedName {
+                segments_interned_str: vec![2],
+            },
+        ];
+        let ex = |sum: expr::Sum| Expr {
+            sum: Some(sum),
+            ..Default::default()
+        };
+        let upd = |sum: daml_lf_2::update::Sum| {
+            ex(expr::Sum::Update(Box::new(daml_lf_2::Update {
+                sum: Some(sum),
+            })))
+        };
+        let party_ty = Type {
+            sum: Some(r#type::Sum::Builtin(r#type::Builtin {
+                builtin: BuiltinType::Party as i32,
+                args: vec![],
+            })),
+        };
+        let text_ty = Type {
+            sum: Some(r#type::Sum::Builtin(r#type::Builtin {
+                builtin: BuiltinType::Text as i32,
+                args: vec![],
+            })),
+        };
+        let unit_ty = Type {
+            sum: Some(r#type::Sum::Builtin(r#type::Builtin {
+                builtin: BuiltinType::Unit as i32,
+                args: vec![],
+            })),
+        };
+        let owner_e = ex(expr::Sum::RecProj(Box::new(expr::RecProj {
+            tycon: None,
+            field_interned_str: 3,
+            record: Some(Box::new(ex(expr::Sum::VarInternedStr(5)))),
+        })));
+        let list1 = |v: Expr| {
+            ex(expr::Sum::Cons(Box::new(expr::Cons {
+                r#type: None,
+                front: vec![v],
+                tail: Some(Box::new(ex(expr::Sum::Nil(expr::Nil { r#type: None })))),
+            })))
+        };
+        let unit_e = ex(expr::Sum::BuiltinCon(BuiltinCon::ConUnit as i32));
+        let app1 = |f: Expr, a: Expr| {
+            ex(expr::Sum::App(Box::new(expr::App {
+                fun: Some(Box::new(f)),
+                args: vec![a],
+            })))
+        };
+        let self_tc = TypeConId {
+            module: Some(ModuleId {
+                package_id: Some(SelfOrImportedPackageId {
+                    sum: Some(self_or_imported_package_id::Sum::SelfPackageId(
+                        daml_lf_2::Unit {},
+                    )),
+                }),
+                module_name_interned_dname: 0,
+            }),
+            name_interned_dname: 1,
+        };
+        let q_expr = |tc: TypeConId| {
+            app1(
+                app1(
+                    upd(daml_lf_2::update::Sum::QueryNByKey(
+                        daml_lf_2::update::QueryNByKey { template: Some(tc) },
+                    )),
+                    ex(expr::Sum::BuiltinLit(daml_lf_2::BuiltinLit {
+                        sum: Some(builtin_lit::Sum::Int64(5)),
+                    })),
+                ),
+                owner_e.clone(),
+            )
+        };
+        let mk_choice = |name_s: i32, body: Expr| TemplateChoice {
+            name_interned_str: name_s,
+            consuming: false,
+            controllers: Some(list1(owner_e.clone())),
+            arg_binder: Some(VarWithType {
+                var_interned_str: 7,
+                r#type: Some(unit_ty.clone()),
+            }),
+            ret_type: Some(unit_ty.clone()),
+            self_binder_interned_str: 6,
+            update: Some(body),
+            ..Default::default()
+        };
+        let query_self_body = upd(daml_lf_2::update::Sum::Block(Box::new(daml_lf_2::Block {
+            bindings: vec![daml_lf_2::Binding {
+                binder: Some(VarWithType {
+                    var_interned_str: 9,
+                    r#type: None,
+                }),
+                bound: Some(q_expr(self_tc)),
+            }],
+            body: Some(Box::new(upd(daml_lf_2::update::Sum::Pure(Box::new(
+                daml_lf_2::Pure {
+                    r#type: None,
+                    expr: Some(Box::new(unit_e.clone())),
+                },
+            ))))),
+        })));
+        let mut choices = vec![mk_choice(11, query_self_body)];
+        if let Some(p_idx) = peer_s {
+            let peer_tc = TypeConId {
+                module: Some(ModuleId {
+                    package_id: Some(SelfOrImportedPackageId {
+                        sum: Some(
+                            self_or_imported_package_id::Sum::ImportedPackageIdInternedStr(p_idx),
+                        ),
+                    }),
+                    module_name_interned_dname: 0,
+                }),
+                name_interned_dname: 1,
+            };
+            let query_both_body = upd(daml_lf_2::update::Sum::Block(Box::new(daml_lf_2::Block {
+                bindings: vec![
+                    daml_lf_2::Binding {
+                        binder: Some(VarWithType {
+                            var_interned_str: 9,
+                            r#type: None,
+                        }),
+                        bound: Some(q_expr(self_tc)),
+                    },
+                    daml_lf_2::Binding {
+                        binder: Some(VarWithType {
+                            var_interned_str: 10,
+                            r#type: None,
+                        }),
+                        bound: Some(q_expr(peer_tc)),
+                    },
+                ],
+                body: Some(Box::new(upd(daml_lf_2::update::Sum::Pure(Box::new(
+                    daml_lf_2::Pure {
+                        r#type: None,
+                        expr: Some(Box::new(unit_e)),
+                    },
+                ))))),
+            })));
+            choices.push(mk_choice(12, query_both_body));
+        }
+        let tmpl = DefTemplate {
+            tycon_interned_dname: 1,
+            param_interned_str: 5,
+            precond: Some(ex(expr::Sum::BuiltinCon(BuiltinCon::ConTrue as i32))),
+            signatories: Some(list1(owner_e.clone())),
+            observers: Some(ex(expr::Sum::Nil(expr::Nil { r#type: None }))),
+            choices,
+            key: Some(daml_lf_2::def_template::DefKey {
+                r#type: Some(party_ty.clone()),
+                key_expr: Some(owner_e),
+                maintainers: Some(ex(expr::Sum::Abs(Box::new(expr::Abs {
+                    param: vec![VarWithType {
+                        var_interned_str: 8,
+                        r#type: Some(party_ty.clone()),
+                    }],
+                    body: Some(Box::new(list1(ex(expr::Sum::VarInternedStr(8))))),
+                })))),
+            }),
+            ..Default::default()
+        };
+        let item_data = DefDataType {
+            name_interned_dname: 1,
+            data_cons: Some(def_data_type::DataCons::Record(def_data_type::Fields {
+                fields: vec![
+                    FieldWithType {
+                        field_interned_str: 3,
+                        r#type: Some(party_ty),
+                    },
+                    FieldWithType {
+                        field_interned_str: 4,
+                        r#type: Some(text_ty),
+                    },
+                ],
+            })),
+            ..Default::default()
+        };
+        lf_archive::LoadedDar {
+            archive: lf_archive::DarArchive {
+                main_dalf_name: format!("{pkg_name}-{version}.dalf"),
+                main_package_id: pkg_id.into(),
+                lf_version: "2.3".into(),
+                package_name: Some(pkg_name.into()),
+                package_version: Some(version.into()),
+                manifest_name: Some(pkg_name.into()),
+                manifest_version: Some(version.into()),
+                dalfs: vec![],
+                modules: vec!["M".into()],
+                module_surfaces: vec![],
+            },
+            packages: HashMap::from([(
+                pkg_id.into(),
+                Package {
+                    modules: vec![Module {
+                        name_interned_dname: 0,
+                        data_types: vec![item_data],
+                        templates: vec![tmpl],
+                        ..Default::default()
+                    }],
+                    interned_strings: strs,
+                    interned_dotted_names: dns,
+                    metadata: Some(PackageMetadata {
+                        name_interned_str: 13,
+                        version_interned_str: 14,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )]),
+            package_versions: HashMap::from([(pkg_id.into(), "2.3".into())]),
+            manifest_dalfs: vec![format!("{pkg_name}-{version}.dalf")],
+        }
+    };
+
+    let dar_a_v1 = build_synth_dar(&pkg_a_v1, "u65-pkg-a", "1.0.0", Some(&pkg_b));
+    let dar_b = build_synth_dar(&pkg_b, "u65-pkg-b", "1.0.0", None);
+    let dar_a_v2 = build_synth_dar(&pkg_a_v2, "u65-pkg-a", "2.0.0", None);
+
+    let me = ParticipantIdentity::generate("u65");
+    let erin = me.party_id("erin");
+    let me_uid = me.uid();
+    let ctx = Context {
+        identity: &me,
+        synchronizer: SYNC,
+        mediator_group: 0,
+        user_id: "u65",
+    };
+    let host = Peer {
+        member: me.member(),
+        encryption_spki: me.encryption_spki().to_vec(),
+        fingerprint: me.encryption_fingerprint(),
+    };
+    let make_item = |pkg_id: &str, pkg_name: &str, tag: &str, seed: u64| -> StoredContract {
+        let built = build_create(
+            &ctx,
+            &Create {
+                package_name: pkg_name,
+                package_id: pkg_id,
+                module: vec!["M".into()],
+                name: vec!["Item".into()],
+                arg: LfValue::Record(vec![
+                    LfValue::Party(erin.clone()),
+                    LfValue::Text(tag.into()),
+                ]),
+                hash_arg: HashValue::Record {
+                    module: vec!["M".into()],
+                    name: vec!["Item".into()],
+                    fields: vec![
+                        ("owner".into(), HashValue::Party(erin.clone())),
+                        ("tag".into(), HashValue::Text(tag.into())),
+                    ],
+                },
+                signatories: vec![erin.clone()],
+                stakeholders: vec![erin.clone()],
+                hosts: vec![host.clone()],
+                command_id: format!("u65-create-{pkg_name}-{tag}"),
+                key: Some(NewKey {
+                    value: LfValue::Party(erin.clone()),
+                    hash_value: HashValue::Party(erin.clone()),
+                    maintainers: vec![erin.clone()],
+                }),
+            },
+            NOW,
+            &mut Counter(seed),
+        )
+        .unwrap();
+        StoredContract {
+            contract_id_hex: built.contract_id_hex,
+            instance: built.instance,
+            package_id: pkg_id.into(),
+            module: vec!["M".into()],
+            name: vec!["Item".into()],
+            signatories: vec![erin.clone()],
+            stakeholders: vec![erin.clone()],
+        }
+    };
+    let c_a = make_item(&pkg_a_v1, "u65-pkg-a", "a1", 501);
+    let c_b = make_item(&pkg_b, "u65-pkg-b", "b1", 502);
+    let c_a_v2 = make_item(&pkg_a_v2, "u65-pkg-a", "a2", 503);
+
+    let open_rt = || {
+        let mut eng = Engine::empty();
+        eng.add_loaded_dar(&dar_a_v1);
+        eng.add_loaded_dar(&dar_b);
+        eng.add_loaded_dar(&dar_a_v2);
+        let config = Config {
+            member: me.member(),
+            encryption_fingerprint: me.encryption_fingerprint(),
+            encryption_secret: *me.encryption_secret(),
+            hosted_parties: vec![erin.clone(), me_uid.clone()],
+            timeouts: Timeouts::default(),
+            submitter_keys: vec![raw_key(&me)],
+            mediator_keys: vec![],
+            peer_encryption_keys: Default::default(),
+            physical_synchronizer_id: SYNC.into(),
+            follow_topology: false,
+            topology_change_delay_micros: 250_000,
+        };
+        let mut rt = Runtime::open(config, eng, None, 0).unwrap();
+        for (idx, c) in [&c_a, &c_b, &c_a_v2].iter().enumerate() {
+            let req = REQUEST - 50 + idx as i64;
+            rt.ledger
+                .begin(
+                    req,
+                    canton_participant::view_acs::Effects {
+                        consumes: Vec::new(),
+                        creates: vec![(c.contract_id_hex.clone(), "M:Item".into())],
+                        instances: vec![c.instance.clone()],
+                        remote_events: Vec::new(),
+                    },
+                )
+                .unwrap();
+            assert!(rt.ledger.resolve(req, true).unwrap());
+        }
+        rt
+    };
+
+    let step_roots = |rt: &mut Runtime, vpds: Vec<LeafNode>, req_ts: i64, seed: u64| {
+        let mut rng = Counter(seed);
+        let submitter = submitter_metadata(
+            &SubmitterInfo {
+                act_as: vec![&erin],
+                user_id: "u65",
+                command_id: &format!("u65-{req_ts}"),
+                submitting_participant_uid: &me_uid,
+                submission_id: None,
+                dedup_duration: (60, 0),
+                max_sequencing_time_micros: NOW + 60_000_000,
+            },
+            &rng.fresh("sub"),
+        );
+        let common = common_metadata(
+            SYNC,
+            0,
+            &rng.fresh("com"),
+            &format!("00000000-0000-4000-8000-{req_ts:012x}"),
+        );
+        let participant = participant_metadata(NOW, NOW, None, &rng.fresh("pm"));
+        let mut informees = vec![erin.as_str(), me_uid.as_str()];
+        informees.sort();
+        let quorum = QuorumSpec {
+            confirmers: informees.iter().map(|p| (*p, 1)).collect(),
+            threshold: informees.len() as i32,
+        };
+        let vnodes: Vec<Tree> = vpds
+            .iter()
+            .map(|vpd| {
+                let vcd =
+                    view_common_data(&informees, std::slice::from_ref(&quorum), &rng.fresh("vcd"));
+                view_node(&Tree::leaf(&vcd), &Tree::leaf(vpd), &Seq::default())
+            })
+            .collect();
+        let full_tree = gen_transaction_tree(
+            &Tree::leaf(&submitter),
+            &Tree::leaf(&common),
+            &Tree::leaf(&participant),
+            &merkle_seq(&vnodes),
+        );
+        let sig = me.signing_key.sign_bytes(&full_tree.root_hash);
+        let mut envelopes: Vec<Addressed> = Vec::new();
+        for (idx, vn) in vnodes.iter().enumerate() {
+            let masked: Vec<Tree> = vnodes
+                .iter()
+                .enumerate()
+                .map(|(j, other)| {
+                    if j == idx {
+                        other.clone()
+                    } else {
+                        Tree::blinded(other.hash.clone())
+                    }
+                })
+                .collect();
+            let light_tree = gen_transaction_tree(
+                &Tree::leaf(&submitter),
+                &Tree::leaf(&common),
+                &Tree::leaf(&participant),
+                &merkle_seq(&masked),
+            );
+            let enc = encrypted_view_message_of_type(
+                ViewType::Transaction,
+                &light_view_tree(&light_tree),
+                &vn.hash,
+                &rng.fresh("rnd")[..16].try_into().unwrap(),
+                &rng.fresh("iv")[..12].try_into().unwrap(),
+                &[canton_participant::view_message::Recipient {
+                    encryption_spki: me.encryption_spki(),
+                    fingerprint: &me.encryption_fingerprint(),
+                    ecies_iv: rng.fresh("eiv")[..16].try_into().unwrap(),
+                    ecies_ephemeral_scalar: rng.fresh("eeph"),
+                }],
+                SYNC,
+                Some(sig.clone()),
+            );
+            envelopes.push((vec![me.member()], enc));
+        }
+        let rhm = root_hash_message_of_type(ViewType::Transaction, &full_tree.root_hash, SYNC, NOW);
+        envelopes.push((vec![me.member(), "MGR::0".into()], rhm));
+        rt.step(&delivery(envelopes, req_ts)).unwrap()
+    };
+
+    let unit_arg = Versioned {
+        version: "2".into(),
+        payload: LfValue::Unit.encode(),
+    }
+    .encode_to_vec();
+    let rk_of = |pkg_id: &str, pkg_name: &str, ids: &[&str]| KeyResolutionWithMaintainers {
+        key: Some(GlobalKey {
+            template_id: Identifier {
+                package_id: pkg_id.into(),
+                module_name: vec!["M".into()],
+                name: vec!["Item".into()],
+            }
+            .encode_to_vec(),
+            key: Versioned {
+                version: "2".into(),
+                payload: LfValue::Party(erin.clone()).encode(),
+            }
+            .encode_to_vec(),
+            package_name: pkg_name.into(),
+            hash: lf_contract_key_hash(
+                pkg_name,
+                &["M".into()],
+                &["Item".into()],
+                &HashValue::Party(erin.clone()),
+            )
+            .to_vec(),
+        }),
+        maintainers: vec![erin.clone()],
+        contract_ids: ids.iter().map(|s| (*s).to_string()).collect(),
+    };
+    let ex_vpd = |target: &StoredContract,
+                  choice: &str,
+                  extras: &[&StoredContract],
+                  rk: Vec<KeyResolutionWithMaintainers>,
+                  seed: u64| {
+        let mut inputs: Vec<(&[u8], bool)> = vec![(&target.instance, false)];
+        for e in extras {
+            inputs.push((&e.instance, false));
+        }
+        let tmpl = format!("{}:M:Item", target.package_id);
+        view_participant_data_of(
+            &inputs,
+            &[],
+            Vec::new(),
+            rk,
+            exercise_description_with_by_key(
+                &ExerciseSpec {
+                    contract_id_hex: &target.contract_id_hex,
+                    template_id: &tmpl,
+                    choice,
+                    chosen_value: &unit_arg,
+                    actors: &[&erin],
+                    node_seed: &[7u8; 32],
+                    interface_id: None,
+                    package_preference: &[],
+                },
+                false,
+            ),
+            &Counter(seed).fresh("vpd-u65"),
+            false,
+        )
+    };
+    let fetch_vpd = |target: &StoredContract, seed: u64| {
+        let tmpl = format!("{}:M:Item", target.package_id);
+        view_participant_data_of(
+            &[(&target.instance, false)],
+            &[],
+            Vec::new(),
+            Vec::new(),
+            fetch_description_with_by_key(&target.contract_id_hex, &[&erin], &tmpl, None, false),
+            &Counter(seed).fresh("vpd-u65-fetch"),
+            false,
+        )
+    };
+    let all_approved = |step: &Step| {
+        assert_eq!(step.to_send.len(), 1, "one answer: {:?}", step.notes);
+        !step.to_send[0].decisions.is_empty()
+            && step.to_send[0]
+                .decisions
+                .iter()
+                .all(|d| d.outcome == Outcome::Approve)
+    };
+
+    // 1. Same view queries u65-pkg-a:M:Item (-> [c_a]) AND u65-pkg-b:M:Item (-> [c_b]) with identical key -> Approve!
+    let s_both_ok = step_roots(
+        &mut open_rt(),
+        vec![ex_vpd(
+            &c_a,
+            "QueryBoth",
+            &[&c_b],
+            vec![
+                rk_of(&pkg_a_v1, "u65-pkg-a", &[&c_a.contract_id_hex]),
+                rk_of(&pkg_b, "u65-pkg-b", &[&c_b.contract_id_hex]),
+            ],
+            510,
+        )],
+        REQUEST + 40,
+        511,
+    );
+    assert!(
+        all_approved(&s_both_ok),
+        "same view querying two distinct package_names with same template+key must approve: {:?} {:?}",
+        s_both_ok.to_send[0].decisions,
+        s_both_ok.notes
+    );
+
+    // 2. Negative control: omitting u65-pkg-b from resolved_keys -> Malformed(KeyDiffers).
+    let s_missing_b = step_roots(
+        &mut open_rt(),
+        vec![ex_vpd(
+            &c_a,
+            "QueryBoth",
+            &[],
+            vec![rk_of(&pkg_a_v1, "u65-pkg-a", &[&c_a.contract_id_hex])],
+            512,
+        )],
+        REQUEST + 41,
+        513,
+    );
+    assert!(
+        malformed_with(&s_missing_b, "KeyDiffers"),
+        "omitting second package_name entry must fail KeyDiffers, got {:?} {:?}",
+        outcome(&s_missing_b),
+        s_missing_b.notes
+    );
+
+    // 3. Cross-view KeyStateMachine separation: exhaustive empty query on u65-pkg-b does NOT taint u65-pkg-a,
+    //    but DOES reject fetching c_b of u65-pkg-b with InconsistentContractKey.
+    let s_cross_ok = step_roots(
+        &mut open_rt(),
+        vec![
+            ex_vpd(
+                &c_a,
+                "QueryBoth",
+                &[],
+                vec![
+                    rk_of(&pkg_a_v1, "u65-pkg-a", &[&c_a.contract_id_hex]),
+                    rk_of(&pkg_b, "u65-pkg-b", &[]),
+                ],
+                514,
+            ),
+            fetch_vpd(&c_a, 515),
+        ],
+        REQUEST + 42,
+        516,
+    );
+    assert!(
+        all_approved(&s_cross_ok),
+        "empty exhaustive query on u65-pkg-b must not conflict with u65-pkg-a fetch: {:?} {:?}",
+        s_cross_ok.to_send[0].decisions,
+        s_cross_ok.notes
+    );
+    let s_cross_bad = step_roots(
+        &mut open_rt(),
+        vec![
+            ex_vpd(
+                &c_a,
+                "QueryBoth",
+                &[],
+                vec![
+                    rk_of(&pkg_a_v1, "u65-pkg-a", &[&c_a.contract_id_hex]),
+                    rk_of(&pkg_b, "u65-pkg-b", &[]),
+                ],
+                517,
+            ),
+            fetch_vpd(&c_b, 518),
+        ],
+        REQUEST + 43,
+        519,
+    );
+    assert!(
+        malformed_with(&s_cross_bad, "InconsistentContractKey"),
+        "empty exhaustive query on u65-pkg-b followed by fetching c_b must fail InconsistentContractKey, got {:?} {:?}",
+        outcome(&s_cross_bad),
+        s_cross_bad.notes
+    );
+
+    // 4. Package upgrade compatibility: exercising c_a_v2 (pkg_a_v2, package_name "u65-pkg-a") queries
+    //    M:Item under pkg_a_v2 while resolved_keys encodes GlobalKey.template_id with pkg_a_v1 -> Approve!
+    let s_upgrade_ok = step_roots(
+        &mut open_rt(),
+        vec![ex_vpd(
+            &c_a_v2,
+            "QuerySelf",
+            &[&c_a],
+            vec![rk_of(
+                &pkg_a_v1,
+                "u65-pkg-a",
+                &[&c_a_v2.contract_id_hex, &c_a.contract_id_hex],
+            )],
+            520,
+        )],
+        REQUEST + 44,
+        521,
+    );
+    assert!(
+        all_approved(&s_upgrade_ok),
+        "upgraded package_id sharing package_name must resolve to same GlobalKey entry: {:?} {:?}",
+        s_upgrade_ok.to_send[0].decisions,
+        s_upgrade_ok.notes
+    );
+
+    // 5. U-65-R1-F2 negative control: forged wire `fci.package_name = "spoofed-pkg"` (with matching
+    //    key hash and Unicum under "spoofed-pkg") must NOT pass Root 0 Fetch-by-ID to split
+    //    `KeyStateMachine` from Root 1's exhaustive empty `QuerySelf` under "u65-pkg-a".
+    let c_spoofed = make_item(&pkg_a_v1, "spoofed-pkg", "spoof", 522);
+    let mut rt_f2 = open_rt();
+    let req_seed = REQUEST - 40;
+    rt_f2
+        .ledger
+        .begin(
+            req_seed,
+            canton_participant::view_acs::Effects {
+                consumes: Vec::new(),
+                creates: vec![(c_spoofed.contract_id_hex.clone(), "M:Item".into())],
+                instances: vec![c_spoofed.instance.clone()],
+                remote_events: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert!(rt_f2.ledger.resolve(req_seed, true).unwrap());
+    let s_f2_spoof = step_roots(
+        &mut rt_f2,
+        vec![
+            fetch_vpd(&c_spoofed, 523),
+            ex_vpd(
+                &c_a,
+                "QuerySelf",
+                &[],
+                vec![rk_of(&pkg_a_v1, "u65-pkg-a", &[])],
+                524,
+            ),
+        ],
+        REQUEST + 45,
+        525,
+    );
+    assert!(
+        s_f2_spoof.to_send[0]
+            .decisions
+            .iter()
+            .any(|d| matches!(&d.outcome, Outcome::Malformed(why) if why.contains("package_name"))),
+        "forged fci.package_name on Root 0 Fetch must fail Malformed(package_name), got {:?} {:?}",
+        s_f2_spoof.to_send[0].decisions,
+        s_f2_spoof.notes
+    );
+    assert!(
+        !all_approved(&s_f2_spoof),
+        "forged fci.package_name request must not approve across all views"
+    );
+
+    // 6. U-65-R1-F3 negative controls:
+    //    (a) Rolled-back non-consuming Exercise with forged non-root `core_inputs[1].consumed = true` -> RolledBackEffect.
+    let rb_forged_nonroot_consumed = view_participant_data_of(
+        &[(&c_a.instance, false), (&c_b.instance, true)],
+        &[],
+        Vec::new(),
+        vec![rk_of(&pkg_a_v1, "u65-pkg-a", &[&c_a.contract_id_hex])],
+        exercise_description_with_by_key(
+            &ExerciseSpec {
+                contract_id_hex: &c_a.contract_id_hex,
+                template_id: &format!("{pkg_a_v1}:M:Item"),
+                choice: "QuerySelf",
+                chosen_value: &unit_arg,
+                actors: &[&erin],
+                node_seed: &[8u8; 32],
+                interface_id: None,
+                package_preference: &[],
+            },
+            false,
+        ),
+        &Counter(526).fresh("vpd-f3-nonroot"),
+        true,
+    );
+    let s_f3_nonroot = step_roots(
+        &mut open_rt(),
+        vec![rb_forged_nonroot_consumed],
+        REQUEST + 46,
+        527,
+    );
+    assert!(
+        malformed_with(&s_f3_nonroot, "RolledBackEffect"),
+        "rolled_back Exercise with forged non-root consumed input must fail RolledBackEffect, got {:?} {:?}",
+        outcome(&s_f3_nonroot),
+        s_f3_nonroot.notes
+    );
+
+    //    (b) Rolled-back non-consuming Exercise with non-empty `created_in_subview_archived_in_core` -> RolledBackEffect.
+    let rb_forged_archived_in_core = view_participant_data_of(
+        &[(&c_a.instance, false)],
+        &[],
+        vec![c_b.contract_id_hex.clone()],
+        vec![rk_of(&pkg_a_v1, "u65-pkg-a", &[&c_a.contract_id_hex])],
+        exercise_description_with_by_key(
+            &ExerciseSpec {
+                contract_id_hex: &c_a.contract_id_hex,
+                template_id: &format!("{pkg_a_v1}:M:Item"),
+                choice: "QuerySelf",
+                chosen_value: &unit_arg,
+                actors: &[&erin],
+                node_seed: &[8u8; 32],
+                interface_id: None,
+                package_preference: &[],
+            },
+            false,
+        ),
+        &Counter(528).fresh("vpd-f3-subview-arch"),
+        true,
+    );
+    let s_f3_arch = step_roots(
+        &mut open_rt(),
+        vec![rb_forged_archived_in_core],
+        REQUEST + 47,
+        529,
+    );
+    assert!(
+        malformed_with(&s_f3_arch, "RolledBackEffect"),
+        "rolled_back Exercise with created_in_subview_archived_in_core must fail RolledBackEffect, got {:?} {:?}",
+        outcome(&s_f3_arch),
+        s_f3_arch.notes
+    );
+
+    //    (c) Fetch view with non-empty `created_in_subview_archived_in_core` -> ActionDiffers.
+    let fetch_forged_archived = view_participant_data_of(
+        &[(&c_a.instance, false)],
+        &[],
+        vec![c_b.contract_id_hex.clone()],
+        Vec::new(),
+        fetch_description_with_by_key(
+            &c_a.contract_id_hex,
+            &[&erin],
+            &format!("{pkg_a_v1}:M:Item"),
+            None,
+            false,
+        ),
+        &Counter(530).fresh("vpd-f3-fetch-arch"),
+        false,
+    );
+    let s_f3_fetch = step_roots(
+        &mut open_rt(),
+        vec![fetch_forged_archived],
+        REQUEST + 48,
+        531,
+    );
+    assert!(
+        malformed_with(&s_f3_fetch, "ActionDiffers"),
+        "Fetch view with created_in_subview_archived_in_core must fail ActionDiffers, got {:?} {:?}",
+        outcome(&s_f3_fetch),
+        s_f3_fetch.notes
+    );
 }

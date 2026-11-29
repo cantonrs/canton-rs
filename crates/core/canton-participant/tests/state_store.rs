@@ -40,6 +40,29 @@ fn the_directory_store_keeps_lines() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn the_directory_store_recovers_partial_tail_via_atomic_write_before_append() {
+    let dir = std::env::temp_dir().join(format!("state-store-u67-tail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = FileStore::new(&dir).unwrap();
+    // Simulate a crash leaving an unterminated trailing line on disk.
+    std::fs::write(
+        dir.join("contracts.journal"),
+        "+\tc1\n+\tpartial-crash-tail",
+    )
+    .unwrap();
+    let raw = store.read("contracts.journal").unwrap().unwrap();
+    let good = raw.rfind('\n').map_or(0, |i| i + 1);
+    assert!(good < raw.len());
+    store.write("contracts.journal", &raw[..good]).unwrap();
+    store.append("contracts.journal", "-\tc1").unwrap();
+    assert_eq!(
+        store.read("contracts.journal").unwrap().as_deref(),
+        Some("+\tc1\n-\tc1\n")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "postgres")]
 #[test]
 fn the_database_store_keeps_lines_and_lets_one_node_of_a_name_run() {

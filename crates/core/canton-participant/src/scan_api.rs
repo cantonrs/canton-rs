@@ -63,20 +63,41 @@ pub struct UpdateHistory {
     updates: Vec<((i64, (i64, u32)), Json)>,
     contracts: Option<ContractState>,
     forced_snapshots: std::sync::Mutex<std::collections::BTreeMap<(i64, (i64, u32)), String>>,
+    local_preapprovals:
+        std::sync::Mutex<std::collections::BTreeMap<(String, String), LocalTransferPreapproval>>,
 }
 
 /// What the contract endpoints answer from (S-SPL-009): the active contracts the history leaves, the official DARs the blobs are encoded on,
 /// and the contract salt of each contract (hex contract id to `authentication_data`).
 struct ContractState {
     acs: lf_eval::scan_state::Acs,
+    /// Full active contract set across all templates (including `AmuletAllocationV2` and
+    /// `TestTokenV2` templates outside `SCAN_ACS_TEMPLATES`).
+    all_acs: lf_eval::scan_state::Acs,
     worlds: Vec<lf_eval::World>,
     authentication_data: std::collections::HashMap<String, Vec<u8>>,
+    /// Optional pre-encoded `created_event_blob`s (e.g. from Ledger API JSON v2 active contracts
+    /// for local DA Registry / CIP-112 instruments whose DARs are not mounted in `worlds`).
+    prebuilt_blobs: std::collections::HashMap<String, String>,
     dso_info: DsoInfoConfig,
 }
 
 impl ContractState {
     /// A contract as the scan app prints it with its synchronizer (`ContractWithState`), its blob encoded on the loaded DARs.
     fn render(&self, c: &lf_eval::scan_state::ActiveContract) -> Result<Json, String> {
+        if let Some(blob) = self.prebuilt_blobs.get(&c.contract_id) {
+            let created_at = lf_eval::typed_json::format_timestamp_micros(c.created_at_micros);
+            return Ok(serde_json::json!({
+                "contract": {
+                    "template_id": c.template_id,
+                    "contract_id": c.contract_id,
+                    "payload": c.payload,
+                    "created_event_blob": blob,
+                    "created_at": created_at,
+                },
+                "domain_id": c.synchronizer_id,
+            }));
+        }
         let (package, template) = c.template_id.split_once(':').ok_or("no package")?;
         let auth = self
             .authentication_data
@@ -93,6 +114,8 @@ impl ContractState {
 }
 
 mod registry;
+
+pub use registry::LocalTransferPreapproval;
 
 /// What `GET /v0/dso` states that no update does: the scan app's configuration (its SV user, its SV party, the first round).
 #[derive(Clone)]
@@ -148,7 +171,90 @@ impl UpdateHistory {
             updates: keyed,
             contracts: None,
             forced_snapshots: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            local_preapprovals: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
+    }
+
+    /// Seed local DA Registry transfer preapproval policies (for non-Amulet presets such as `da-registry-local`).
+    pub fn with_local_preapprovals(
+        self,
+        policies: impl IntoIterator<Item = LocalTransferPreapproval>,
+    ) -> Self {
+        {
+            let mut guard = self
+                .local_preapprovals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for policy in policies {
+                let key = (policy.receiver.clone(), policy.instrument_id.clone());
+                guard.insert(key, policy);
+            }
+        }
+        self
+    }
+
+    /// Insert or replace a local DA Registry transfer preapproval policy.
+    pub fn set_local_preapproval(&self, policy: LocalTransferPreapproval) {
+        let mut guard = self
+            .local_preapprovals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (policy.receiver.clone(), policy.instrument_id.clone());
+        guard.insert(key, policy);
+    }
+
+    /// Remove local DA Registry transfer preapproval policy(ies) for `receiver` (and optional `instrument_id`).
+    pub fn cancel_local_preapproval(&self, receiver: &str, instrument_id: Option<&str>) -> bool {
+        let mut guard = self
+            .local_preapprovals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match instrument_id {
+            Some(inst) => guard
+                .remove(&(receiver.to_string(), inst.to_string()))
+                .is_some(),
+            None => {
+                let before = guard.len();
+                guard.retain(|(r, _), _| r != receiver);
+                guard.len() != before
+            }
+        }
+    }
+
+    /// Lookup an active, strictly non-expired (`expires_at_micros > now_micros`) local DA Registry preapproval policy.
+    pub fn lookup_local_preapproval(
+        &self,
+        receiver: &str,
+        instrument_id: Option<&str>,
+        now_micros: i64,
+    ) -> Option<LocalTransferPreapproval> {
+        let guard = self
+            .local_preapprovals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(inst) = instrument_id {
+            if let Some(p) = guard.get(&(receiver.to_string(), inst.to_string())) {
+                if p.expires_at_micros > now_micros {
+                    return Some(p.clone());
+                }
+            }
+            if let Some(p) = guard.get(&(receiver.to_string(), "*".to_string())) {
+                if p.expires_at_micros > now_micros {
+                    return Some(p.clone());
+                }
+            }
+            return None;
+        }
+        guard
+            .iter()
+            .filter(|((r, _), p)| r == receiver && p.expires_at_micros > now_micros)
+            .map(|(_, p)| p.clone())
+            .max_by(|a, b| {
+                a.created_at_micros
+                    .cmp(&b.created_at_micros)
+                    .then_with(|| a.expires_at_micros.cmp(&b.expires_at_micros))
+                    .then_with(|| a.policy_id.cmp(&b.policy_id))
+            })
     }
 
     /// Also answers the contract endpoints (`/v0/amulet-rules`, `/v0/dso-party-id`, ...) from the contracts the history leaves active.
@@ -160,11 +266,22 @@ impl UpdateHistory {
         let updates: Vec<Json> = self.updates.iter().map(|(_, u)| u.clone()).collect();
         self.contracts = Some(ContractState {
             acs: lf_eval::scan_state::Acs::from_updates(&updates)?,
+            all_acs: lf_eval::scan_state::Acs::all_from_updates(&updates)?,
             worlds,
             authentication_data,
+            prebuilt_blobs: std::collections::HashMap::new(),
             dso_info: DsoInfoConfig::default(),
         });
         Ok(self)
+    }
+
+    /// Supply pre-encoded `created_event_blob`s by contract id (after [`UpdateHistory::with_contracts`])
+    /// for local DA Registry / CIP-112 contracts already decoded via the Ledger API.
+    pub fn with_prebuilt_blobs(mut self, blobs: std::collections::HashMap<String, String>) -> Self {
+        if let Some(state) = self.contracts.as_mut() {
+            state.prebuilt_blobs = blobs;
+        }
+        self
     }
 
     /// The configuration `GET /v0/dso` states (after [`UpdateHistory::with_contracts`]).
@@ -261,10 +378,16 @@ impl UpdateHistory {
     /// [CANTON-NOTE: LIMITATION] Another path or method is answered `404` `{"error": "Not found"}` and `405` `{"error": "Method not allowed"}`:
     /// the official app's words for them were not recorded.
     pub fn handle(&self, method: &str, path: &str, body: &str) -> Response {
+        self.handle_at(method, path, body, system_now_micros())
+    }
+
+    /// Deterministic clock variant of [`UpdateHistory::handle`] using caller-provided `now_micros`
+    /// for open-round selection and strict `TransferPreapproval` expiry checks (`expires_at > now_micros`).
+    pub fn handle_at(&self, method: &str, path: &str, body: &str, now_micros: i64) -> Response {
         // the Token Standard registry is served at the root of the scan app, beside `/api/scan` (the official app does the same)
         if let Some(route) = path.strip_prefix("/registry/") {
             let (route, query) = route.split_once('?').unwrap_or((route, ""));
-            return self.registry_endpoint(method, route, query, body);
+            return self.registry_endpoint_at(method, route, query, body, now_micros);
         }
         let Some(route) = path.strip_prefix("/api/scan") else {
             return Response::json(404, &serde_json::json!({"error": "Not found"}));
@@ -286,7 +409,7 @@ impl UpdateHistory {
             ("POST", "/v2/state/acs") | ("POST", "/v0/state/acs") => return self.state_acs(body),
             _ => {
                 return self
-                    .contract_endpoint(method, route, query, body)
+                    .contract_endpoint(method, route, query, body, now_micros)
                     .unwrap_or_else(|| {
                         Response::json(404, &serde_json::json!({"error": "Not found"}))
                     })
@@ -311,14 +434,15 @@ impl UpdateHistory {
     /// The endpoints that answer with contracts, over the active set (S-SPL-009); `None` for a path that is not one of them.
     ///
     /// [CANTON-NOTE: SEMANTICS] Source: `HttpScanHandler` (`getAmuletRules`, `getAnsRules`, `getExternalPartyAmuletRules`, `getDsoPartyId`,
-    /// `listAmuletPriceVotes`, `listUnclaimedDevelopmentFundCoupons`). A rules endpoint leaves the contract out when the request's cached
-    /// contract id is the active one. The lists are in creation order.
+    /// `listAmuletPriceVotes`, `listUnclaimedDevelopmentFundCoupons`, `lookupTransferPreapprovalByParty`). A rules endpoint leaves the contract
+    /// out when the request's cached contract id is the active one. The lists are in creation order.
     fn contract_endpoint(
         &self,
         method: &str,
         route: &str,
         query: &str,
         body: &str,
+        now_micros: i64,
     ) -> Option<Response> {
         let state = self.contracts.as_ref()?;
         let render = |c: &lf_eval::scan_state::ActiveContract| state.render(c);
@@ -613,6 +737,28 @@ impl UpdateHistory {
                 match apps {
                     Ok(v) => Response::json(200, &serde_json::json!({ "featured_apps": v })),
                     Err(e) => failed(e),
+                }
+            }
+            ("GET", p) if p.starts_with("/v0/transfer-preapprovals/by-party/") => {
+                let raw_party = p.trim_start_matches("/v0/transfer-preapprovals/by-party/");
+                let party = percent_decode_str(raw_party);
+                let dso = state.dso();
+                if let Some(pre) =
+                    state.active_transfer_preapproval(&party, dso.as_deref(), now_micros)
+                {
+                    match render(pre) {
+                        Ok(v) => {
+                            Response::json(200, &serde_json::json!({ "transfer_preapproval": v }))
+                        }
+                        Err(e) => failed(e),
+                    }
+                } else {
+                    Response::json(
+                        404,
+                        &serde_json::json!({
+                            "error": format!("No TransferPreapproval found for party: {party}")
+                        }),
+                    )
                 }
             }
             _ => return None,
@@ -970,6 +1116,32 @@ impl UpdateHistory {
         }
         Response::json(200, &resp)
     }
+}
+
+fn system_now_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+}
+
+pub(super) fn percent_decode_str(raw: &str) -> String {
+    let mut bytes = Vec::with_capacity(raw.len());
+    let src = raw.as_bytes();
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == b'%' && i + 2 < src.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&src[i + 1..i + 3]) {
+                if let Ok(byte) = u8::from_str_radix(hex_str, 16) {
+                    bytes.push(byte);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        bytes.push(src[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn query_param(query: &str, name: &str) -> Option<String> {

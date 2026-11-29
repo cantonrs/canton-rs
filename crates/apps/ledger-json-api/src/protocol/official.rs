@@ -1,5 +1,5 @@
 use super::NodeCommitter;
-use crate::service::{ApiError, ExecutionService, ProtocolCommitter, RemoteApplied, RemoteCreated};
+use crate::service::{ApiError, ExecutionService, RemoteApplied, RemoteCreated};
 
 /// The Daml value inside a stored `Versioned` message (field 2; field 1 is the version text).
 fn versioned_value(bytes: &[u8]) -> Result<&[u8], String> {
@@ -67,22 +67,23 @@ fn exercise_info(
 /// One engine over all the DARs of an official participant's database.
 ///
 /// [CANTON-NOTE: WHY] The service runs one DAR at a time, the contracts of an official participant are of several.
-fn official_engine(
-    dars: &[Vec<u8>],
+fn official_engine<B: AsRef<[u8]>>(
+    dars: &[B],
 ) -> Result<Option<canton_participant::view_conformance::Engine>, ApiError> {
     let mut engine: Option<canton_participant::view_conformance::Engine> = None;
     for (i, bytes) in dars.iter().enumerate() {
-        let path =
-            std::env::temp_dir().join(format!("official-dar-{}-{i}.dar", std::process::id()));
-        std::fs::write(&path, bytes).map_err(|e| ApiError::Ledger(e.to_string()))?;
-        let loaded = match engine.as_mut() {
+        let shared = lf_archive::parse_shared_dar(std::io::Cursor::new(bytes.as_ref()))
+            .map_err(|e| ApiError::Ledger(format!("DAR {i}: {e}")))?;
+        match engine.as_mut() {
             None => {
-                canton_participant::view_conformance::Engine::load(&path).map(|e| engine = Some(e))
+                let e = canton_participant::view_conformance::Engine::from_shared_dar(&shared)
+                    .map_err(|e| ApiError::Ledger(format!("DAR {i}: {e}")))?;
+                engine = Some(e);
             }
-            Some(e) => e.add_dar(&path).map(|_| ()),
-        };
-        let _ = std::fs::remove_file(&path);
-        loaded.map_err(|e| ApiError::Ledger(format!("DAR {i}: {e}")))?;
+            Some(e) => {
+                e.add_shared_dar(&shared);
+            }
+        }
     }
     Ok(engine)
 }
@@ -93,9 +94,9 @@ fn official_engine(
 ///
 /// [CANTON-NOTE: LIMITATION] Creations and exercises are read (consuming and non-consuming, with the argument and result by the choice's types);
 /// reassignments and topology events are not.
-pub fn official_updates_in(
+pub fn official_updates_in<B: AsRef<[u8]>>(
     service: &ExecutionService,
-    dars: &[Vec<u8>],
+    dars: &[B],
     updates: &[canton_participant::official_state::OfficialUpdate],
 ) -> Result<(usize, Vec<(i64, String)>), ApiError> {
     let Some(engine) = official_engine(dars)? else {
@@ -193,9 +194,9 @@ pub fn official_updates_in(
 /// Shows the contracts an official participant's database holds as active (`(contract id, versioned FatContractInstance bytes)`) in the ACS of `service`:
 /// each is read with an engine that has every DAR of the database (`dars`: the archives' bytes) and applied as a contract created elsewhere. Returns how
 /// many were shown and, for each contract that could not be, its id and why (its package is not among the DARs, or the service cannot show its type).
-pub fn show_official_contracts_in(
+pub fn show_official_contracts_in<B: AsRef<[u8]>>(
     service: &ExecutionService,
-    dars: &[Vec<u8>],
+    dars: &[B],
     instances: &[(String, Vec<u8>)],
 ) -> Result<(usize, Vec<(String, String)>), ApiError> {
     let engine = official_engine(dars)?;
@@ -259,16 +260,31 @@ pub(super) fn to_remote(c: canton_participant::view_conformance::OpenedContract)
 impl NodeCommitter {
     /// Lets the participant exercise what an official participant's database holds: vets the packages of its DARs on the synchronizer this participant
     /// joined, then holds the active contracts' instances. Returns the DARs vetted, the contracts adopted and the problems met (one line each).
-    pub fn adopt_official(
+    pub fn adopt_official<B: AsRef<[u8]>>(
         &self,
-        dars: &[Vec<u8>],
+        dars: &[B],
         instances: &[(String, Vec<u8>)],
     ) -> (usize, usize, Vec<String>) {
         let mut problems = Vec::new();
         let mut vetted = 0;
+        // [CANTON-NOTE: SEMANTICS] Adopt official DARs across every connected synchronizer node
+        // directly rather than via `vet_dar_on(None, ...)` which fails closed on >=2 synchronizers
+        // (U-61-R4-F1).
         for (i, bytes) in dars.iter().enumerate() {
-            match <Self as ProtocolCommitter>::vet_dar(self, bytes) {
-                Ok(()) => vetted += 1,
+            match lf_archive::parse_shared_dar(std::io::Cursor::new(bytes.as_ref())) {
+                Ok(loaded) => {
+                    let mut dar_ok = true;
+                    for node in self.all_nodes() {
+                        if let Err(e) = node.upload_and_vet_shared_dar(&loaded, self.timeout) {
+                            problems.push(format!("DAR {i}: {e}"));
+                            dar_ok = false;
+                            break;
+                        }
+                    }
+                    if dar_ok {
+                        vetted += 1;
+                    }
+                }
                 Err(e) => problems.push(format!("DAR {i}: {e}")),
             }
         }

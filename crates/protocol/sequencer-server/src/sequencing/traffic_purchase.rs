@@ -96,14 +96,15 @@ pub fn purchase_submission(request: &PurchaseRequest, key: &tw::Ed25519Key) -> V
 fn purchased(content: &[u8], physical: &str) -> Option<SetTrafficPurchasedMessage> {
     let (typed, _) = tw::unversioned(content)?;
     let Some(SomeSignedProtocolMessage::SetTrafficPurchased(bytes)) =
-        TypedSignedProtocolMessageContent::decode(typed.as_slice())
+        canton_proto::depth::decode::<TypedSignedProtocolMessageContent>(typed.as_slice())
             .ok()?
             .some_signed_protocol_message
     else {
         return None;
     };
     let (data, _) = tw::unversioned(&bytes)?;
-    let message = SetTrafficPurchasedMessage::decode(data.as_slice()).ok()?;
+    let message =
+        canton_proto::depth::decode::<SetTrafficPurchasedMessage>(data.as_slice()).ok()?;
     (message.physical_synchronizer_id == physical).then_some(message)
 }
 

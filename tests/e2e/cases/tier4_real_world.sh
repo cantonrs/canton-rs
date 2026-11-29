@@ -97,7 +97,7 @@ fi
 # Test 6: Quickstart documentation verification (Feature 26)
 # ------------------------------------------------------------------------------
 test_start "Quickstart documentation exists and covers Docker, DAR build, and CLI usage"
-DOC_FILE="${PROJECT_ROOT}/doc/01-daml-dar-rust-quickstart.md"
+DOC_FILE="${PROJECT_ROOT}/doc/porting/canton-3.7.2/01-daml-dar-rust-quickstart.md"
 if [[ -f "${DOC_FILE}" ]]; then
     if grep -q "build-image" "${DOC_FILE}" && \
        grep -q "build-dar" "${DOC_FILE}" && \
@@ -108,7 +108,7 @@ if [[ -f "${DOC_FILE}" ]]; then
         test_fail "${DOC_FILE} missing build-image, build-dar, dar-parser, or verify-inspect"
     fi
 else
-    test_skip "doc/01-daml-dar-rust-quickstart.md not written yet"
+    test_skip "doc/porting/canton-3.7.2/01-daml-dar-rust-quickstart.md not written yet"
 fi
 
 # ------------------------------------------------------------------------------

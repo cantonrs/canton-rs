@@ -342,16 +342,45 @@ pub fn ensure_ping_workflow(ledger: &Arc<ExecutionService>) -> Result<(), Status
     };
 
     if need_vet {
-        ledger
-            .vet_dar(BUILTIN_PING_DAR)
-            .map_err(|e| Status::internal(format!("failed to vet built-in ping DAR: {e}")))?;
-        if let Ok(mut entries) = nanobot_registry().lock() {
-            let ptr = Arc::as_ptr(ledger);
-            if let Some(entry) = entries
-                .iter_mut()
-                .find(|e| std::ptr::eq(e.service.as_ptr(), ptr))
-            {
-                entry.vetted_committer = true;
+        // [CANTON-NOTE: SEMANTICS] Mirror Canton 3.7.2 `CantonSyncService.vetAdminWorkflowsOnSynchronizer`
+        // (`CantonSyncService.scala:355-395`): vet the built-in Ping admin workflow per connected
+        // synchronizer rather than calling `vet_dar` (`autoDetectSynchronizer(None)`), which fails
+        // closed when 0 or >=2 synchronizers are connected (U-61-R4-F1).
+        let proto_states = ledger.protocol_all_vetted_states();
+        let vetted_any = if !proto_states.is_empty() {
+            for state in &proto_states {
+                ledger
+                    .vet_dar_on(Some(&state.synchronizer_id), BUILTIN_PING_DAR)
+                    .map_err(|e| {
+                        Status::internal(format!(
+                            "failed to vet built-in ping DAR on {}: {e}",
+                            state.synchronizer_id
+                        ))
+                    })?;
+            }
+            true
+        } else {
+            let connected = ledger.connected_synchronizers();
+            for (_, sync_id) in &connected {
+                ledger
+                    .vet_dar_on(Some(sync_id), BUILTIN_PING_DAR)
+                    .map_err(|e| {
+                        Status::internal(format!(
+                            "failed to vet built-in ping DAR on {sync_id}: {e}"
+                        ))
+                    })?;
+            }
+            !connected.is_empty()
+        };
+        if vetted_any {
+            if let Ok(mut entries) = nanobot_registry().lock() {
+                let ptr = Arc::as_ptr(ledger);
+                if let Some(entry) = entries
+                    .iter_mut()
+                    .find(|e| std::ptr::eq(e.service.as_ptr(), ptr))
+                {
+                    entry.vetted_committer = true;
+                }
             }
         }
     }

@@ -47,6 +47,8 @@ pub struct Journal {
     store: Arc<dyn StateStore>,
     /// Orders what is written and rewritten: a rewrite reads and replaces the whole journal, and no line may be written in between.
     order: Mutex<()>,
+    /// Sticky fail-closed storage fault recorded on the first unrecoverable persistence error (`RT-035`).
+    fault: Mutex<Option<String>>,
     /// The exclusive lock on the state directory (held as long as the journal is open): two servers on one directory would interleave
     /// their lines and each would replay a history the other made. A database store has its own lock.
     _lock: Option<std::fs::File>,
@@ -98,10 +100,46 @@ impl Journal {
             Arc::new(Journal {
                 store,
                 order: Mutex::new(()),
+                fault: Mutex::new(None),
                 _lock: lock,
             }),
             lines,
         ))
+    }
+
+    /// Returns the sticky storage fault message if persistence failed closed (`RT-035`).
+    pub fn fault(&self) -> Option<String> {
+        self.fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_fault_for_test(&self, err: &str) {
+        self.record_fault(err);
+    }
+
+    fn record_fault(&self, err: &str) {
+        let mut fault = self
+            .fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if fault.is_none() {
+            *fault = Some(err.to_string());
+        }
+        crate::diag::diag_eprintln!(
+            "JOURNAL FAULT (fail-closed): {err}; resolve storage issue and restart sequencer"
+        );
+    }
+
+    fn check_not_faulted(&self) -> std::io::Result<()> {
+        if let Some(msg) = self.fault() {
+            return Err(io(format!(
+                "sequencer journal is faulted (fail-closed; resolve storage error and restart): {msg}"
+            )));
+        }
+        Ok(())
     }
 
     /// Replaces the journal by `lines` at once (a crash leaves the old journal or the new one) and goes on appending to the new one.
@@ -110,12 +148,16 @@ impl Journal {
             .order
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.check_not_faulted()?;
         let mut text = String::new();
         for line in lines {
             text.push_str(line);
             text.push('\n');
         }
-        self.store.write(JOURNAL, &text).map_err(io)
+        self.store.write(JOURNAL, &text).map_err(|e| {
+            self.record_fault(&e);
+            io(e)
+        })
     }
 
     /// Rewrites the journal **while it is in use**: its lines as they are now go through `shorten`, and what it returns replaces them. No
@@ -128,6 +170,7 @@ impl Journal {
             .order
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.check_not_faulted()?;
         let text = self.store.read(JOURNAL).map_err(io)?.unwrap_or_default();
         // a half-written last line cannot be here: every line is written whole under this lock
         let lines: Vec<String> = text.lines().map(str::to_string).collect();
@@ -141,19 +184,25 @@ impl Journal {
             out.push_str(line);
             out.push('\n');
         }
-        self.store.write(JOURNAL, &out).map_err(io)?;
+        self.store.write(JOURNAL, &out).map_err(|e| {
+            self.record_fault(&e);
+            io(e)
+        })?;
         Ok((before, kept.len()))
     }
 
-    /// Appends one line and makes it durable. A sequencer that cannot persist what it ordered must not go on answering.
-    pub fn write(&self, line: &str) {
+    /// Appends one line and makes it durable. On persistence failure, latches the sticky fail-closed
+    /// fault and returns `Err` instead of panicking (`RT-035`, `S-QUAL-002`).
+    pub fn write(&self, line: &str) -> std::io::Result<()> {
         let _order = self
             .order
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.store
-            .append(JOURNAL, line)
-            .expect("the sequencer's journal is writable");
+        self.check_not_faulted()?;
+        self.store.append(JOURNAL, line).map_err(|e| {
+            self.record_fault(&e);
+            io(e)
+        })
     }
 }
 
@@ -551,8 +600,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let (journal, lines) = Journal::open(&dir).unwrap();
         assert!(lines.is_empty());
-        journal.write("A 1 aa");
-        journal.write("A 2 bb");
+        journal.write("A 1 aa").unwrap();
+        journal.write("A 2 bb").unwrap();
         drop(journal);
         // a crash in the middle of the third line
         std::fs::OpenOptions::new()
@@ -563,10 +612,62 @@ mod tests {
             .unwrap();
         let (journal, lines) = Journal::open(&dir).unwrap();
         assert_eq!(lines, vec!["A 1 aa", "A 2 bb"]);
-        journal.write("A 4 dd");
+        journal.write("A 4 dd").unwrap();
         drop(journal);
         let (_, lines) = Journal::open(&dir).unwrap();
         assert_eq!(lines, vec!["A 1 aa", "A 2 bb", "A 4 dd"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rt035_journal_write_failure_returns_err_and_latches_fail_closed_without_panic() {
+        struct FailingStore(std::sync::atomic::AtomicBool);
+        impl StateStore for FailingStore {
+            fn read(&self, _key: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write(&self, _key: &str, _text: &str) -> Result<(), String> {
+                if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    Err("disk full (ENOSPC)".into())
+                } else {
+                    Ok(())
+                }
+            }
+            fn append(&self, _key: &str, _line: &str) -> Result<(), String> {
+                if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    Err("disk full (ENOSPC)".into())
+                } else {
+                    Ok(())
+                }
+            }
+            fn create_new(&self, _key: &str, _text: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn describe(&self) -> String {
+                "failing-mem".into()
+            }
+        }
+        let store = Arc::new(FailingStore(std::sync::atomic::AtomicBool::new(false)));
+        let (journal, _) = Journal::open_in(Arc::clone(&store) as Arc<_>, None).unwrap();
+        journal.write("A 1 aa").expect("healthy write succeeds");
+        assert!(journal.fault().is_none());
+
+        // Trigger storage error: must NOT panic, must return Err and latch sticky fault.
+        store.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = journal
+            .write("A 2 bb")
+            .expect_err("failing store must return Err, not panic");
+        assert!(err.to_string().contains("ENOSPC"), "{err}");
+        assert!(journal
+            .fault()
+            .as_deref()
+            .is_some_and(|m| m.contains("ENOSPC")));
+
+        // Even if underlying store later stops failing, sticky fault keeps journal fail-closed until restart.
+        store.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        let sticky = journal
+            .write("A 3 cc")
+            .expect_err("sticky fault must fail closed");
+        assert!(sticky.to_string().contains("fail-closed"), "{sticky}");
     }
 }

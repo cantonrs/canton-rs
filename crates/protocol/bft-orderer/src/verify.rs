@@ -7,7 +7,6 @@ use crate::consensus::block_hash_of_evidence;
 use crate::topology::strong_quorum_size;
 use crate::wire::{unwrap_versioned, verify_message_signature, AuthenticatedMessageType};
 use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30 as bft;
-use prost::Message;
 use std::collections::BTreeSet;
 
 /// The key of the node `from` that has the fingerprint `signed_by` (its protocol key in the topology).
@@ -21,7 +20,8 @@ pub const MAX_PROOFS_PER_PROPOSAL: usize = 16;
 
 pub(crate) fn decode_consensus(signed: &bft::SignedMessage) -> Option<bft::ConsensusMessage> {
     let inner = unwrap_versioned(&signed.message, 30).ok()?;
-    bft::ConsensusMessage::decode(inner.as_slice()).ok()
+    // [CANTON-NOTE: DEFENSIVE] Enforce protobuf recursion limit before decoding untrusted consensus payloads (`RT-031`).
+    canton_proto::depth::decode::<bft::ConsensusMessage>(inner.as_slice()).ok()
 }
 
 /// The signature of a message another message embeds verifies with the key its sender has in the topology.
@@ -92,14 +92,24 @@ pub fn verify_certificate(
     let Some(proposal) = decode_consensus(pp) else {
         return Err("a certificate with an undecodable pre-prepare".into());
     };
-    if let Some(bft::consensus_message::Message::PrePrepare(body)) = &proposal.message {
-        for commit in body
-            .bft_time_canonical_commit_set
-            .iter()
-            .flat_map(|s| &s.canonical_commits)
-        {
-            verify_embedded(keys, commit)?;
-        }
+    // [CANTON-NOTE: INVARIANT] The certificate's embedded proposal must actually be a `PrePrepare`
+    // whose inner sender matches the verified outer `SignedMessage.from` and belongs to the
+    // membership (`RT-033`).
+    let Some(bft::consensus_message::Message::PrePrepare(body)) = &proposal.message else {
+        return Err("a certificate whose pre-prepare is not a pre-prepare".into());
+    };
+    if proposal.from != pp.from || !membership.nodes.contains(&proposal.from) {
+        return Err(format!(
+            "a certificate pre-prepare of {} signed as {}, or not from a node",
+            proposal.from, pp.from
+        ));
+    }
+    for commit in body
+        .bft_time_canonical_commit_set
+        .iter()
+        .flat_map(|s| &s.canonical_commits)
+    {
+        verify_embedded(keys, commit)?;
     }
     let meta = proposal.block_metadata.unwrap_or_default();
     if others.is_empty() {
@@ -159,6 +169,19 @@ pub fn verify_certificate(
     }
     if views.len() > 1 {
         return Err(format!("{name}s of several views ({views:?})"));
+    }
+    let Some(&vote_view) = views.iter().next() else {
+        return Err(format!("a {name} certificate without {name}s"));
+    };
+    // [CANTON-NOTE: INVARIANT] Votes can never precede the proposal's own view (`vote_view >= proposal.view_number`).
+    // A `NewView` legitimately re-uses an older view's certified `PrePrepare` in a higher view (`node.rs`),
+    // so `vote_view > proposal.view_number` is valid after view change while `vote_view < proposal.view_number`
+    // or negative views are impossible (`RT-033`).
+    if proposal.view_number < 0 || vote_view < proposal.view_number {
+        return Err(format!(
+            "{name}s of view {vote_view} precede pre-prepare view {}",
+            proposal.view_number
+        ));
     }
     if let Some(current_view) = new_view {
         if prepare && views.iter().any(|v| *v >= current_view) {

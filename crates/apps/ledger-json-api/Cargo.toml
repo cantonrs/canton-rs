@@ -1,6 +1,6 @@
 [package]
 name = "ledger-json-api"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 description = "Daml Ledger API and JSON API implementation for canton-rust"
 license = "Apache-2.0"
@@ -36,12 +36,12 @@ canton-proto = { path = "../../protocol/canton-proto" }
 prost = "0.14"
 canton-participant = { path = "../../core/canton-participant", features = ["sequencer-grpc", "postgres"], optional = true }
 signal-hook = "0.4.6"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "sync", "time", "io-util"] }
 
 [dev-dependencies]
 tempfile = "3.14"
 ed25519-dalek = { version = "2.1", features = ["pkcs8"] }
 canton-sequencer-server = { path = "../../protocol/sequencer-server" }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 canton-participant = { path = "../../core/canton-participant", features = ["sequencer-grpc"] }
 
 [lints]

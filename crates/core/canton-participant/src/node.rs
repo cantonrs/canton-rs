@@ -39,6 +39,7 @@ mod topology;
 pub use fates::ExerciseCommand;
 pub use multi_root::{ExerciseRoot, RootCommand, TransactionCommand};
 pub use shared::{Reader, SharedNode};
+pub use submit::DetailedPricedEnvelope;
 
 /// The synchronizer's decision about a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +167,12 @@ pub struct LateFate {
 /// Returning `Err` keeps the fate un-handed-over so a journal/sink failure retries across restarts.
 pub type LateHandler = Box<dyn Fn(LateFate) -> Result<(), String> + Send + Sync>;
 
+/// Maximum retained entries in [`Board::done`] and [`Board::requests`] (`RT-029`).
+///
+/// [CANTON-NOTE: DEFENSIVE] Unclaimed verdicts/request IDs from timed-out or abandoned waits are
+/// evicted FIFO once this ceiling is reached so long-running nodes cannot OOM.
+pub(super) const MAX_BOARD_ENTRIES: usize = 4096;
+
 /// The verdicts of the node's own requests, kept apart from the node so that a waiter can look for its verdict without holding the node.
 ///
 /// [CANTON-NOTE: SEMANTICS] Whoever reads the sequencer's events records the verdict of **every** pending request, not just its own: events
@@ -174,8 +181,10 @@ pub type LateHandler = Box<dyn Fn(LateFate) -> Result<(), String> + Send + Sync>
 #[derive(Default)]
 pub(super) struct Board {
     done: Mutex<BTreeMap<String, (Verdict, Vec<String>)>>,
+    done_order: Mutex<std::collections::VecDeque<String>>,
     /// The request id of each awaited submission whose fate was read, until its waiter takes it (see [`SharedNode::awaited_recorded`]).
     pub(super) requests: Mutex<BTreeMap<String, Option<i64>>>,
+    requests_order: Mutex<std::collections::VecDeque<String>>,
     changed: Condvar,
     /// Set to stop the background reader.
     stop: std::sync::atomic::AtomicBool,
@@ -183,9 +192,37 @@ pub(super) struct Board {
     last_approved: Mutex<Option<i64>>,
     /// Most recent background reader poll error (`None` once connected/healthy).
     poll_error: Mutex<Option<String>>,
+    /// Sticky local journal/storage persistence fault (`STORAGE_FAULT`) that an idle sequencer
+    /// poll MUST NOT clear (U-67-R1-F1).
+    storage_fault: Mutex<Option<String>>,
 }
 
 impl Board {
+    /// Records a sticky local journal/storage persistence fault, wakes waiters, and returns the
+    /// [`STORAGE_FAULT`]-prefixed error string (U-67-R1-F1).
+    pub(super) fn note_storage_fault(&self, err: &str) -> String {
+        let msg = if err.starts_with(STORAGE_FAULT) {
+            err.to_string()
+        } else {
+            format!("{STORAGE_FAULT}{err}")
+        };
+        if let Ok(mut g) = self.storage_fault.lock() {
+            g.get_or_insert_with(|| msg.clone());
+        }
+        self.changed.notify_all();
+        msg
+    }
+
+    /// Returns the sticky local journal/storage fault if one has occurred, or `Err` if the board
+    /// lock itself is poisoned (U-67-R1-F1).
+    pub(super) fn storage_fault(&self) -> Result<Option<String>, String> {
+        let g = self
+            .storage_fault
+            .lock()
+            .map_err(|_| "participant board lock poisoned".to_string())?;
+        Ok(g.clone())
+    }
+
     pub(super) fn note_poll(&self, res: &Result<(), String>) {
         if let Ok(mut g) = self.poll_error.lock() {
             match res {
@@ -205,23 +242,69 @@ impl Board {
 
     pub(super) fn put(&self, message_id: &str, verdict: Verdict, notes: Vec<String>) {
         if let Ok(mut done) = self.done.lock() {
-            done.insert(message_id.to_string(), (verdict, notes));
+            let is_new = done
+                .insert(message_id.to_string(), (verdict, notes))
+                .is_none();
+            if let Ok(mut order) = self.done_order.lock() {
+                if is_new {
+                    order.push_back(message_id.to_string());
+                }
+                while done.len() > MAX_BOARD_ENTRIES {
+                    let Some(oldest) = order.pop_front() else {
+                        break;
+                    };
+                    done.remove(&oldest);
+                }
+                if order.len() > MAX_BOARD_ENTRIES.saturating_mul(2) {
+                    order.retain(|id| done.contains_key(id));
+                }
+            }
         }
         self.changed.notify_all();
     }
 
     pub(super) fn note_request(&self, message_id: &str, request_id: Option<i64>) {
         if let Ok(mut requests) = self.requests.lock() {
-            requests.insert(message_id.to_string(), request_id);
+            let is_new = requests
+                .insert(message_id.to_string(), request_id)
+                .is_none();
+            if let Ok(mut order) = self.requests_order.lock() {
+                if is_new {
+                    order.push_back(message_id.to_string());
+                }
+                while requests.len() > MAX_BOARD_ENTRIES {
+                    let Some(oldest) = order.pop_front() else {
+                        break;
+                    };
+                    requests.remove(&oldest);
+                }
+                if order.len() > MAX_BOARD_ENTRIES.saturating_mul(2) {
+                    order.retain(|id| requests.contains_key(id));
+                }
+            }
         }
     }
 
     pub(super) fn take_request(&self, message_id: &str) -> Option<i64> {
-        self.requests.lock().ok()?.remove(message_id).flatten()
+        let mut requests = self.requests.lock().ok()?;
+        let val = requests.remove(message_id).flatten();
+        if let Ok(mut order) = self.requests_order.lock() {
+            if order.len() > requests.len().saturating_mul(2).max(256) {
+                order.retain(|id| requests.contains_key(id));
+            }
+        }
+        val
     }
 
     pub(super) fn take(&self, message_id: &str) -> Option<(Verdict, Vec<String>)> {
-        self.done.lock().ok()?.remove(message_id)
+        let mut done = self.done.lock().ok()?;
+        let val = done.remove(message_id);
+        if let Ok(mut order) = self.done_order.lock() {
+            if order.len() > done.len().saturating_mul(2).max(256) {
+                order.retain(|id| done.contains_key(id));
+            }
+        }
+        val
     }
 
     /// Sleeps up to `limit`, or until the board changes.
@@ -252,6 +335,9 @@ pub const REJECTION_CONTEXT_NOTE: &str = "rejection context: ";
 /// The prefix of the error a wait for a verdict ends with when its time is up and the submission is still in flight: its fate is not known
 /// yet and comes later (a [`LateFate`]).
 pub const STILL_IN_FLIGHT: &str = "still in flight: ";
+/// The prefix of a sticky local journal/storage persistence error (distinct from transient
+/// sequencer read errors; never wrapped in [`STILL_IN_FLIGHT`]).
+pub const STORAGE_FAULT: &str = "local journal error: ";
 
 /// How long one reader holds the node while it reads the stream; a submitter that needs the node waits at most this long.
 ///
@@ -377,6 +463,11 @@ pub(super) fn stored_from(opened: &OpenedContract, instance: &[u8]) -> StoredCon
     }
 }
 
+/// Store key for contracts this node can exercise (`+` / `-` tab-separated lines).
+pub(super) const CONTRACTS_JOURNAL: &str = "contracts.journal";
+/// Store key for pending unassignments awaiting assignment on the target synchronizer.
+pub(super) const UNASSIGNED_JOURNAL: &str = "unassigned.journal";
+
 /// The journal line of a contract that became known: `+`, id, instance (hex), package, module, name, signatories, stakeholders.
 pub(super) fn contract_line(c: &StoredContract) -> String {
     format!(
@@ -391,15 +482,32 @@ pub(super) fn contract_line(c: &StoredContract) -> String {
     )
 }
 
-/// The pending unassignments a journal holds: every `+` line adds one, every `-` line removes it; an incomplete last line is ignored.
-pub(super) fn replay_unassignments(
+/// The journal line of a pending unassignment: `+`, reassignment id, source, target, request id, counter, instance (hex).
+pub(super) fn unassignment_line(done: &ReassignmentDone, physical: &str, target: &str) -> String {
+    format!(
+        "+\t{}\t{}\t{}\t{}\t{}\t{}",
+        done.reassignment_id,
+        physical,
+        target,
+        done.request_id.map(|t| t.to_string()).unwrap_or_default(),
+        done.counter,
+        hex::encode(&done.instance)
+    )
+}
+
+/// The pending unassignments a journal holds and the byte offset of the last complete `\n`-terminated
+/// line: every `+` line adds one, every `-` line removes it; any incomplete trailing bytes past the
+/// returned offset must be truncated on open before further appends (U-67).
+pub(super) fn replay_unassignments_with_len(
     text: &str,
-) -> BTreeMap<String, (ReassignmentDone, String, String)> {
+) -> (BTreeMap<String, (ReassignmentDone, String, String)>, usize) {
     let mut out = BTreeMap::new();
+    let mut good = 0usize;
     for line in text.split_inclusive('\n') {
         if !line.ends_with('\n') {
             break;
         }
+        good += line.len();
         let f: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
         match f.as_slice() {
             ["+", id, source, target, request_id, counter, instance] => {
@@ -427,12 +535,15 @@ pub(super) fn replay_unassignments(
             _ => {}
         }
     }
-    out
+    (out, good)
 }
 
-/// The contracts a journal holds: every `+` line adds one, every `-` line removes it; an incomplete last line is ignored.
-pub(super) fn replay_contracts(text: &str) -> BTreeMap<String, StoredContract> {
+/// The contracts a journal holds and the byte offset of the last complete `\n`-terminated line:
+/// every `+` line adds one, every `-` line removes it; any incomplete trailing bytes past the
+/// returned offset must be truncated on open before further appends (U-67).
+pub(super) fn replay_contracts_with_len(text: &str) -> (BTreeMap<String, StoredContract>, usize) {
     let mut out = BTreeMap::new();
+    let mut good = 0usize;
     let split = |field: &str| -> Vec<String> {
         field
             .split(',')
@@ -444,6 +555,7 @@ pub(super) fn replay_contracts(text: &str) -> BTreeMap<String, StoredContract> {
         if !line.ends_with('\n') {
             break; // the process died while writing this line
         }
+        good += line.len();
         let f: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
         match f.as_slice() {
             ["+", id, instance, package, module, name, signatories, stakeholders] => {
@@ -469,5 +581,31 @@ pub(super) fn replay_contracts(text: &str) -> BTreeMap<String, StoredContract> {
             _ => {}
         }
     }
-    out
+    (out, good)
+}
+
+#[cfg(test)]
+mod board_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn board_done_and_requests_evict_fifo_at_cap() {
+        let board = Board::default();
+        let total = MAX_BOARD_ENTRIES + 64;
+        for i in 0..total {
+            let id = format!("msg-{i:06}");
+            board.put(&id, Verdict::Approved, Vec::new());
+            board.note_request(&id, Some(i as i64));
+        }
+        let done_len = board.done.lock().expect("done lock").len();
+        let req_len = board.requests.lock().expect("requests lock").len();
+        assert_eq!(done_len, MAX_BOARD_ENTRIES);
+        assert_eq!(req_len, MAX_BOARD_ENTRIES);
+        // Oldest 64 entries were evicted FIFO while the newest remain accessible.
+        assert!(board.take("msg-000000").is_none());
+        assert!(board.take_request("msg-000000").is_none());
+        let newest = format!("msg-{:06}", total - 1);
+        assert!(board.take(&newest).is_some());
+        assert_eq!(board.take_request(&newest), Some((total - 1) as i64));
+    }
 }

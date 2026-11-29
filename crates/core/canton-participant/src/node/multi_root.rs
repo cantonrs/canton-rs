@@ -669,17 +669,18 @@ impl SharedNode {
         Self::clear_remapped_cids();
         let (verdict, notes) = self.wait(&built.message_id, command.timeout)?;
         if verdict == Verdict::Approved {
-            Self::note_approved_root_hash(root_hash);
-            Self::note_remapped_cids(remapped.clone());
             self.with(|n| {
                 for c in built.created {
-                    n.remember(c);
+                    n.remember(c)?;
                 }
                 for id in &consumed {
                     let forget_id = remapped.get(id).map(String::as_str).unwrap_or(id);
-                    n.forget(forget_id);
+                    n.forget(forget_id)?;
                 }
-            })?;
+                Ok::<_, String>(())
+            })??;
+            Self::note_approved_root_hash(root_hash);
+            Self::note_remapped_cids(remapped);
         }
         self.note_awaited(command.command_id, &built.message_id)?;
         Ok((verdict, notes))

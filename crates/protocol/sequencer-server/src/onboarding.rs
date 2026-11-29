@@ -234,7 +234,6 @@ pub fn register_onboarding_in_broadcast(
     registry: &Registry,
     journal: Option<&std::sync::Arc<crate::persistence::Journal>>,
 ) -> bool {
-    use prost::Message as _;
     let Some(stored_list) = canton_participant::topology_state::broadcast_transactions(content)
     else {
         return false;
@@ -244,7 +243,8 @@ pub fn register_onboarding_in_broadcast(
         let Some((data, _)) = tw::unversioned(raw) else {
             return false;
         };
-        let Ok(signed) = SignedTopologyTransaction::decode(data.as_slice()) else {
+        let Ok(signed) = canton_proto::depth::decode::<SignedTopologyTransaction>(data.as_slice())
+        else {
             return false;
         };
         txs.push(signed);
@@ -274,7 +274,12 @@ pub fn register_onboarding_in_broadcast(
         return false;
     };
     if let Some(j) = journal {
-        j.write(&crate::persistence::registration_line(&member, &txs));
+        if let Err(err) = j.write(&crate::persistence::registration_line(&member, &txs)) {
+            crate::diag::diag_eprintln!(
+                "JOURNAL write failed for onboarding registration of {member}: {err}"
+            );
+            return false;
+        }
     }
     registry.insert(registered);
     crate::diag::diag_eprintln!("BFT topology broadcast registered participant {member}");

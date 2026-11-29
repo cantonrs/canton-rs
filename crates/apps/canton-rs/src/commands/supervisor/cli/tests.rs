@@ -233,8 +233,34 @@ fn parses_contracts_and_tx_subcommands() {
     assert!(matches!(
         c_ls.action,
         DaemonAction::Contracts(ContractsCliArgs {
+            conn: QueryConnectionArgs { name: Some(ref n), .. },
             action: ContractsAction::Ls(_)
-        })
+        }) if n == "dev"
+    ));
+
+    // Global connection flags also parse BEFORE the subcommand (`daemon contracts --name dev ls ...`).
+    let c_ls_pre = TestCli::try_parse_from([
+        "daemon",
+        "contracts",
+        "--name",
+        "dev",
+        "--token-env",
+        "MY_JWT",
+        "ls",
+        "--party",
+        "Alice::1220",
+    ])
+    .expect("parse contracts --name dev ls");
+    assert!(matches!(
+        c_ls_pre.action,
+        DaemonAction::Contracts(ContractsCliArgs {
+            conn: QueryConnectionArgs {
+                name: Some(ref n),
+                token_env: Some(ref te),
+                ..
+            },
+            action: ContractsAction::Ls(_)
+        }) if n == "dev" && te == "MY_JWT"
     ));
 
     let c_watch = TestCli::try_parse_from([
@@ -252,8 +278,9 @@ fn parses_contracts_and_tx_subcommands() {
     assert!(matches!(
         c_watch.action,
         DaemonAction::Contracts(ContractsCliArgs {
+            conn: QueryConnectionArgs { url: Some(ref u), .. },
             action: ContractsAction::Watch(_)
-        })
+        }) if u == "http://127.0.0.1:7575"
     ));
 
     let t_ls = TestCli::try_parse_from([
@@ -273,8 +300,33 @@ fn parses_contracts_and_tx_subcommands() {
     assert!(matches!(
         t_ls.action,
         DaemonAction::Tx(TxCliArgs {
+            conn: QueryConnectionArgs { name: Some(ref n), .. },
             action: TxAction::Ls(_)
-        })
+        }) if n == "dev"
+    ));
+
+    let t_ls_pre = TestCli::try_parse_from([
+        "daemon",
+        "tx",
+        "--name",
+        "dev",
+        "--participant",
+        "p1",
+        "ls",
+        "--party",
+        "Alice::1220",
+    ])
+    .expect("parse tx --name dev ls");
+    assert!(matches!(
+        t_ls_pre.action,
+        DaemonAction::Tx(TxCliArgs {
+            conn: QueryConnectionArgs {
+                name: Some(ref n),
+                participant: Some(ref p),
+                ..
+            },
+            action: TxAction::Ls(_)
+        }) if n == "dev" && p == "p1"
     ));
 
     let t_replay = TestCli::try_parse_from([
@@ -296,8 +348,29 @@ fn parses_contracts_and_tx_subcommands() {
     assert!(matches!(
         t_replay.action,
         DaemonAction::Tx(TxCliArgs {
+            conn: QueryConnectionArgs { name: Some(ref n), .. },
             action: TxAction::Replay(_)
-        })
+        }) if n == "dev"
+    ));
+
+    let t_explain_pre = TestCli::try_parse_from([
+        "daemon",
+        "tx",
+        "--url",
+        "http://127.0.0.1:7575",
+        "explain",
+        "--id",
+        "upd1",
+        "--parties",
+        "Alice",
+    ])
+    .expect("parse tx --url explain");
+    assert!(matches!(
+        t_explain_pre.action,
+        DaemonAction::Tx(TxCliArgs {
+            conn: QueryConnectionArgs { url: Some(ref u), .. },
+            action: TxAction::Explain(_)
+        }) if u == "http://127.0.0.1:7575"
     ));
 
     let t_diff = TestCli::try_parse_from([
@@ -313,9 +386,108 @@ fn parses_contracts_and_tx_subcommands() {
     assert!(matches!(
         t_diff.action,
         DaemonAction::Tx(TxCliArgs {
-            action: TxAction::Diff(_)
+            action: TxAction::Diff(_),
+            ..
         })
     ));
+
+    let d_audit = TestCli::try_parse_from(["daemon", "audit", "--binary", "/usr/bin/true"])
+        .expect("parse daemon audit");
+    assert!(matches!(
+        d_audit.action,
+        DaemonAction::Audit(DaemonAuditArgs { binary: Some(_) })
+    ));
+
+    // Full `DaemonArgs` parse check: `QueryConnectionArgs::state_dir` MUST NOT inherit
+    // `DaemonArgs`'s `default_value = "canton-rs-state"` when `--state-dir` is omitted.
+    #[derive(Parser)]
+    struct FullDaemonCli {
+        #[command(flatten)]
+        daemon: crate::commands::daemon::DaemonArgs,
+    }
+
+    for argv in [
+        vec![
+            "daemon",
+            "contracts",
+            "ls",
+            "--name",
+            "m002-dev",
+            "--party",
+            "Alice::1220",
+        ],
+        vec![
+            "daemon",
+            "contracts",
+            "--name",
+            "m002-dev",
+            "ls",
+            "--party",
+            "Alice::1220",
+        ],
+    ] {
+        let parsed = FullDaemonCli::try_parse_from(&argv).expect("parse full daemon contracts");
+        match parsed.daemon.action {
+            Some(DaemonAction::Contracts(ContractsCliArgs { conn, .. })) => {
+                assert_eq!(conn.name.as_deref(), Some("m002-dev"));
+                assert_eq!(
+                    conn.state_dir, None,
+                    "omitted --state-dir must remain None for {argv:?}"
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    for argv in [
+        vec![
+            "daemon",
+            "tx",
+            "ls",
+            "--name",
+            "m002-dev",
+            "--party",
+            "Alice::1220",
+        ],
+        vec![
+            "daemon",
+            "tx",
+            "--name",
+            "m002-dev",
+            "ls",
+            "--party",
+            "Alice::1220",
+        ],
+    ] {
+        let parsed = FullDaemonCli::try_parse_from(&argv).expect("parse full daemon tx");
+        match parsed.daemon.action {
+            Some(DaemonAction::Tx(TxCliArgs { conn, .. })) => {
+                assert_eq!(conn.name.as_deref(), Some("m002-dev"));
+                assert_eq!(
+                    conn.state_dir, None,
+                    "omitted --state-dir must remain None for {argv:?}"
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    let explicit_sd = FullDaemonCli::try_parse_from([
+        "daemon",
+        "contracts",
+        "--state-dir",
+        "/tmp/custom-state",
+        "ls",
+        "--party",
+        "Alice::1220",
+    ])
+    .expect("parse full daemon contracts with explicit --state-dir");
+    match explicit_sd.daemon.action {
+        Some(DaemonAction::Contracts(ContractsCliArgs { conn, .. })) => {
+            assert_eq!(conn.state_dir, Some(PathBuf::from("/tmp/custom-state")));
+        }
+        other => panic!("unexpected action: {other:?}"),
+    }
 
     let d_watch = TestCli::try_parse_from([
         "daemon",

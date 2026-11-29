@@ -43,23 +43,47 @@ impl Reader {
         self.subscription.halted()
     }
 
-    /// Checks one delivered event (`signed_sequenced_event` bytes) and takes it as read. `keys_at` puts into force what took effect before
-    /// the event's timestamp and gives the sequencer's signing keys then. `None`: the last event read, delivered again.
+    /// Checks one delivered event (`signed_sequenced_event` bytes) and takes it as read, bounding decompression by
+    /// [`canton_participant::sequencing_wire::MAX_DECOMPRESSED_BYTES`].
+    #[cfg(test)]
     pub(crate) fn receive(
         &mut self,
         raw: &[u8],
         keys_at: impl FnOnce(i64) -> Option<Vec<canton_algo::signing::PublicKey>>,
     ) -> Result<Option<Delivered>, Refusal> {
-        let (event, replay) = self.subscription.admit(raw, self.cursor, &self.physical)?;
-        let keys = keys_at(event.timestamp_micros).unwrap_or_default();
-        self.subscription
-            .authenticate(&event, replay, &self.physical, Some(&keys))?;
+        let default = canton_participant::sequencing_wire::MAX_DECOMPRESSED_BYTES;
+        Ok(self
+            .receive_within(raw, default, |at| (keys_at(at), default))?
+            .map(|(event, _)| event))
+    }
+
+    /// Like [`Self::receive`], bounding admission by `admit_limit` (previewed including due pending topology) and
+    /// post-topology authentication / `LastEvent` canonicalization by the `post_limit` returned from `on_admitted`.
+    pub(crate) fn receive_within(
+        &mut self,
+        raw: &[u8],
+        admit_limit: usize,
+        on_admitted: impl FnOnce(i64) -> (Option<Vec<canton_algo::signing::PublicKey>>, usize),
+    ) -> Result<Option<(Delivered, usize)>, Refusal> {
+        let (event, replay) =
+            self.subscription
+                .admit_within(raw, self.cursor, &self.physical, admit_limit)?;
+        let (keys, post_limit) = on_admitted(event.timestamp_micros);
+        let keys = keys.unwrap_or_default();
+        self.subscription.authenticate_within(
+            &event,
+            replay,
+            &self.physical,
+            Some(&keys),
+            post_limit,
+        )?;
         if replay {
             return Ok(None);
         }
-        self.subscription.handled(Some(LastEvent::of(&event)));
+        self.subscription
+            .handled(Some(LastEvent::of_within(&event, post_limit)));
         self.cursor = event.timestamp_micros;
-        Ok(Some(event))
+        Ok(Some((event, post_limit)))
     }
 }
 

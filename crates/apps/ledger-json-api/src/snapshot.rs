@@ -299,6 +299,10 @@ pub(crate) fn encode_checkpoint(service: &ExecutionService) -> Result<Vec<u8>, S
         observability: _,
         quiesced: _,
         in_flight_writes: _,
+        active_simulations: _,
+        max_concurrent_simulations: _,
+        simulate_step_limit: _,
+        simulate_timeout_ms: _,
     } = service;
 
     let ledger_guard = ledger.read().map_err(|_| "ledger lock poisoned")?;
@@ -411,7 +415,9 @@ pub(crate) fn encode_checkpoint(service: &ExecutionService) -> Result<Vec<u8>, S
         dar_blobs: dar_blobs
             .read()
             .map_err(|_| "dar_blobs lock poisoned")?
-            .clone(),
+            .iter()
+            .map(|b| b.to_vec())
+            .collect(),
         clock: clock.load(Ordering::SeqCst),
         consumed_at: consumed_at
             .read()
@@ -426,26 +432,15 @@ pub(crate) fn encode_checkpoint(service: &ExecutionService) -> Result<Vec<u8>, S
 }
 
 fn load_lf_package_from_blob(bytes: &[u8]) -> Result<Arc<LfPackage>, String> {
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let path = std::env::temp_dir().join(format!(
-        "canton-rs-snap-dar-{}-{}.dar",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::SeqCst)
-    ));
-    std::fs::write(&path, bytes).map_err(|e| format!("write temp dar for snapshot: {e}"))?;
-    let res = (|| {
-        let archive = lf_archive::parse_dar_file(&path)
-            .map_err(|e| format!("parse dar from snapshot: {e}"))?;
-        let world = lf_eval::World::open(&path)
-            .map_err(|e| format!("open dar world from snapshot: {e}"))?;
-        Ok(Arc::new(LfPackage {
-            main_package_id: archive.main_package_id,
-            world,
-            surfaces: archive.module_surfaces,
-        }))
-    })();
-    let _ = std::fs::remove_file(&path);
-    res
+    let shared = lf_archive::parse_shared_dar(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("parse dar from snapshot: {e}"))?;
+    let world = lf_eval::World::from_shared_dar(&shared)
+        .map_err(|e| format!("open dar world from snapshot: {e}"))?;
+    Ok(Arc::new(LfPackage {
+        main_package_id: shared.archive.main_package_id,
+        world,
+        surfaces: shared.archive.module_surfaces,
+    }))
 }
 
 /// Restores `service` from a serialized checkpoint blob.
@@ -474,7 +469,52 @@ pub(crate) fn restore_checkpoint(service: &ExecutionService, bytes: &[u8]) -> Re
 
     let mut decoded_generic = HashMap::with_capacity(checkpoint.generic_contracts.len());
     for (k, c) in checkpoint.generic_contracts {
-        decoded_generic.insert(k, c.into_contract()?);
+        let mut gc = c.into_contract()?;
+        // [CANTON-NOTE: INVARIANT] Cold-cache keyed-template restart guard (`#9420`, `DG2-05`):
+        // backfill `contract_key_hash` from restored `lf_packages` if absent so immediate
+        // `PrepareSubmission` after restart never loses `GlobalKey.hash` or flips LF version.
+        if let Some(ref key_val) = gc.key_value {
+            if gc.contract_key_hash.is_empty() {
+                let local_tpl = format!(
+                    "{}:{}",
+                    gc.template_id.module_name, gc.template_id.entity_name
+                );
+                if let Some(pkg) = rebuilt_packages.iter().find(|p| {
+                    p.main_package_id == gc.package_id || p.world.has_package(&gc.package_id)
+                }) {
+                    let types = lf_eval::typed_json::Types::new(&pkg.world);
+                    if let (Ok(pkg_name), Ok(Some(key_ty))) = (
+                        types.package_name(&gc.package_id),
+                        types.template_key_type(&gc.package_id, &local_tpl),
+                    ) {
+                        if let Ok(kh) = lf_eval::fat_contract::compute_key_hash(
+                            &types, &pkg_name, &local_tpl, &key_ty, key_val,
+                        ) {
+                            gc.contract_key_hash = lf_eval::fat_contract::encode_base64(&kh);
+                        }
+                    }
+                }
+            }
+        }
+        decoded_generic.insert(k, gc);
+    }
+
+    let mut restored_package_names = checkpoint.package_names;
+    for pkg in &rebuilt_packages {
+        let types = lf_eval::typed_json::Types::new(&pkg.world);
+        for id in pkg.world.package_ids() {
+            if restored_package_names
+                .iter()
+                .any(|(_, known, _)| known == &id)
+            {
+                continue;
+            }
+            if let Some((name, version)) = types.package_name_and_version(&id) {
+                if !name.starts_with("daml-") {
+                    restored_package_names.push((name, id, version));
+                }
+            }
+        }
     }
 
     let ExecutionService {
@@ -509,6 +549,10 @@ pub(crate) fn restore_checkpoint(service: &ExecutionService, bytes: &[u8]) -> Re
         observability: _,
         quiesced: _,
         in_flight_writes: _,
+        active_simulations: _,
+        max_concurrent_simulations: _,
+        simulate_step_limit: _,
+        simulate_timeout_ms: _,
     } = service;
 
     let restored_ledger = SingleContractLedger {
@@ -605,12 +649,17 @@ pub(crate) fn restore_checkpoint(service: &ExecutionService, bytes: &[u8]) -> Re
     *dar_info.write().map_err(|_| "dar_info lock poisoned")? = checkpoint.dar_info;
     *package_names
         .write()
-        .map_err(|_| "package_names lock poisoned")? = checkpoint.package_names;
-    *dar_blobs.write().map_err(|_| "dar_blobs lock poisoned")? = checkpoint.dar_blobs.clone();
+        .map_err(|_| "package_names lock poisoned")? = restored_package_names;
+    let shared_blobs: Vec<Arc<[u8]>> = checkpoint
+        .dar_blobs
+        .into_iter()
+        .map(Arc::<[u8]>::from)
+        .collect();
+    *dar_blobs.write().map_err(|_| "dar_blobs lock poisoned")? = shared_blobs.clone();
     if let Ok(mut dars) = v2.loaded_dars.lock() {
         dars.clear();
-        for blob in &checkpoint.dar_blobs {
-            if let Ok(loaded) = lf_archive::parse_loaded_dar(std::io::Cursor::new(blob)) {
+        for blob in &shared_blobs {
+            if let Ok(loaded) = lf_archive::parse_shared_dar(std::io::Cursor::new(blob.as_ref())) {
                 let archive = loaded.archive;
                 let mut package_ids = vec![archive.main_package_id.clone()];
                 for d in &archive.dalfs {
@@ -623,7 +672,7 @@ pub(crate) fn restore_checkpoint(service: &ExecutionService, bytes: &[u8]) -> Re
                     name: archive.package_name.unwrap_or_default(),
                     version: archive.package_version.unwrap_or_default(),
                     description: String::new(),
-                    bytes: blob.clone(),
+                    bytes: Arc::clone(blob),
                     package_ids,
                 });
             }

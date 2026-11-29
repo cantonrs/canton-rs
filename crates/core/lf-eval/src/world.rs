@@ -1,12 +1,13 @@
 //! Daml-LF archive loading (`World`), top-level value evaluation cache, and CLI argument/numeric codecs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 use lf_archive::proto::daml_lf_2::{self, Expr, Package};
 use lf_archive::{
-    load_dar_file, load_dar_file_allow_dev, resolve_interned_dotted_name, resolve_interned_string,
-    resolve_single_module_name, LoadedDar,
+    load_shared_dar_file, load_shared_dar_file_allow_dev, resolve_interned_dotted_name,
+    resolve_interned_string, resolve_single_module_name, LoadedDar, SharedLoadedDar,
 };
 
 use crate::{
@@ -16,7 +17,9 @@ use crate::{
 
 pub struct World {
     pub(crate) main_package_id: String,
-    pub(crate) packages: HashMap<String, Package>,
+    /// Decoded Daml-LF2 packages keyed by package ID, shared via [`Arc`] across `ExecutionService`,
+    /// `canton_participant::Node`, and `ViewConformance` (`M-008`).
+    pub(crate) packages: BTreeMap<String, Arc<Package>>,
     /// Top-level values already evaluated, by `(package id, module, name)` (S-SCRIPT-002).
     ///
     /// [CANTON-NOTE: SEMANTICS] A top-level value of Daml-LF is closed and pure, and Speedy evaluates each one once and keeps it
@@ -31,6 +34,14 @@ pub struct World {
 /// the packages, so cloning or comparing a world ignores it.
 #[derive(Default)]
 pub struct CtorCache(std::sync::Mutex<HashMap<DataTypeRef, std::sync::Arc<Vec<String>>>>);
+
+impl CtorCache {
+    pub(crate) fn clear(&self) {
+        if let Ok(mut cache) = self.0.lock() {
+            cache.clear();
+        }
+    }
+}
 
 /// `(package id, module, type name)` of a data type.
 type DataTypeRef = (String, String, String);
@@ -62,21 +73,97 @@ impl World {
     pub fn empty() -> Self {
         Self {
             main_package_id: String::new(),
-            packages: HashMap::new(),
+            packages: BTreeMap::new(),
             val_cache: ValCache::default(),
             ctor_cache: CtorCache::default(),
         }
     }
 
     pub fn open(path: &Path) -> Result<Self, EvalError> {
-        Self::from_loaded(load_dar_file(path).map_err(|err| EvalError::Archive(err.to_string()))?)
+        let shared =
+            load_shared_dar_file(path).map_err(|err| EvalError::Archive(err.to_string()))?;
+        Self::from_shared_dar(&shared)
     }
 
     /// Opens a DAR permitting Daml-LF `2.dev` minor versions (used for `2.dev`-only language oracle tests).
     pub fn open_allow_dev(path: &Path) -> Result<Self, EvalError> {
-        Self::from_loaded(
-            load_dar_file_allow_dev(path).map_err(|err| EvalError::Archive(err.to_string()))?,
-        )
+        let shared = load_shared_dar_file_allow_dev(path)
+            .map_err(|err| EvalError::Archive(err.to_string()))?;
+        Self::from_shared_dar(&shared)
+    }
+
+    /// Dry structural check for a [`LoadedDar`] without cloning ASTs or mutating the process-global
+    /// `constructor_order` registry (`RT-003`).
+    pub fn validate_loaded_dar(loaded: &LoadedDar) -> Result<(), EvalError> {
+        if loaded.archive.main_package_id.is_empty()
+            || !loaded
+                .packages
+                .contains_key(&loaded.archive.main_package_id)
+        {
+            return Err(EvalError::Archive(
+                "DAR archive is missing its main package".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Dry structural check for a [`SharedLoadedDar`] without cloning ASTs or mutating the
+    /// process-global `constructor_order` registry (`RT-003`).
+    pub fn validate_shared_dar(loaded: &SharedLoadedDar) -> Result<(), EvalError> {
+        if loaded.archive.main_package_id.is_empty()
+            || !loaded
+                .packages
+                .contains_key(&loaded.archive.main_package_id)
+        {
+            return Err(EvalError::Archive(
+                "DAR archive is missing its main package".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Registers enum/variant constructor order for a committed [`SharedLoadedDar`] (`RT-003`).
+    pub fn register_shared_dar_constructors(loaded: &SharedLoadedDar) {
+        constructor_order::register_shared_packages(&loaded.packages);
+    }
+
+    /// Registers enum/variant constructor order for a committed [`LoadedDar`] (`RT-003`).
+    pub fn register_loaded_dar_constructors(loaded: &LoadedDar) {
+        constructor_order::register_packages(&loaded.packages);
+    }
+
+    /// Registers enum/variant constructor order for every package held by this world (`RT-003`).
+    pub fn register_constructor_order(&self) {
+        constructor_order::register_shared_packages(&self.packages);
+    }
+
+    /// Number of data types currently registered in the process-global `constructor_order` cache
+    /// (exposed for `RT-003` leak regression verification).
+    pub fn constructor_order_type_count() -> usize {
+        constructor_order::registered_type_count()
+    }
+
+    /// Builds a `World` from a [`SharedLoadedDar`], sharing [`Arc<Package>`] ASTs without deep clones (`M-008`).
+    pub fn from_shared_dar(loaded: &SharedLoadedDar) -> Result<Self, EvalError> {
+        let world = Self::from_shared_dar_unregistered(loaded)?;
+        constructor_order::register_shared_packages(&world.packages);
+        Ok(world)
+    }
+
+    /// Builds a `World` from a [`SharedLoadedDar`] WITHOUT mutating the global `constructor_order`
+    /// registry (`RT-003`), for rollback-eligible storage phases that register only after commit.
+    pub fn from_shared_dar_unregistered(loaded: &SharedLoadedDar) -> Result<Self, EvalError> {
+        Self::validate_shared_dar(loaded)?;
+        Ok(Self {
+            main_package_id: loaded.archive.main_package_id.clone(),
+            packages: loaded
+                .packages
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect(),
+            val_cache: ValCache::default(),
+            ctor_cache: CtorCache::default(),
+        })
     }
 
     /// Builds a `World` directly from a pre-parsed [`LoadedDar`].
@@ -84,7 +171,11 @@ impl World {
         constructor_order::register_packages(&loaded.packages);
         Ok(Self {
             main_package_id: loaded.archive.main_package_id,
-            packages: loaded.packages,
+            packages: loaded
+                .packages
+                .into_iter()
+                .map(|(k, v)| (k, Arc::new(v)))
+                .collect(),
             val_cache: ValCache::default(),
             ctor_cache: CtorCache::default(),
         })
@@ -94,36 +185,141 @@ impl World {
     /// without re-reading or re-decoding `.dalf` entries from disk/ZIP.
     pub fn from_loaded_ref(loaded: &LoadedDar) -> Result<Self, EvalError> {
         constructor_order::register_packages(&loaded.packages);
+        Self::from_loaded_ref_unregistered(loaded)
+    }
+
+    /// Like [`Self::from_loaded_ref`], without mutating `constructor_order` (`RT-003`).
+    pub fn from_loaded_ref_unregistered(loaded: &LoadedDar) -> Result<Self, EvalError> {
         Ok(Self {
             main_package_id: loaded.archive.main_package_id.clone(),
-            packages: loaded.packages.clone(),
+            packages: loaded
+                .packages
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::new(v.clone())))
+                .collect(),
             val_cache: ValCache::default(),
             ctor_cache: CtorCache::default(),
         })
     }
 
+    /// Adds all packages from a [`SharedLoadedDar`], adopting its `main_package_id` if this world was empty.
+    pub fn add_shared_dar(&mut self, loaded: &SharedLoadedDar) -> Vec<String> {
+        self.add_shared_dar_tracked(loaded).0
+    }
+
+    /// Adds all packages from `loaded` sharing [`Arc<Package>`] ASTs and registers constructor order.
+    pub fn add_shared_dar_tracked(
+        &mut self,
+        loaded: &SharedLoadedDar,
+    ) -> (Vec<String>, String, Vec<String>) {
+        constructor_order::register_shared_packages(&loaded.packages);
+        self.add_shared_dar_tracked_unregistered(loaded)
+    }
+
+    /// Like [`Self::add_shared_dar_tracked`], WITHOUT mutating `constructor_order` (`RT-003`).
+    pub fn add_shared_dar_tracked_unregistered(
+        &mut self,
+        loaded: &SharedLoadedDar,
+    ) -> (Vec<String>, String, Vec<String>) {
+        let prev_main_package_id = self.main_package_id.clone();
+        if self.main_package_id.is_empty() {
+            self.main_package_id = loaded.archive.main_package_id.clone();
+        }
+        let ids: Vec<String> = loaded.packages.keys().cloned().collect();
+        let mut inserted_package_ids = Vec::new();
+        for (id, pkg) in &loaded.packages {
+            if !self.packages.contains_key(id) {
+                self.packages.insert(id.clone(), Arc::clone(pkg));
+                inserted_package_ids.push(id.clone());
+            }
+        }
+        self.val_cache.clear();
+        (ids, prev_main_package_id, inserted_package_ids)
+    }
+
     /// Adds all packages from a pre-parsed [`LoadedDar`], adopting its `main_package_id` if this world was empty.
     pub fn add_loaded_dar(&mut self, loaded: &LoadedDar) -> Vec<String> {
+        self.add_loaded_dar_tracked(loaded).0
+    }
+
+    /// Adds all packages from `loaded` and returns `(all_dar_package_ids, prev_main_package_id, inserted_package_ids)`
+    /// so callers can roll back newly inserted packages and `main_package_id` on downstream failure (U-64-R1-F4).
+    pub fn add_loaded_dar_tracked(
+        &mut self,
+        loaded: &LoadedDar,
+    ) -> (Vec<String>, String, Vec<String>) {
         constructor_order::register_packages(&loaded.packages);
+        self.add_loaded_dar_tracked_unregistered(loaded)
+    }
+
+    /// Like [`Self::add_loaded_dar_tracked`], WITHOUT mutating `constructor_order` (`RT-003`).
+    pub fn add_loaded_dar_tracked_unregistered(
+        &mut self,
+        loaded: &LoadedDar,
+    ) -> (Vec<String>, String, Vec<String>) {
+        let prev_main_package_id = self.main_package_id.clone();
         if self.main_package_id.is_empty() {
             self.main_package_id = loaded.archive.main_package_id.clone();
         }
         let mut ids: Vec<String> = loaded.packages.keys().cloned().collect();
         ids.sort();
-        for (id, pkg) in &loaded.packages {
-            self.packages
-                .entry(id.clone())
-                .or_insert_with(|| pkg.clone());
+        let mut inserted_package_ids = Vec::new();
+        for id in &ids {
+            if let Some(pkg) = loaded.packages.get(id) {
+                if !self.packages.contains_key(id) {
+                    self.packages.insert(id.clone(), Arc::new(pkg.clone()));
+                    inserted_package_ids.push(id.clone());
+                }
+            }
         }
         // packages are only added, never replaced, so cached values stay right; dropped anyway to keep the cache bounded by use
         self.val_cache.clear();
-        ids
+        (ids, prev_main_package_id, inserted_package_ids)
+    }
+
+    /// Inserts pre-wrapped shared [`Arc<Package>`]s without touching `constructor_order` (used so
+    /// sibling worlds on the same node share one `Arc` even on legacy `&LoadedDar` paths).
+    pub fn add_arc_packages_tracked_unregistered(
+        &mut self,
+        main_package_id: &str,
+        packages: &BTreeMap<String, Arc<Package>>,
+    ) -> (Vec<String>, String, Vec<String>) {
+        let prev_main_package_id = self.main_package_id.clone();
+        if self.main_package_id.is_empty() {
+            self.main_package_id = main_package_id.to_string();
+        }
+        let ids: Vec<String> = packages.keys().cloned().collect();
+        let mut inserted_package_ids = Vec::new();
+        for (id, pkg) in packages {
+            if !self.packages.contains_key(id) {
+                self.packages.insert(id.clone(), Arc::clone(pkg));
+                inserted_package_ids.push(id.clone());
+            }
+        }
+        self.val_cache.clear();
+        (ids, prev_main_package_id, inserted_package_ids)
+    }
+
+    /// Rolls back mutations previously recorded by [`Self::add_loaded_dar_tracked`] (U-64-R1-F4).
+    pub fn rollback_loaded_dar(&mut self, prev_main_package_id: String, inserted_ids: &[String]) {
+        for id in inserted_ids {
+            self.packages.remove(id);
+        }
+        self.main_package_id = prev_main_package_id;
+        self.val_cache.clear();
+        self.ctor_cache.clear();
     }
 
     /// Adds all packages from another DAR archive into this evaluation world without changing `main_package_id`.
     pub fn add_dar(&mut self, path: &Path) -> Result<Vec<String>, EvalError> {
-        let loaded = load_dar_file(path).map_err(|err| EvalError::Archive(err.to_string()))?;
-        Ok(self.add_loaded_dar(&loaded))
+        let loaded =
+            load_shared_dar_file(path).map_err(|err| EvalError::Archive(err.to_string()))?;
+        Ok(self.add_shared_dar(&loaded))
+    }
+
+    /// Returns the shared [`Arc<Package>`] pointer for `package_id`, if loaded (`M-008`).
+    pub fn package_arc(&self, package_id: &str) -> Option<&Arc<Package>> {
+        self.packages.get(package_id)
     }
 
     /// Whether `package_id` is loaded in this world.
@@ -363,7 +559,7 @@ impl World {
             host: None,
             ledger: Ledger::On,
         };
-        match machine.run_closed()? {
+        match &machine.run_closed()? {
             Value::List(items) => items
                 .iter()
                 .map(|item| match item {
@@ -422,6 +618,7 @@ impl World {
         let package = self
             .packages
             .get(package_id)
+            .map(Arc::as_ref)
             .ok_or_else(|| EvalError::MissingDef {
                 module: package_id.to_string(),
                 name: "package".to_string(),
@@ -478,11 +675,8 @@ impl World {
         let Some((module, name)) = tycon.split_once(':') else {
             return Ok(Vec::new());
         };
-        let mut ids: Vec<&String> = self.packages.keys().collect();
-        ids.sort();
         let mut owners = Vec::new();
-        for id in ids {
-            let package = &self.packages[id];
+        for (id, package) in &self.packages {
             for candidate in &package.modules {
                 let module_name = resolve_single_module_name(package, candidate)
                     .map_err(|err| EvalError::Archive(err.to_string()))?;
@@ -529,7 +723,7 @@ impl World {
             return Ok(None);
         };
         let (module, name) = plain.split_once(':').ok_or(EvalError::unsupported())?;
-        let package = &self.packages[id];
+        let package = self.packages[id].as_ref();
         for candidate in &package.modules {
             let module_name = resolve_single_module_name(package, candidate)
                 .map_err(|err| EvalError::Archive(err.to_string()))?;
@@ -860,10 +1054,10 @@ impl World {
             host: None,
             ledger: Ledger::On,
         };
-        match machine.run_closed()? {
+        match &machine.run_closed()? {
             Value::List(items) => {
                 let mut parties = Vec::with_capacity(items.len());
-                for item in &items {
+                for item in items {
                     match item {
                         Value::Party(p) => parties.push(p.clone()),
                         _ => return Err(EvalError::unsupported()),
@@ -884,6 +1078,7 @@ impl World {
         let package = self
             .packages
             .get(package_id)
+            .map(Arc::as_ref)
             .ok_or_else(|| EvalError::MissingDef {
                 module: module.to_string(),
                 name: template.to_string(),
@@ -949,6 +1144,7 @@ impl World {
         let package = self
             .packages
             .get(package_id)
+            .map(Arc::as_ref)
             .ok_or_else(|| EvalError::MissingDef {
                 module: module.to_string(),
                 name: name.to_string(),
@@ -1281,6 +1477,7 @@ impl World {
         let package = self
             .packages
             .get(package_id)
+            .map(Arc::as_ref)
             .ok_or_else(|| EvalError::MissingDef {
                 module: module.to_string(),
                 name: name.to_string(),

@@ -82,9 +82,13 @@ impl LedgerJournal {
         Ok(last_offset)
     }
 
-    /// Prunes journal entries strictly before the given offset.
+    /// Prunes journal entries strictly before the given offset and shrinks excess capacity (`RT-029`).
     pub fn prune(&mut self, before_offset: u64) {
         self.entries.retain(|e| e.offset >= before_offset);
+        let target_cap = self.entries.len().saturating_mul(2).max(64);
+        if self.entries.capacity() > target_cap {
+            self.entries.shrink_to(target_cap);
+        }
     }
 
     /// A position to roll back to: the number of entries and the next offset.

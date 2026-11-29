@@ -2,6 +2,7 @@
 
 pub mod checks;
 pub mod plan;
+pub mod routing;
 #[cfg(test)]
 mod tests;
 

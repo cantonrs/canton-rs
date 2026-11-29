@@ -14,6 +14,8 @@
 pub mod amulet;
 pub mod client;
 pub mod decimal;
+pub mod preapproval;
+pub mod preset;
 pub mod settlement;
 pub mod v2;
 
@@ -24,6 +26,14 @@ use serde_json::Value as Json;
 
 use self::amulet::cmd_faucet;
 use self::client::{ConnArgs, OutputFormat, TokenClient};
+use self::preapproval::{
+    cmd_preapproval_cancel, cmd_preapproval_create, cmd_preapproval_lookup, PreapprovalArgs,
+    PreapprovalCommand,
+};
+use self::preset::{
+    cmd_preset_reset, cmd_preset_status, cmd_preset_up, validate_preset_up_args, PresetArgs,
+    PresetCommand,
+};
 use self::settlement::{
     cmd_allocation_abort, cmd_allocation_create, cmd_allocation_list, cmd_settle,
     AllocationCreateSpec,
@@ -36,11 +46,14 @@ use self::v2::{
 /// Top-level `canton-rs token` arguments.
 #[derive(Args, Debug, Clone)]
 pub struct TokenArgs {
+    #[command(flatten)]
+    pub conn: ConnArgs,
+
     #[command(subcommand)]
     pub command: TokenCommand,
 }
 
-/// Token Standard V2 subcommands (`S-DX-008`).
+/// Token Standard V2 subcommands.
 #[derive(Subcommand, Debug, Clone)]
 pub enum TokenCommand {
     /// Tap DevNet Amulet for `<party>` via `AmuletRules_DevNet_Tap`.
@@ -69,12 +82,16 @@ pub enum TokenCommand {
 
     /// Query `EventLog` and Token Standard V2 activity for `<party>`.
     Activity(ActivityArgs),
+
+    /// Manage one-command CIP-0056/CIP-0112 local registry presets (`up`, `status`, `reset`).
+    Preset(PresetArgs),
+
+    /// Manage receiver transfer preapprovals (`create`, `lookup`, `cancel`).
+    Preapproval(PreapprovalArgs),
 }
 
 #[derive(Args, Debug, Clone)]
 pub struct FaucetArgs {
-    #[command(flatten)]
-    pub conn: ConnArgs,
     /// Receiver party ID or unique hint.
     pub party: String,
     /// Decimal amount (`Numeric 10`) to tap.
@@ -89,8 +106,6 @@ pub struct FaucetArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct CreateTokenArgs {
-    #[command(flatten)]
-    pub conn: ConnArgs,
     /// Instrument identifier (e.g. `USDX`).
     #[arg(long)]
     pub instrument: String,
@@ -104,8 +119,6 @@ pub struct CreateTokenArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct MintArgs {
-    #[command(flatten)]
-    pub conn: ConnArgs,
     /// Instrument identifier.
     pub instrument: String,
     /// Recipient party ID or hint.
@@ -123,9 +136,6 @@ pub struct MintArgs {
 #[derive(Args, Debug, Clone)]
 #[command(subcommand_precedence_over_arg = true)]
 pub struct TransferArgs {
-    #[command(flatten)]
-    pub conn: ConnArgs,
-
     #[command(subcommand)]
     pub action: Option<TransferAction>,
 
@@ -167,8 +177,6 @@ pub enum TransferAction {
 
 #[derive(Args, Debug, Clone)]
 pub struct TransferActionArgs {
-    #[command(flatten)]
-    pub conn: ConnArgs,
     /// Target `TransferInstruction` contract ID.
     pub instruction: String,
     /// Acting party override (defaults to receiver for accept/reject, sender for withdraw).
@@ -184,8 +192,6 @@ pub struct TransferActionArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct BalanceArgs {
-    #[command(flatten)]
-    pub conn: ConnArgs,
     /// Owner party ID or hint.
     pub party: String,
     /// Optional instrument filter.
@@ -194,8 +200,6 @@ pub struct BalanceArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct BalancesArgs {
-    #[command(flatten)]
-    pub conn: ConnArgs,
     /// Specific party filters (repeatable; defaults to all local parties).
     #[arg(long = "party")]
     pub parties: Vec<String>,
@@ -224,8 +228,6 @@ pub enum AllocationCommand {
 
 #[derive(Args, Debug, Clone)]
 pub struct AllocationCreateArgs {
-    #[command(flatten)]
-    pub conn: ConnArgs,
     /// Settlement batch ID.
     #[arg(long)]
     pub settlement_id: String,
@@ -251,8 +253,6 @@ pub struct AllocationCreateArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct AllocationListArgs {
-    #[command(flatten)]
-    pub conn: ConnArgs,
     /// Optional party filter.
     #[arg(long)]
     pub party: Option<String>,
@@ -260,8 +260,6 @@ pub struct AllocationListArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct AllocationAbortArgs {
-    #[command(flatten)]
-    pub conn: ConnArgs,
     /// Target `AllocationV2` contract ID.
     pub allocation: String,
     /// Acting party override.
@@ -274,8 +272,6 @@ pub struct AllocationAbortArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct SettleArgs {
-    #[command(flatten)]
-    pub conn: ConnArgs,
     /// Settlement batch ID.
     pub batch: String,
     /// Executor party ID or hint.
@@ -297,8 +293,6 @@ pub struct SettleArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct ActivityArgs {
-    #[command(flatten)]
-    pub conn: ConnArgs,
     /// Party ID or hint.
     pub party: String,
     /// Exclusive start offset (default 0).
@@ -311,9 +305,10 @@ pub struct ActivityArgs {
 
 /// Entrypoint for `canton-rs token ...`.
 pub fn execute_token(args: TokenArgs) -> Result<(), String> {
+    let conn = &args.conn;
     match args.command {
         TokenCommand::Faucet(a) => {
-            let client = TokenClient::connect(&a.conn)?;
+            let client = TokenClient::connect(conn)?;
             let out = cmd_faucet(
                 &client,
                 &a.party,
@@ -321,15 +316,15 @@ pub fn execute_token(args: TokenArgs) -> Result<(), String> {
                 a.dso.as_deref(),
                 a.dar.as_deref(),
             )?;
-            print_output(a.conn.format, &out)?;
+            print_output(conn.format, &out)?;
         }
         TokenCommand::Create(a) => {
-            let client = TokenClient::connect(&a.conn)?;
+            let client = TokenClient::connect(conn)?;
             let out = cmd_create(&client, &a.instrument, &a.admin, a.dar.as_deref())?;
-            print_output(a.conn.format, &out)?;
+            print_output(conn.format, &out)?;
         }
         TokenCommand::Mint(a) => {
-            let client = TokenClient::connect(&a.conn)?;
+            let client = TokenClient::connect(conn)?;
             let out = cmd_mint(
                 &client,
                 &a.instrument,
@@ -338,14 +333,13 @@ pub fn execute_token(args: TokenArgs) -> Result<(), String> {
                 a.admin.as_deref(),
                 a.dar.as_deref(),
             )?;
-            print_output(a.conn.format, &out)?;
+            print_output(conn.format, &out)?;
         }
         TokenCommand::Transfer(a) => {
             let a = *a;
             match a.action {
                 Some(TransferAction::Accept(act)) => {
-                    let conn = pick_conn(&act.conn, &a.conn);
-                    let client = TokenClient::connect(&conn)?;
+                    let client = TokenClient::connect(conn)?;
                     let out = cmd_transfer_action(
                         &client,
                         "accept",
@@ -357,8 +351,7 @@ pub fn execute_token(args: TokenArgs) -> Result<(), String> {
                     print_output(conn.format, &out)?;
                 }
                 Some(TransferAction::Reject(act)) => {
-                    let conn = pick_conn(&act.conn, &a.conn);
-                    let client = TokenClient::connect(&conn)?;
+                    let client = TokenClient::connect(conn)?;
                     let out = cmd_transfer_action(
                         &client,
                         "reject",
@@ -370,8 +363,7 @@ pub fn execute_token(args: TokenArgs) -> Result<(), String> {
                     print_output(conn.format, &out)?;
                 }
                 Some(TransferAction::Withdraw(act)) => {
-                    let conn = pick_conn(&act.conn, &a.conn);
-                    let client = TokenClient::connect(&conn)?;
+                    let client = TokenClient::connect(conn)?;
                     let out = cmd_transfer_action(
                         &client,
                         "withdraw",
@@ -391,7 +383,7 @@ pub fn execute_token(args: TokenArgs) -> Result<(), String> {
                             .to_string(),
                     );
                     };
-                    let client = TokenClient::connect(&a.conn)?;
+                    let client = TokenClient::connect(conn)?;
                     let out = cmd_transfer(
                         &client,
                         &TransferSpec {
@@ -405,23 +397,23 @@ pub fn execute_token(args: TokenArgs) -> Result<(), String> {
                             dar_override: a.dar.as_deref(),
                         },
                     )?;
-                    print_output(a.conn.format, &out)?;
+                    print_output(conn.format, &out)?;
                 }
             }
         }
         TokenCommand::Balance(a) => {
-            let client = TokenClient::connect(&a.conn)?;
+            let client = TokenClient::connect(conn)?;
             let out = cmd_balance(&client, &a.party, a.instrument.as_deref())?;
-            print_output(a.conn.format, &out)?;
+            print_output(conn.format, &out)?;
         }
         TokenCommand::Balances(a) => {
-            let client = TokenClient::connect(&a.conn)?;
+            let client = TokenClient::connect(conn)?;
             let out = cmd_balances(&client, &a.parties, a.instrument.as_deref())?;
-            print_output(a.conn.format, &out)?;
+            print_output(conn.format, &out)?;
         }
         TokenCommand::Allocation(a) => match a.command {
             AllocationCommand::Create(c) => {
-                let client = TokenClient::connect(&c.conn)?;
+                let client = TokenClient::connect(conn)?;
                 let out = cmd_allocation_create(
                     &client,
                     &AllocationCreateSpec {
@@ -434,15 +426,15 @@ pub fn execute_token(args: TokenArgs) -> Result<(), String> {
                         dar_override: c.dar.as_deref(),
                     },
                 )?;
-                print_output(c.conn.format, &out)?;
+                print_output(conn.format, &out)?;
             }
             AllocationCommand::List(l) => {
-                let client = TokenClient::connect(&l.conn)?;
+                let client = TokenClient::connect(conn)?;
                 let out = cmd_allocation_list(&client, l.party.as_deref())?;
-                print_output(l.conn.format, &out)?;
+                print_output(conn.format, &out)?;
             }
             AllocationCommand::Withdraw(w) => {
-                let client = TokenClient::connect(&w.conn)?;
+                let client = TokenClient::connect(conn)?;
                 let out = cmd_allocation_abort(
                     &client,
                     "withdraw",
@@ -450,10 +442,10 @@ pub fn execute_token(args: TokenArgs) -> Result<(), String> {
                     w.actor.as_deref(),
                     w.dar.as_deref(),
                 )?;
-                print_output(w.conn.format, &out)?;
+                print_output(conn.format, &out)?;
             }
             AllocationCommand::Cancel(c) => {
-                let client = TokenClient::connect(&c.conn)?;
+                let client = TokenClient::connect(conn)?;
                 let out = cmd_allocation_abort(
                     &client,
                     "cancel",
@@ -461,11 +453,11 @@ pub fn execute_token(args: TokenArgs) -> Result<(), String> {
                     c.actor.as_deref(),
                     c.dar.as_deref(),
                 )?;
-                print_output(c.conn.format, &out)?;
+                print_output(conn.format, &out)?;
             }
         },
         TokenCommand::Settle(a) => {
-            let client = TokenClient::connect(&a.conn)?;
+            let client = TokenClient::connect(conn)?;
             let out = cmd_settle(
                 &client,
                 &a.batch,
@@ -475,45 +467,52 @@ pub fn execute_token(args: TokenArgs) -> Result<(), String> {
                 a.admin.as_deref(),
                 a.dar.as_deref(),
             )?;
-            print_output(a.conn.format, &out)?;
+            print_output(conn.format, &out)?;
         }
         TokenCommand::Activity(a) => {
-            let client = TokenClient::connect(&a.conn)?;
+            let client = TokenClient::connect(conn)?;
             let out = cmd_activity(&client, &a.party, a.from, a.to)?;
-            print_output(a.conn.format, &out)?;
+            print_output(conn.format, &out)?;
         }
+        TokenCommand::Preset(p) => match p.command {
+            PresetCommand::Up(u) => {
+                // Validate profile & required `--dar-dir` before connecting so invalid inputs
+                // fail closed with exit code `2` even offline (`S-DIAG-003`).
+                let (profile, parties) = validate_preset_up_args(&u)?;
+                let client = TokenClient::connect(conn)?;
+                let out = cmd_preset_up(&client, &u, profile, &parties)?;
+                print_output(conn.format, &out)?;
+            }
+            PresetCommand::Status(_s) => {
+                let client = TokenClient::connect(conn)?;
+                let out = cmd_preset_status(&client)?;
+                print_output(conn.format, &out)?;
+            }
+            PresetCommand::Reset(r) => {
+                let client = TokenClient::connect(conn)?;
+                let out = cmd_preset_reset(&client, &r)?;
+                print_output(conn.format, &out)?;
+            }
+        },
+        TokenCommand::Preapproval(p) => match p.command {
+            PreapprovalCommand::Create(c) => {
+                let client = TokenClient::connect(conn)?;
+                let out = cmd_preapproval_create(&client, &c)?;
+                print_output(conn.format, &out)?;
+            }
+            PreapprovalCommand::Lookup(l) => {
+                let client = TokenClient::connect(conn)?;
+                let out = cmd_preapproval_lookup(&client, &l)?;
+                print_output(conn.format, &out)?;
+            }
+            PreapprovalCommand::Cancel(c) => {
+                let client = TokenClient::connect(conn)?;
+                let out = cmd_preapproval_cancel(&client, &c)?;
+                print_output(conn.format, &out)?;
+            }
+        },
     }
     Ok(())
-}
-
-fn pick_conn(sub: &ConnArgs, parent: &ConnArgs) -> ConnArgs {
-    let user = if sub.user != "participant_admin" {
-        sub.user.clone()
-    } else {
-        parent.user.clone()
-    };
-    let format = if sub.format != OutputFormat::Text {
-        sub.format
-    } else {
-        parent.format
-    };
-    ConnArgs {
-        name: sub.name.clone().or_else(|| parent.name.clone()),
-        state_dir: sub.state_dir.clone().or_else(|| parent.state_dir.clone()),
-        participant: sub
-            .participant
-            .clone()
-            .or_else(|| parent.participant.clone()),
-        url: sub.url.clone().or_else(|| parent.url.clone()),
-        token: sub.token.clone().or_else(|| parent.token.clone()),
-        user,
-        scan_url: sub.scan_url.clone().or_else(|| parent.scan_url.clone()),
-        synchronizer: sub
-            .synchronizer
-            .clone()
-            .or_else(|| parent.synchronizer.clone()),
-        format,
-    }
 }
 
 fn print_output(format: OutputFormat, val: &Json) -> Result<(), String> {
@@ -600,6 +599,62 @@ fn print_text(val: &Json) {
                 }
             }
         }
+        "preset up" => {
+            println!(
+                "Preset '{}' ready (reused={}, admin={})",
+                val["profile"].as_str().unwrap_or(""),
+                val["reused"].as_bool().unwrap_or(false),
+                val["admin_party"].as_str().unwrap_or("(none)"),
+            );
+            if let Some(parties) = val["parties"].as_object() {
+                for (hint, id) in parties {
+                    println!("  party {hint}: {}", id.as_str().unwrap_or(""));
+                }
+            }
+        }
+        "preset status" => {
+            if val["active"].as_bool().unwrap_or(false) {
+                println!(
+                    "Active preset '{}' (ledger={})",
+                    val["profile"].as_str().unwrap_or(""),
+                    val["ledger_url"].as_str().unwrap_or(""),
+                );
+                if let Some(parties) = val["parties"].as_object() {
+                    for (hint, id) in parties {
+                        println!("  party {hint}: {}", id.as_str().unwrap_or(""));
+                    }
+                }
+            } else {
+                println!(
+                    "No active preset (ledger={})",
+                    val["ledger_url"].as_str().unwrap_or(""),
+                );
+            }
+        }
+        "preset reset" => {
+            println!(
+                "Preset reset (previous={})",
+                val["previous_profile"].as_str().unwrap_or("(none)"),
+            );
+        }
+        "preapproval create" | "preapproval lookup" => {
+            println!(
+                "Preapproval receiver={} provider={} backend={} transfer_kind={} expires_at={}",
+                val["receiver"].as_str().unwrap_or(""),
+                val["provider"].as_str().unwrap_or(""),
+                val["backend"].as_str().unwrap_or(""),
+                val["transfer_kind"].as_str().unwrap_or(""),
+                val["expires_at"].as_str().unwrap_or(""),
+            );
+        }
+        "preapproval cancel" => {
+            println!(
+                "Cancelled preapproval receiver={} backend={} transfer_kind={}",
+                val["receiver"].as_str().unwrap_or(""),
+                val["backend"].as_str().unwrap_or(""),
+                val["transfer_kind"].as_str().unwrap_or("offer"),
+            );
+        }
         _ => {
             println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
         }
@@ -608,6 +663,8 @@ fn print_text(val: &Json) {
 
 #[cfg(test)]
 mod tests {
+    use super::preapproval::PreapprovalCommand;
+    use super::preset::PresetCommand;
     use super::{AllocationCommand, TokenArgs, TokenCommand, TransferAction};
     use clap::Parser;
 
@@ -677,5 +734,191 @@ mod tests {
             panic!("expected Allocation");
         };
         assert!(matches!(a.command, AllocationCommand::Create(_)));
+    }
+
+    #[test]
+    fn cli_parses_preset_and_preapproval_subcommands() {
+        let up = Wrapper::try_parse_from([
+            "token",
+            "preset",
+            "up",
+            "--profile",
+            "da-registry-local",
+            "--name",
+            "inst1",
+            "--parties",
+            "alice,bob,carol",
+            "--format",
+            "json",
+        ])
+        .expect("parse preset up");
+        let TokenCommand::Preset(p) = up.token.command else {
+            panic!("expected Preset");
+        };
+        let PresetCommand::Up(u) = p.command else {
+            panic!("expected PresetCommand::Up");
+        };
+        assert_eq!(u.profile, "da-registry-local");
+        assert_eq!(u.parties, "alice,bob,carol");
+
+        let status = Wrapper::try_parse_from(["token", "preset", "status", "--name", "inst1"])
+            .expect("parse preset status");
+        assert!(matches!(
+            status.token.command,
+            TokenCommand::Preset(super::PresetArgs {
+                command: PresetCommand::Status(_)
+            })
+        ));
+
+        let reset = Wrapper::try_parse_from(["token", "preset", "reset", "--name", "inst1"])
+            .expect("parse preset reset");
+        assert!(matches!(
+            reset.token.command,
+            TokenCommand::Preset(super::PresetArgs {
+                command: PresetCommand::Reset(_)
+            })
+        ));
+
+        let pre_create = Wrapper::try_parse_from([
+            "token",
+            "preapproval",
+            "create",
+            "--receiver",
+            "bob",
+            "--provider",
+            "validator",
+            "--expires-secs",
+            "3600",
+            "--format",
+            "json",
+        ])
+        .expect("parse preapproval create");
+        let TokenCommand::Preapproval(pa) = pre_create.token.command else {
+            panic!("expected Preapproval");
+        };
+        let PreapprovalCommand::Create(c) = pa.command else {
+            panic!("expected PreapprovalCommand::Create");
+        };
+        assert_eq!(c.receiver, "bob");
+        assert_eq!(c.provider.as_deref(), Some("validator"));
+        assert_eq!(c.expires_secs, 3600);
+
+        let pre_lookup =
+            Wrapper::try_parse_from(["token", "preapproval", "lookup", "--receiver", "bob"])
+                .expect("parse preapproval lookup");
+        assert!(matches!(
+            pre_lookup.token.command,
+            TokenCommand::Preapproval(super::PreapprovalArgs {
+                command: PreapprovalCommand::Lookup(_)
+            })
+        ));
+
+        let pre_cancel = Wrapper::try_parse_from([
+            "token",
+            "preapproval",
+            "cancel",
+            "--receiver",
+            "bob",
+            "--actor",
+            "bob",
+        ])
+        .expect("parse preapproval cancel");
+        assert!(matches!(
+            pre_cancel.token.command,
+            TokenCommand::Preapproval(super::PreapprovalArgs {
+                command: PreapprovalCommand::Cancel(_)
+            })
+        ));
+    }
+
+    #[test]
+    fn global_conn_flags_parse_before_and_after_subcommands() {
+        let before = Wrapper::try_parse_from([
+            "token",
+            "--url",
+            "http://127.0.0.1:7575",
+            "--name",
+            "dev",
+            "--format",
+            "json",
+            "--token-env",
+            "MY_JWT",
+            "--scan-url",
+            "http://127.0.0.1:5012/api/scan",
+            "balances",
+        ])
+        .expect("parse global flags before subcommand");
+        assert_eq!(
+            before.token.conn.url.as_deref(),
+            Some("http://127.0.0.1:7575")
+        );
+        assert_eq!(before.token.conn.name.as_deref(), Some("dev"));
+        assert_eq!(before.token.conn.format, super::OutputFormat::Json);
+        assert_eq!(before.token.conn.token_env.as_deref(), Some("MY_JWT"));
+        assert_eq!(
+            before.token.conn.scan_url.as_deref(),
+            Some("http://127.0.0.1:5012/api/scan")
+        );
+        assert!(matches!(before.token.command, TokenCommand::Balances(_)));
+
+        let after = Wrapper::try_parse_from([
+            "token",
+            "balances",
+            "--url",
+            "http://127.0.0.1:7575",
+            "--name",
+            "dev",
+            "--format",
+            "json",
+            "--token-env",
+            "MY_JWT",
+        ])
+        .expect("parse global flags after subcommand");
+        assert_eq!(
+            after.token.conn.url.as_deref(),
+            Some("http://127.0.0.1:7575")
+        );
+        assert_eq!(after.token.conn.name.as_deref(), Some("dev"));
+        assert_eq!(after.token.conn.format, super::OutputFormat::Json);
+        assert_eq!(after.token.conn.token_env.as_deref(), Some("MY_JWT"));
+
+        let preset_before =
+            Wrapper::try_parse_from(["token", "--name", "inst2", "preset", "status"])
+                .expect("parse --name before nested preset status");
+        assert_eq!(preset_before.token.conn.name.as_deref(), Some("inst2"));
+        assert!(matches!(
+            preset_before.token.command,
+            TokenCommand::Preset(super::PresetArgs {
+                command: PresetCommand::Status(_)
+            })
+        ));
+
+        let preapproval_before = Wrapper::try_parse_from([
+            "token",
+            "--url",
+            "http://127.0.0.1:7575",
+            "preapproval",
+            "lookup",
+            "--receiver",
+            "bob",
+        ])
+        .expect("parse --url before nested preapproval lookup");
+        assert_eq!(
+            preapproval_before.token.conn.url.as_deref(),
+            Some("http://127.0.0.1:7575")
+        );
+
+        let token_conflict = Wrapper::try_parse_from([
+            "token",
+            "--token",
+            "raw",
+            "--token-env",
+            "MY_JWT",
+            "balances",
+        ]);
+        assert!(
+            token_conflict.is_err(),
+            "--token and --token-env must conflict on token"
+        );
     }
 }

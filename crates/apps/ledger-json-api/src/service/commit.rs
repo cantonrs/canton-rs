@@ -15,20 +15,98 @@ use super::{
 };
 
 impl ExecutionService {
+    /// Loads a pre-parsed DAR into all connected protocol nodes' local engines without mutating or
+    /// broadcasting topology `VettedPackages` (`vetAllPackages=false`, U-61-R4-F2).
+    pub fn load_protocol_dar(&self, loaded: &lf_archive::LoadedDar) -> Result<(), ApiError> {
+        let committer = self
+            .committer
+            .read()
+            .map_err(|_| ApiError::Internal("committer lock poisoned".into()))?
+            .clone();
+        match committer {
+            Some(c) => c.load_loaded_dar(loaded),
+            None => Ok(()),
+        }
+    }
+
+    /// Loads a [`lf_archive::SharedLoadedDar`] into all connected protocol nodes' local engines
+    /// sharing decoded [`Arc`] ASTs without mutating or broadcasting topology `VettedPackages` (`M-008`).
+    pub fn load_protocol_shared_dar(
+        &self,
+        loaded: &lf_archive::SharedLoadedDar,
+    ) -> Result<(), ApiError> {
+        let committer = self
+            .committer
+            .read()
+            .map_err(|_| ApiError::Internal("committer lock poisoned".into()))?
+            .clone();
+        match committer {
+            Some(c) => c.load_shared_dar(loaded),
+            None => Ok(()),
+        }
+    }
+
     /// Notifies the backing protocol committer (when attached) to vet a dynamically uploaded DAR.
     pub fn vet_dar(&self, dar_bytes: &[u8]) -> Result<(), ApiError> {
-        let committer = self.committer.read().ok().and_then(|c| c.clone());
+        self.vet_dar_on(None, dar_bytes)
+    }
+
+    /// Notifies the backing protocol committer (when attached) to load a dynamically uploaded DAR
+    /// into all connected nodes' local engines and vet it ONLY on the resolved target synchronizer
+    /// (`None` autodetects a single connected synchronizer).
+    pub fn vet_dar_on(
+        &self,
+        synchronizer_id: Option<&str>,
+        dar_bytes: &[u8],
+    ) -> Result<(), ApiError> {
+        let committer = self
+            .committer
+            .read()
+            .map_err(|_| ApiError::Internal("committer lock poisoned".into()))?
+            .clone();
         match committer {
-            Some(c) => c.vet_dar(dar_bytes),
+            Some(c) => c.vet_dar_on(synchronizer_id, dar_bytes),
             None => Ok(()),
         }
     }
 
     /// Notifies the backing protocol committer (when attached) to vet a pre-parsed DAR.
     pub fn vet_loaded_dar(&self, loaded: &lf_archive::LoadedDar) -> Result<(), ApiError> {
-        let committer = self.committer.read().ok().and_then(|c| c.clone());
+        self.vet_loaded_dar_on(None, loaded)
+    }
+
+    /// Notifies the backing protocol committer (when attached) to load a pre-parsed DAR into all
+    /// connected nodes' local engines and vet it ONLY on the resolved target synchronizer
+    /// (`None` autodetects a single connected synchronizer).
+    pub fn vet_loaded_dar_on(
+        &self,
+        synchronizer_id: Option<&str>,
+        loaded: &lf_archive::LoadedDar,
+    ) -> Result<(), ApiError> {
+        let committer = self
+            .committer
+            .read()
+            .map_err(|_| ApiError::Internal("committer lock poisoned".into()))?
+            .clone();
         match committer {
-            Some(c) => c.vet_loaded_dar(loaded),
+            Some(c) => c.vet_loaded_dar_on(synchronizer_id, loaded),
+            None => Ok(()),
+        }
+    }
+
+    /// Like [`Self::vet_loaded_dar_on`] for a [`lf_archive::SharedLoadedDar`] (`M-008`).
+    pub fn vet_shared_dar_on(
+        &self,
+        synchronizer_id: Option<&str>,
+        loaded: &lf_archive::SharedLoadedDar,
+    ) -> Result<(), ApiError> {
+        let committer = self
+            .committer
+            .read()
+            .map_err(|_| ApiError::Internal("committer lock poisoned".into()))?
+            .clone();
+        match committer {
+            Some(c) => c.vet_shared_dar_on(synchronizer_id, loaded),
             None => Ok(()),
         }
     }
@@ -745,6 +823,22 @@ impl ExecutionService {
             .then(super::enter_v1_recording)
             .map_or((String::new(), None), |(id, guard)| (id, Some(guard)));
         let committer = self.committer.read().ok().and_then(|c| c.clone());
+        let committer_for_xray = committer.as_ref().map(Arc::clone);
+        // [CANTON-NOTE: INVARIANT] S-SIM-002 (X-A3): Check the X-Ray enabled gate BEFORE computing
+        // envelope sizes or invoking the traffic cost estimator, and evaluate against pre-commit
+        // state `σ_before(tx)` outside all ledger write locks so consuming exercises can still
+        // build their confirmation request before the target contract is archived.
+        let xray_enabled = self.observability.is_wiretap_active();
+        let mut xray_pre = if xray_enabled {
+            Some(self.prepare_xray_cost(&commit, committer_for_xray.as_deref(), &v1_recording_id))
+        } else {
+            None
+        };
+        let _envelope_capture = if xray_enabled && committer_for_xray.is_some() {
+            Some(crate::observability::enter_submitted_envelope_capture())
+        } else {
+            None
+        };
         let mut captured_early = false;
         if let Some(committer) = committer {
             // a command of a batch is judged with the batch's other commands (`finish_protocol_batch`)
@@ -755,7 +849,11 @@ impl ExecutionService {
                 if let Err(err) = committer.commit(&commit) {
                     super::clear_protocol_update_id();
                     clear_protocol_remapped_cids();
-                    self.record_commit_xray(&commit, started.elapsed(), false);
+                    if let Some(pre) = xray_pre.take() {
+                        let cost =
+                            self.finalize_xray_cost(pre, &commit, committer_for_xray.as_deref());
+                        self.record_commit_xray(&commit, started.elapsed(), false, cost);
+                    }
                     if !is_v2_command_mode() && !err.is_request_time_out() {
                         committer.command_recorded_for(&v1_recording_id);
                     }
@@ -780,7 +878,10 @@ impl ExecutionService {
         if apply_res.is_err() || !is_v2_command_mode() {
             super::clear_protocol_update_id();
         }
-        self.record_commit_xray(&commit, started.elapsed(), apply_res.is_ok());
+        if let Some(pre) = xray_pre {
+            let cost = self.finalize_xray_cost(pre, &commit, committer_for_xray.as_deref());
+            self.record_commit_xray(&commit, started.elapsed(), apply_res.is_ok(), cost);
+        }
         // a command of the v2 API is recorded with its completion (`finish_with_hash`); a v1 one with its transaction, here
         if !is_v2_command_mode() && apply_res.is_ok() {
             self.command_recorded_for(&v1_recording_id);
@@ -795,13 +896,175 @@ impl ExecutionService {
         }
     }
 
+    fn build_xray_mock_external_auth(
+        &self,
+        act_as: &[String],
+    ) -> Option<canton_proto::com::digitalasset::canton::protocol::v32::ExternalAuthorization> {
+        let recorded = self
+            .v2_state()
+            .external_parties
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let parties: Vec<_> = act_as
+            .iter()
+            .map(|p| {
+                (
+                    p.clone(),
+                    crate::external_keys::signing_keys(self, p, recorded.get(p)),
+                )
+            })
+            .collect();
+        crate::cost_estimation::mock_external_authorization(
+            &crate::cost_estimation::CostHints::default(),
+            &parties,
+        )
+    }
+
+    fn prepare_xray_cost(
+        &self,
+        commit: &TransactionCommit,
+        committer: Option<&dyn super::ProtocolCommitter>,
+        v1_recording_id: &str,
+    ) -> XRayPreMeasure {
+        let cmd = super::context::current_command();
+        let command_id = cmd
+            .as_ref()
+            .map(|c| c.command_id.clone())
+            .unwrap_or_else(|| v1_recording_id.to_string());
+        let act_as = match cmd.as_ref().filter(|c| !c.act_as.is_empty()) {
+            Some(c) => c.act_as.clone(),
+            None => commit
+                .act_as_set
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+        };
+        let Some(committer) = committer else {
+            return XRayPreMeasure {
+                traffic: None,
+                pre_envelopes: None,
+                command_id,
+                act_as,
+                deferred_protocol_create: false,
+            };
+        };
+        let traffic = committer.traffic_cost_inputs(&act_as, crate::clock::now_micros());
+        if is_single_root_create(commit) {
+            // [CANTON-NOTE: WHY] Single-root creates capture the exact transmitted batch envelopes
+            // inside `NodeCommitter::commit` (X-A2), avoiding a duplicate build with divergent Zstd salt.
+            return XRayPreMeasure {
+                traffic,
+                pre_envelopes: None,
+                command_id,
+                act_as,
+                deferred_protocol_create: true,
+            };
+        }
+        // [CANTON-NOTE: INVARIANT] Non-create commits (especially consuming exercises) must price
+        // their confirmation request against `σ_before(tx)` before `committer.commit` archives inputs.
+        let mocks = self.build_xray_mock_external_auth(&act_as);
+        let pre_envelopes = committer
+            .priced_confirmation_request(std::slice::from_ref(commit), &command_id, mocks.as_ref())
+            .and_then(|res| {
+                res.map_err(|e| {
+                    crate::diag::diag_eprintln!(
+                        "xray: confirmation request was not built for cost measurement: {e:?}"
+                    );
+                })
+                .ok()
+            });
+        XRayPreMeasure {
+            traffic,
+            pre_envelopes,
+            command_id,
+            act_as,
+            deferred_protocol_create: false,
+        }
+    }
+
+    fn finalize_xray_cost(
+        &self,
+        pre: XRayPreMeasure,
+        commit: &TransactionCommit,
+        committer: Option<&dyn super::ProtocolCommitter>,
+    ) -> XRayCostMeasurement {
+        self.observability.record_xray_cost_estimation_call();
+        let captured = crate::observability::take_last_submitted_envelopes();
+        let protocol_envelopes = captured.or(pre.pre_envelopes).or_else(|| {
+            if !pre.deferred_protocol_create {
+                return None;
+            }
+            let committer = committer?;
+            let mocks = self.build_xray_mock_external_auth(&pre.act_as);
+            committer
+                .priced_confirmation_request(
+                    std::slice::from_ref(commit),
+                    &pre.command_id,
+                    mocks.as_ref(),
+                )
+                .and_then(|res| {
+                    res.map_err(|e| {
+                        crate::diag::diag_eprintln!(
+                            "xray: fallback confirmation request build failed: {e:?}"
+                        );
+                    })
+                    .ok()
+                })
+        });
+        let default_hints = crate::cost_estimation::CostHints::default();
+        if let Some(envelopes) = protocol_envelopes {
+            let sealed_envelope_bytes = crate::cost_estimation::plain_envelope_bytes(&envelopes);
+            let estimate = crate::cost_estimation::estimate_submission_cost(
+                Some(&default_hints),
+                pre.traffic.as_ref(),
+                Some(&envelopes),
+                String::new(),
+            );
+            let traffic_cost_bytes = match estimate {
+                crate::cost_estimation::Estimate::Made(e) => e.total,
+                crate::cost_estimation::Estimate::Disabled
+                | crate::cost_estimation::Estimate::RequestNotBuilt { .. } => 0,
+            };
+            return XRayCostMeasurement {
+                sealed_envelope_bytes,
+                traffic_cost_bytes,
+            };
+        }
+        let standalone_envelopes = standalone_envelopes_for_commit(
+            commit,
+            &self.v2_state().synchronizer_id(),
+            crate::clock::now_micros(),
+        );
+        let sealed_envelope_bytes =
+            crate::cost_estimation::plain_envelope_bytes(&standalone_envelopes);
+        let estimate = crate::cost_estimation::estimate_submission_cost(
+            Some(&default_hints),
+            pre.traffic.as_ref(),
+            None,
+            String::new(),
+        );
+        let traffic_cost_bytes = match estimate {
+            crate::cost_estimation::Estimate::Made(e) => e.total,
+            crate::cost_estimation::Estimate::Disabled
+            | crate::cost_estimation::Estimate::RequestNotBuilt { .. } => 0,
+        };
+        XRayCostMeasurement {
+            sealed_envelope_bytes,
+            traffic_cost_bytes,
+        }
+    }
+
     fn record_commit_xray(
         &self,
         commit: &TransactionCommit,
         elapsed: std::time::Duration,
         approved: bool,
+        cost: XRayCostMeasurement,
     ) {
-        if !self.observability.wiretap_active.load(Ordering::Relaxed) {
+        if !self.observability.is_wiretap_active() {
             return;
         }
         let mut cids: Vec<&str> = Vec::new();
@@ -857,14 +1120,6 @@ impl ExecutionService {
             approved_parties: informees,
             latency_ms: total_latency_ms,
         }];
-        let envelope_bytes = u64::try_from(
-            commit
-                .created_contracts
-                .iter()
-                .map(|c| c.created_event_blob.len())
-                .sum::<usize>(),
-        )
-        .unwrap_or(0);
         let record = crate::observability::XRayNodeRecord {
             root_hash,
             started_at_unix_ms: crate::observability::now_unix_ms(),
@@ -873,8 +1128,8 @@ impl ExecutionService {
             template_qualified_name: tmpl,
             daml_eval_us: eval_us,
             blinded_view_count: u32::try_from(views.len()).unwrap_or(1),
-            sealed_envelope_bytes: envelope_bytes,
-            traffic_cost_bytes: envelope_bytes,
+            sealed_envelope_bytes: cost.sealed_envelope_bytes,
+            traffic_cost_bytes: cost.traffic_cost_bytes,
             recipient_member_count,
             verdict: if approved {
                 "approved".to_string()
@@ -1191,6 +1446,149 @@ impl ExecutionService {
             "amount": Self::format_amount(holding.tenths),
         })
     }
+}
+
+struct XRayPreMeasure {
+    traffic: Option<crate::cost_estimation::TrafficCostInputs>,
+    pre_envelopes: Option<Vec<(usize, usize)>>,
+    command_id: String,
+    act_as: Vec<String>,
+    deferred_protocol_create: bool,
+}
+
+struct XRayCostMeasurement {
+    sealed_envelope_bytes: u64,
+    traffic_cost_bytes: u64,
+}
+
+fn is_single_root_create(commit: &TransactionCommit) -> bool {
+    let (roots, nodes, _) = commit.lf_tree.parts();
+    let [root] = roots else {
+        return false;
+    };
+    matches!(nodes.get(root), Some(Node::Create { .. })) && commit.created_contracts.len() == 1
+}
+
+/// Computes a numeric payload byte count for standalone confirmation-request envelope sizing
+/// without ever copying or retaining contract argument contents (`S-SIM-002`, `X-A4`).
+fn standalone_view_payload_bytes(commit: &TransactionCommit) -> usize {
+    let mut total = 0usize;
+    for node in commit.lf_tree.nodes.values() {
+        let node_bytes = match node {
+            Node::Create {
+                contract_id,
+                template_id,
+                payload,
+                signatories,
+                observers,
+                key,
+            } => contract_id
+                .0
+                .len()
+                .saturating_add(template_id.len())
+                .saturating_add(payload.len())
+                .saturating_add(signatories.iter().map(String::len).sum::<usize>())
+                .saturating_add(observers.iter().map(String::len).sum::<usize>())
+                .saturating_add(key.as_ref().map_or(0, |k| k.len())),
+            Node::Exercise {
+                contract_id,
+                choice,
+                acting_parties,
+                children,
+                ..
+            } => contract_id
+                .0
+                .len()
+                .saturating_add(choice.len())
+                .saturating_add(acting_parties.iter().map(String::len).sum::<usize>())
+                .saturating_add(children.len().saturating_mul(4))
+                .saturating_add(16),
+            Node::Fetch {
+                contract_id,
+                template_id,
+                stakeholders,
+            } => contract_id
+                .0
+                .len()
+                .saturating_add(template_id.len())
+                .saturating_add(stakeholders.iter().map(String::len).sum::<usize>())
+                .saturating_add(8),
+            Node::LookupByKey {
+                template_id,
+                key,
+                found,
+            } => template_id
+                .len()
+                .saturating_add(key.len())
+                .saturating_add(found.as_ref().map_or(0, |c| c.0.len()))
+                .saturating_add(8),
+            Node::Rollback { children } => children.len().saturating_mul(4).saturating_add(8),
+        };
+        total = total.saturating_add(node_bytes);
+    }
+    if total == 0 {
+        for c in &commit.created_contracts {
+            // Decoded raw byte length (~3/4 of base64) if present, else template + cid metadata.
+            let raw_blob = (c.created_event_blob.len() / 4).saturating_mul(3);
+            total = total
+                .saturating_add(raw_blob.max(c.contract_id.len()))
+                .saturating_add(c.template_id.module_name.len())
+                .saturating_add(c.template_id.entity_name.len());
+        }
+        for cid in commit.consumed_cids.iter().chain(&commit.archived_cids) {
+            total = total.saturating_add(cid.len()).saturating_add(8);
+        }
+    }
+    total
+}
+
+fn standalone_envelopes_for_commit(
+    commit: &TransactionCommit,
+    synchronizer_id: &str,
+    submission_time_micros: i64,
+) -> Vec<(usize, usize)> {
+    standalone_envelopes_for_commits(
+        std::slice::from_ref(commit),
+        synchronizer_id,
+        submission_time_micros,
+    )
+}
+
+/// Builds deterministic standalone Canton v32 confirmation-request-equivalent `(plain_bytes, recipients)`
+/// envelopes across one or more transaction commits (`S-SIM-002`, `S-SIM-003`).
+pub(crate) fn standalone_envelopes_for_commits(
+    commits: &[TransactionCommit],
+    synchronizer_id: &str,
+    submission_time_micros: i64,
+) -> Vec<(usize, usize)> {
+    let view_payload_bytes: usize = commits.iter().fold(0usize, |acc, c| {
+        acc.saturating_add(standalone_view_payload_bytes(c))
+    });
+    if view_payload_bytes == 0 {
+        return Vec::new();
+    }
+    let mut root_hash = [0u8; 34];
+    root_hash[0] = 0x12;
+    root_hash[1] = 0x20;
+    let recipients = commits
+        .iter()
+        .flat_map(|commit| {
+            commit
+                .created_contracts
+                .iter()
+                .flat_map(|c| c.signatories.iter().chain(c.observers.iter()))
+                .chain(commit.act_as_set.iter())
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        .max(1);
+    crate::cost_estimation::standalone_confirmation_request_envelopes(
+        synchronizer_id,
+        &root_hash,
+        submission_time_micros,
+        view_payload_bytes,
+        recipients,
+    )
 }
 
 fn record_engine_capture(commit: &TransactionCommit) {

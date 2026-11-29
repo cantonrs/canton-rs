@@ -65,7 +65,7 @@ fn text_to_party_follows_the_party_id_syntax() {
 fn empty_world() -> crate::World {
     crate::World {
         main_package_id: String::new(),
-        packages: std::collections::HashMap::new(),
+        packages: std::collections::BTreeMap::new(),
         val_cache: crate::ValCache::default(),
         ctor_cache: crate::world::CtorCache::default(),
     }
@@ -120,7 +120,9 @@ fn code_points_to_text_rejects_what_utf8_pack_rejects() {
 fn an_unsupported_builtin_fails_when_evaluated() {
     use lf_archive::proto::daml_lf_2::{expr, Expr};
     let mut world = empty_world();
-    world.packages.insert("p".to_string(), Default::default());
+    world
+        .packages
+        .insert("p".to_string(), std::sync::Arc::new(Default::default()));
     let mut machine = crate::Machine {
         world: &world,
         control: crate::Control::Expr(Expr {

@@ -417,6 +417,9 @@ pub fn run_supervisor(mut spec: DaemonSpec, ready_ack_mode: bool) -> Result<(), 
         let (snapshot_tx, _) = broadcast::channel::<ClusterSnapshot>(SNAPSHOT_BROADCAST_CAP);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let wiretap = WiretapHub::new(spec.trace_rate_limit_per_sec);
+        // [CANTON-NOTE: INVARIANT] RT-026: wiretap global rate limit is owned exclusively by
+        // supervisor startup configuration; individual SubscribeXray clients apply local caps.
+        wiretap.set_rate_limit(spec.trace_rate_limit_per_sec);
         let log_hub = LogHub::with_capacity(spec.logging.ring_buffer_lines);
 
         let slots: Vec<SlotRuntime> = spec
@@ -470,6 +473,10 @@ pub fn run_supervisor(mut spec: DaemonSpec, ready_ack_mode: bool) -> Result<(), 
 
         let ipc_ctx = Arc::clone(&ctx);
         let mut ipc_stop_rx = shutdown_rx.clone();
+        // [CANTON-NOTE: DEFENSIVE] RT-026: cap concurrent Unix IPC connections so disconnected or
+        // flooded clients cannot exhaust Tokio tasks or file descriptors.
+        const MAX_CONCURRENT_IPC_CONNECTIONS: usize = 64;
+        let ipc_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IPC_CONNECTIONS));
         let ipc_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -478,9 +485,26 @@ pub fn run_supervisor(mut spec: DaemonSpec, ready_ack_mode: bool) -> Result<(), 
                     accept_res = ipc_listener.accept() => {
                         match accept_res {
                             Ok((stream, _)) => {
+                                #[cfg(unix)]
+                                {
+                                    let expected_uid = super::ipc::current_euid();
+                                    if !matches!(
+                                        stream.peer_cred(),
+                                        Ok(cred) if cred.uid() == expected_uid
+                                    ) {
+                                        drop(stream);
+                                        continue;
+                                    }
+                                }
+                                let Ok(permit) = Arc::clone(&ipc_permits).try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
                                 let conn_ctx = Arc::clone(&ipc_ctx);
+                                let conn_stop_rx = conn_ctx.shutdown_tx.subscribe();
                                 tokio::spawn(async move {
-                                    handle_ipc_client(conn_ctx, stream).await;
+                                    let _permit = permit;
+                                    handle_ipc_client(conn_ctx, stream, conn_stop_rx).await;
                                 });
                             }
                             Err(_) => break,

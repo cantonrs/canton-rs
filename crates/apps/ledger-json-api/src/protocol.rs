@@ -40,6 +40,22 @@ fn join_journal_lines(lines: &[String]) -> String {
     }
 }
 
+/// Whole-key atomic [`crate::v2::JournalStore`] backed by [`SharedNode`] (`StateStore::read`/`write`).
+struct NodeJournalStore(std::sync::Arc<SharedNode>);
+
+impl crate::v2::JournalStore for NodeJournalStore {
+    fn read(&self, key: &str) -> Result<Option<String>, String> {
+        // [CANTON-NOTE: INVARIANT] Single-lock `try_read_journal` propagates both node mutex poison
+        // and underlying `StateStore::read` I/O/DB errors fail-closed so a transient read failure
+        // can never masquerade as an empty `dars.journal` and wipe existing DARs (U-64-R1-F2).
+        self.0.try_read_journal(key)
+    }
+
+    fn write(&self, key: &str, text: &str) -> Result<(), String> {
+        self.0.write_journal(key, text)
+    }
+}
+
 pub(super) fn compact_journals(node: &SharedNode, state: &crate::v2::V2State, pruned_up_to: u64) {
     let mut update_lines = Vec::new();
     for u in state.updates() {
@@ -122,6 +138,81 @@ pub(super) struct ExerciseRecord {
 /// How many promises are kept for transactions that were never committed (the engine failed after allocating).
 pub(super) const MAX_PROMISES: usize = 4096;
 
+/// How many completed reassignment IDs are retained for duplicate-assignment diagnostics (`RT-029`).
+pub(super) const MAX_COMPLETED_REASSIGNMENTS: usize = 4096;
+
+/// Bounded FIFO map of uncommitted create allocations (`RT-029`) so aborted/failed submissions
+/// never leak RNG draws indefinitely.
+#[derive(Default)]
+pub(super) struct BoundedRecorded {
+    map: BTreeMap<String, Recorded>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl BoundedRecorded {
+    pub(super) fn insert(&mut self, contract_id: String, recorded: Recorded) {
+        if self.map.insert(contract_id.clone(), recorded).is_none() {
+            self.order.push_back(contract_id);
+        }
+        while self.map.len() > MAX_PROMISES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        if self.order.len() > MAX_PROMISES.saturating_mul(2) {
+            self.order.retain(|id| self.map.contains_key(id));
+        }
+    }
+
+    pub(super) fn get(&self, contract_id: &str) -> Option<&Recorded> {
+        self.map.get(contract_id)
+    }
+
+    pub(super) fn remove(&mut self, contract_id: &str) -> Option<Recorded> {
+        let removed = self.map.remove(contract_id);
+        if removed.is_some() && self.order.len() > self.map.len().saturating_mul(2).max(256) {
+            self.order.retain(|id| self.map.contains_key(id));
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// Bounded FIFO set of completed reassignment IDs (`RT-029`).
+#[derive(Default)]
+pub(super) struct BoundedCompleted {
+    set: std::collections::BTreeSet<String>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl BoundedCompleted {
+    pub(super) fn insert(&mut self, reassignment_id: String) {
+        if self.set.insert(reassignment_id.clone()) {
+            self.order.push_back(reassignment_id);
+        }
+        while self.set.len() > MAX_COMPLETED_REASSIGNMENTS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.set.remove(&oldest);
+        }
+    }
+
+    pub(super) fn contains(&self, reassignment_id: &str) -> bool {
+        self.set.contains(reassignment_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.set.len()
+    }
+}
+
 /// A contract another participant created, as the service shows it.
 /// `PAR::p1::122037a0652f...` as the official errors print a member.
 pub(super) fn shorten_member(member: &str) -> String {
@@ -142,7 +233,7 @@ pub struct NodeCommitter {
     timeout: Duration,
     /// How long a command waits for its verdict before the caller is answered `REQUEST_TIME_OUT` (the command service's tracking timeout).
     tracking_timeout: Duration,
-    recorded: Mutex<BTreeMap<String, Recorded>>,
+    recorded: Mutex<BoundedRecorded>,
     /// The exercises with promised ids, by session (see [`ProtocolCommitter::allocate_contract_id`]), and the session of each promised id.
     exercises: Mutex<BTreeMap<u64, ExerciseRecord>>,
     session_of: Mutex<BTreeMap<String, u64>>,
@@ -164,7 +255,7 @@ pub struct NodeCommitter {
     unassigned:
         Mutex<BTreeMap<String, (canton_participant::node::ReassignmentDone, String, String)>>,
     /// The reassignment ids whose assignment was approved (the official participant says "reassignment already completed" for them).
-    completed: Mutex<std::collections::BTreeSet<String>>,
+    completed: Mutex<BoundedCompleted>,
 }
 
 use errors::invalid_argument;
@@ -184,7 +275,7 @@ impl NodeCommitter {
             package_name: package_name.to_string(),
             timeout,
             tracking_timeout: timeout,
-            recorded: Mutex::new(BTreeMap::new()),
+            recorded: Mutex::new(BoundedRecorded::default()),
             exercises: Mutex::new(BTreeMap::new()),
             session_of: Mutex::new(BTreeMap::new()),
             prepared_plans: Mutex::new(BTreeMap::new()),
@@ -195,7 +286,7 @@ impl NodeCommitter {
             others: Vec::new(),
             aliases: Vec::new(),
             unassigned: Mutex::new(BTreeMap::new()),
-            completed: Mutex::new(std::collections::BTreeSet::new()),
+            completed: Mutex::new(BoundedCompleted::default()),
         }
     }
 
@@ -362,6 +453,7 @@ impl NodeCommitter {
             .unwrap_or(0);
         let count = updates.len();
         let node = std::sync::Arc::clone(&self.node);
+        let store_node = std::sync::Arc::clone(&self.node);
         let prune_node = std::sync::Arc::clone(&self.node);
         service.restore_journals(
             updates,
@@ -369,6 +461,9 @@ impl NodeCommitter {
             dedup,
             std::sync::Arc::new(move |key, line| node.append_journal(key, &line)),
         );
+        if let Ok(mut store) = service.v2_state().journal_store.lock() {
+            *store = Some(std::sync::Arc::new(NodeJournalStore(store_node)));
+        }
         if pruned > 0 {
             let state = service.v2_state();
             state
@@ -387,43 +482,65 @@ impl NodeCommitter {
         count
     }
 
-    /// Puts back what the Ledger API's administration kept in the node's state: the DARs that were uploaded (loaded and vetted again), then the parties,
-    /// users and identity providers as they stood. Returns how many DARs came back and whether the administration state did. Before `keep_updates_in`,
-    /// which starts the journaling.
-    pub fn restore_admin_in(&self, service: &ExecutionService) -> (usize, bool) {
+    /// Puts back what the Ledger API's administration kept in the node's state: the DARs that were uploaded
+    /// (loaded into engine/package stores with persisted descriptions WITHOUT re-vetting in topology so
+    /// operator unvetting survives restart, U-61-R2-F3, Medium #2), then synchronizes
+    /// `v2_state().packages` and `vetting_serial` from topology, and restores parties, users and
+    /// identity providers as they stood. Fails closed if reading or parsing `dars.journal` /
+    /// `admin.journal` fails (Small #1, Medium #1) so startup can never silently proceed with 0 DARs
+    /// while topology still holds vetted packages. Before `keep_updates_in`, which starts journaling.
+    pub fn restore_admin_in(&self, service: &ExecutionService) -> Result<(usize, bool), String> {
         let mut dars = 0;
-        for line in self.node.read_journal("dars.journal").lines() {
-            let Some(bytes) = crate::v2::unbase64(line) else {
-                continue;
-            };
-            if let Ok(loaded) = lf_archive::parse_loaded_dar(std::io::Cursor::new(&bytes)) {
-                for node in self.all_nodes() {
-                    if let Err(e) = node.upload_and_vet_loaded_dar(&loaded, self.timeout) {
-                        crate::diag::diag_eprintln!(
-                            "failed to restore dynamically uploaded DAR on protocol node: {e}"
-                        );
-                    }
-                }
-            }
-            let request = crate::http::HttpRequest {
-                method: "POST".into(),
-                path: "/v2/dars".into(),
-                query_params: Default::default(),
-                headers: Default::default(),
-                body: bytes,
-            };
-            if crate::v2_packages::upload(service, &request, false).status < 300 {
-                dars += 1;
-            }
-        }
-        let state = service.v2_state();
-        let restored = self
+        let journal_text = self
             .node
-            .read_journal("admin.journal")
-            .lines()
-            .rfind(|l| !l.trim().is_empty())
-            .is_some_and(|line| state.restore_admin(line).is_ok());
-        (dars, restored)
+            .try_read_journal("dars.journal")
+            .map_err(|e| format!("failed to read dars.journal: {e}"))?
+            .unwrap_or_default();
+        // [CANTON-NOTE: SEMANTICS] Deduplicate by `main_package_id` (first appearance wins,
+        // `DbDamlPackageStore.scala:313-314`) and fail closed on corrupt lines (Medium #1/#2).
+        for entry in crate::v2_packages::decode_unique_journal_dars(&journal_text)? {
+            // [CANTON-NOTE: SEMANTICS] Reload dynamically uploaded DARs into the node engine and
+            // Ledger API package store WITHOUT broadcasting `VettedPackages` so operator unvetting
+            // recorded in topology is preserved across restarts (U-61-R2-F3).
+            for node in self.all_nodes() {
+                node.with(|n| n.load_shared_dar_without_vetting(&entry.loaded))
+                    .map_err(|e| {
+                        format!("failed to restore dynamically uploaded DAR on protocol node: {e}")
+                    })?;
+            }
+            crate::v2_packages::restore_dar_without_vetting(
+                service,
+                entry.bytes,
+                &entry.loaded,
+                &entry.description,
+            )
+            .map_err(|e| format!("failed to restore dynamically uploaded DAR in service: {e}"))?;
+            dars += 1;
+        }
+        crate::v2_packages::sync_v2_packages_from_topology(service, self);
+        let state = service.v2_state();
+        let admin_text = self
+            .node
+            .try_read_journal("admin.journal")
+            .map_err(|e| format!("failed to read admin.journal: {e}"))?
+            .unwrap_or_default();
+        let restored = match admin_text.lines().rfind(|l| !l.trim().is_empty()) {
+            Some(line) => {
+                state
+                    .restore_admin(line)
+                    .map_err(|e| format!("failed to parse admin.journal: {e}"))?;
+                true
+            }
+            None => false,
+        };
+        let mut store = state
+            .journal_store
+            .lock()
+            .map_err(|_| "journal_store lock poisoned".to_string())?;
+        *store = Some(std::sync::Arc::new(NodeJournalStore(
+            std::sync::Arc::clone(&self.node),
+        )));
+        Ok((dars, restored))
     }
 
     /// The serialized instance of a contract this node holds (see `Node::instance_bytes`).
@@ -514,5 +631,38 @@ impl NodeCommitter {
             .map(|c| c.command_id)
             .or_else(crate::service::current_v1_recording_id)
             .unwrap_or_else(|| self.command_id())
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_recorded_and_completed_enforce_fifo_caps() {
+        let mut recorded = BoundedRecorded::default();
+        let total = MAX_PROMISES + 128;
+        for i in 0..total {
+            recorded.insert(
+                format!("cid-{i:06}"),
+                Recorded {
+                    draws: vec![[i as u8; 32]],
+                    now: i as i64,
+                },
+            );
+        }
+        assert_eq!(recorded.len(), MAX_PROMISES);
+        assert!(recorded.remove("cid-000000").is_none());
+        let newest_cid = format!("cid-{:06}", total - 1);
+        assert!(recorded.remove(&newest_cid).is_some());
+
+        let mut completed = BoundedCompleted::default();
+        let total_comp = MAX_COMPLETED_REASSIGNMENTS + 64;
+        for i in 0..total_comp {
+            completed.insert(format!("reas-{i:06}"));
+        }
+        assert_eq!(completed.len(), MAX_COMPLETED_REASSIGNMENTS);
+        assert!(!completed.contains("reas-000000"));
+        assert!(completed.contains(&format!("reas-{:06}", total_comp - 1)));
     }
 }

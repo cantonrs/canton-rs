@@ -10,7 +10,7 @@
 //! answer, and a request read again after a restart or a rewind finds its own line: it stays fresh (the store's idempotence).
 use super::Runtime;
 use crate::state_store::StateStore;
-use crate::view_receive::{decrypt_views, revealed_submitter_metadata};
+use crate::view_receive::{decrypt_views_within, revealed_submitter_metadata};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -90,11 +90,13 @@ impl Runtime {
         view_envelopes: &[&[u8]],
     ) -> Result<Option<String>, String> {
         let uid = self.config.member.trim_start_matches("PAR::");
+        let max_request_size = self.max_request_size();
         let submitter = view_envelopes.iter().find_map(|envelope| {
-            decrypt_views(
+            decrypt_views_within(
                 envelope,
                 &self.config.encryption_fingerprint,
                 &self.config.encryption_secret,
+                max_request_size,
             )
             .ok()?
             .view_trees

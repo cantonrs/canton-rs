@@ -13,7 +13,9 @@
 //! - A refusal ends the subscription for good: `SubscriptionHandlerImpl` returns it as `EventValidationError`, the subscription closes with
 //!   `HandlerError` and `SequencerSubscriptionWrapper.giveUp` calls `connection.fatal` instead of retrying. An event that does not parse ends it
 //!   the same way (`deserializingSubscriptionHandler` fails, `HandlerException`, `giveUp`).
-use crate::sequencing_wire::{decode_delivered, decompress, event_hash, Delivered};
+use crate::sequencing_wire::{
+    decode_delivered_within, decompress_within, event_hash, Delivered, MAX_DECOMPRESSED_BYTES,
+};
 use crate::topology_wire::unversioned;
 use canton_algo::member_signature::{
     logical_synchronizer_id, protocol_only, verify_by_keys, verify_by_keys_at, DelegationScope,
@@ -38,10 +40,14 @@ pub struct LastEvent {
 
 impl LastEvent {
     pub fn of(event: &Delivered) -> Self {
+        Self::of_within(event, MAX_DECOMPRESSED_BYTES)
+    }
+
+    pub fn of_within(event: &Delivered, max_request_size: usize) -> Self {
         LastEvent {
             timestamp_micros: event.timestamp_micros,
             previous_timestamp_micros: event.previous_timestamp_micros,
-            content_digest: content_digest(&event.event_bytes),
+            content_digest: content_digest_within(&event.event_bytes, max_request_size),
         }
     }
 
@@ -205,18 +211,28 @@ impl Subscription {
         }
     }
 
-    /// Decodes `raw` and makes the checks that need no topology. Returns the event and whether it is the last one handled, again
-    /// (`isReplayOfPriorEvent`: same timestamp).
+    /// Decodes `raw` and makes the checks that need no topology, bounded by [`MAX_DECOMPRESSED_BYTES`].
     pub fn admit(
         &mut self,
         raw: &[u8],
         cursor: i64,
         psid: &str,
     ) -> Result<(Delivered, bool), Refusal> {
+        self.admit_within(raw, cursor, psid, MAX_DECOMPRESSED_BYTES)
+    }
+
+    /// Like [`Self::admit`], bounding batch decompression by the synchronizer's dynamic `max_request_size`.
+    pub fn admit_within(
+        &mut self,
+        raw: &[u8],
+        cursor: i64,
+        psid: &str,
+        max_request_size: usize,
+    ) -> Result<(Delivered, bool), Refusal> {
         if let Some(refused) = &self.halted {
             return Err(refused.clone());
         }
-        let admitted = decode_delivered(raw)
+        let admitted = decode_delivered_within(raw, max_request_size)
             .ok_or(Refusal::Undecodable)
             .and_then(|event| {
                 let prior = match &self.last {
@@ -240,9 +256,21 @@ impl Subscription {
         psid: &str,
         keys: Option<&[PublicKey]>,
     ) -> Result<(), Refusal> {
+        self.authenticate_within(event, replay, psid, keys, MAX_DECOMPRESSED_BYTES)
+    }
+
+    /// Like [`Self::authenticate`], bounding canonical replay decompression by `max_request_size`.
+    pub fn authenticate_within(
+        &mut self,
+        event: &Delivered,
+        replay: bool,
+        psid: &str,
+        keys: Option<&[PublicKey]>,
+        max_request_size: usize,
+    ) -> Result<(), Refusal> {
         let trust = keys.map_or(SequencerTrust::Unchecked, SequencerTrust::Keys);
         let checked = match (&self.last, replay) {
-            (Some(last), true) => check_replay(last, event, psid, trust),
+            (Some(last), true) => check_replay_within(last, event, psid, trust, max_request_size),
             _ => check_signature(event, trust),
         };
         self.halt_on(checked)?;
@@ -341,11 +369,22 @@ pub fn check_replay(
     psid: &str,
     trust: SequencerTrust<'_>,
 ) -> Result<(), Refusal> {
+    check_replay_within(last, event, psid, trust, MAX_DECOMPRESSED_BYTES)
+}
+
+/// Like [`check_replay`], bounding canonical event decompression by `max_request_size`.
+pub fn check_replay_within(
+    last: &LastEvent,
+    event: &Delivered,
+    psid: &str,
+    trust: SequencerTrust<'_>,
+    max_request_size: usize,
+) -> Result<(), Refusal> {
     check_synchronizer_id(event, psid)?;
     check_signature(event, trust)?;
     // [CANTON-NOTE: SEMANTICS] The contents are compared, not the bytes: "the SequencerReader serializes the `SequencedEvent` afresh upon each
     // resubscription and the serialization may therefore differ".
-    if content_digest(&event.event_bytes) != last.content_digest {
+    if content_digest_within(&event.event_bytes, max_request_size) != last.content_digest {
         return Err(Refusal::ForkHappened {
             timestamp: last.timestamp_micros,
         });
@@ -366,19 +405,31 @@ fn check_synchronizer_id(event: &Delivered, psid: &str) -> Result<(), Refusal> {
 /// The SHA-256 of an event's content in one canonical form: the `SequencedEvent` with its recipients and envelopes decompressed and every
 /// message encoded again, so that two serializations of the same content give the same digest.
 pub fn content_digest(event_bytes: &[u8]) -> [u8; 32] {
+    content_digest_within(event_bytes, MAX_DECOMPRESSED_BYTES)
+}
+
+/// Like [`content_digest`], bounding batch decompression by the synchronizer's `max_request_size`.
+pub fn content_digest_within(event_bytes: &[u8], max_request_size: usize) -> [u8; 32] {
     let canonical = unversioned(event_bytes).and_then(|(bytes, version)| {
         let mut event = SequencedEvent::decode(bytes.as_slice()).ok()?;
         if let Some(batch) = event.batch.as_mut() {
-            if let Some(recipients) = decompress(&batch.compressed_recipients).and_then(|b| {
-                canton_proto::depth::decode::<DecompressedRecipients>(b.as_slice()).ok()
-            }) {
+            if let Some(recipients) =
+                decompress_within(&batch.compressed_recipients, max_request_size)
+                    .ok()
+                    .and_then(|b| {
+                        canton_proto::depth::decode::<DecompressedRecipients>(b.as_slice()).ok()
+                    })
+            {
                 batch.compressed_recipients = recipients.encode_to_vec();
             }
+            let mut budget = max_request_size;
             for envelope in &mut batch.compressed_envelopes {
-                if let Some(decoded) = decompress(envelope)
-                    .and_then(|b| EnvelopeWithoutRecipients::decode(b.as_slice()).ok())
-                {
-                    *envelope = decoded.encode_to_vec();
+                if let Ok(decompressed) = decompress_within(envelope, budget) {
+                    budget -= decompressed.len();
+                    if let Ok(decoded) = EnvelopeWithoutRecipients::decode(decompressed.as_slice())
+                    {
+                        *envelope = decoded.encode_to_vec();
+                    }
                 }
             }
         }
@@ -413,7 +464,9 @@ pub(crate) fn verifies_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sequencing_wire::{SEQUENCED_EVENT_VERSION, SIGNED_CONTENT_VERSION};
+    use crate::sequencing_wire::{
+        decode_delivered, SEQUENCED_EVENT_VERSION, SIGNED_CONTENT_VERSION,
+    };
     use crate::topology_wire::versioned;
     use canton_proto::com::digitalasset::canton::protocol::v30::SignedContent;
     use canton_proto::com::digitalasset::canton::protocol::v32::SequencedEvent;

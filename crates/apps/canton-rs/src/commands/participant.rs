@@ -178,6 +178,9 @@ pub fn execute_participant(args: ParticipantArgs) -> Result<(), String> {
                 exex_zero_payload: run_args.exex_zero_payload,
                 exex_from_offset: None,
                 xray: false,
+                otel_endpoint: None,
+                otel_sample_ratio_bps: ledger_json_api::otel::DEFAULT_SAMPLE_RATIO_BPS,
+                otel_max_queue_size: ledger_json_api::otel::DEFAULT_MAX_QUEUE_SIZE,
                 on_banner: Some(ledger_json_api::cli::BannerSink(std::sync::Arc::new(
                     |line| println!("{line}"),
                 ))),

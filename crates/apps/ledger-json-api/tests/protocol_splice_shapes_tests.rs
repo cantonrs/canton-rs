@@ -54,7 +54,9 @@ fn participant(url: &str, name: &str) -> Arc<ExecutionService> {
         "sample-contract",
         Duration::from_secs(30),
     ));
-    committer.show_remote_transactions_in(Arc::clone(&service));
+    committer
+        .show_remote_transactions_in(Arc::clone(&service))
+        .expect("show remote transactions");
     service.set_committer(committer);
     service
 }
@@ -408,8 +410,8 @@ fn p6_rollback_and_cross_participant_rollback_subview_over_protocol() {
             },
         )
         .expect("Lookup:Scratch.AttemptThenCreate");
-    let created_after_rb = match attempt_create_res.result.result_value {
-        Some(ValueBox(lf_eval::Value::ContractId(cid))) => cid,
+    let created_after_rb = match &attempt_create_res.result.result_value {
+        Some(ValueBox(lf_eval::Value::ContractId(cid))) => cid.clone(),
         other => panic!("expected ContractId from AttemptThenCreate, got {other:?}"),
     };
     assert!(

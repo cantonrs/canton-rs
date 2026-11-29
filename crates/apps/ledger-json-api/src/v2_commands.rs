@@ -6,8 +6,7 @@
 //! [CANTON-NOTE: LIMITATION] One command per submission; the transaction shape is Canton's default (`ACS_DELTA`: archived
 //! and created events, no exercised events) unless a `transactionFormat` asks for `LEDGER_EFFECTS`. Events carry `offset` and node ids of this
 //! ledger, and `witnessParties` are the stakeholders that acted. Parties are not checked against the allocated ones.
-use std::sync::atomic::Ordering;
-
+#[cfg(feature = "protocol")]
 use crate::service::ExecutionService;
 
 pub(crate) const SYNCHRONIZER: &str =
@@ -40,34 +39,27 @@ pub(crate) use events::{
     transaction_json_for, StoredUpdate,
 };
 pub(crate) use execute::{
-    acs_delta_events, dry_run_prepare_commands, encode_choice_values, Ev, ExInfo, Shape,
+    acs_delta_events, dry_run_prepare_commands, encode_choice_values,
+    parse_package_selection_preference, Ev, ExInfo, Shape,
 };
 pub use execute::{submit, submit_async};
 pub use proto_values::with_proto_values;
 
-/// Loads an uploaded DAR into the service (through a temporary file: the loader reads paths).
-pub(crate) fn load_dar_bytes(
+/// Loads an uploaded DAR into the service sharing an existing `Arc<[u8]>` without copying bytes (`M-008`).
+#[cfg(feature = "protocol")]
+pub(crate) fn load_dar_arc_bytes(
     service: &ExecutionService,
-    bytes: &[u8],
+    bytes: std::sync::Arc<[u8]>,
 ) -> Result<crate::service::DarPackageInfo, String> {
-    let path = std::env::temp_dir().join(format!(
-        "v2-upload-{}-{}.dar",
-        std::process::id(),
-        update_counter()
-    ));
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    let result = service.load_dar(&path).map_err(|e| e.to_string());
-    let _ = std::fs::remove_file(&path);
-    result
+    let loaded = lf_archive::parse_shared_dar(std::io::Cursor::new(bytes.as_ref()))
+        .map_err(|e| format!("failed to parse DAR bytes: {e}"))?;
+    service
+        .load_shared_dar(bytes, &loaded)
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) fn unix_micros_now() -> i64 {
     crate::clock::now_micros()
-}
-
-pub(crate) fn update_counter() -> u64 {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    N.fetch_add(1, Ordering::SeqCst)
 }
 
 #[cfg(test)]

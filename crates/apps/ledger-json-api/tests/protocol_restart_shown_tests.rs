@@ -152,7 +152,9 @@ fn a_consumption_the_api_had_not_shown_is_shown_after_a_restart_once() {
     ));
     restarted.set_committer(Arc::clone(&committer) as Arc<_>);
     committer.show_known_contracts_in(&restarted).unwrap();
-    committer.show_remote_transactions_in(Arc::clone(&restarted));
+    committer
+        .show_remote_transactions_in(Arc::clone(&restarted))
+        .expect("show remote transactions");
     eventually("the archive was not shown after the restart", || {
         archives_of(&restarted, &id) == 1
     });
@@ -178,7 +180,9 @@ fn a_consumption_the_api_had_not_shown_is_shown_after_a_restart_once() {
     ));
     again.set_committer(Arc::clone(&committer) as Arc<_>);
     committer.show_known_contracts_in(&again).unwrap();
-    committer.show_remote_transactions_in(Arc::clone(&again));
+    committer
+        .show_remote_transactions_in(Arc::clone(&again))
+        .expect("show remote transactions");
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         archives_of(&again, &id),

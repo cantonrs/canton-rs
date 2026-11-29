@@ -115,6 +115,11 @@ pub enum DarError {
     #[error("decompression bomb defense: total archive size {total} bytes exceeds ceiling {limit} bytes")]
     ArchiveTooLarge { total: u64, limit: u64 },
 
+    #[error(
+        "archive entry-count defense: ZIP contains {count} entries, exceeding ceiling {limit}"
+    )]
+    TooManyEntries { count: usize, limit: usize },
+
     #[error("path traversal defense: entry name '{0}' contains illegal path components")]
     PathTraversal(String),
 

@@ -84,7 +84,7 @@ impl Consumed {
         let from_base = base.min(cost);
         *self = Consumed {
             at,
-            extra_consumed: self.extra_consumed + (cost - from_base),
+            extra_consumed: self.extra_consumed.saturating_add(cost - from_base),
             base_remainder: base - from_base,
             last_cost: cost,
         };
@@ -127,7 +127,9 @@ fn state_text(consumed: &Consumed, purchased: Option<&Purchased>, base: u64, at:
         consumed.extra_consumed,
         consumed.last_cost,
         canton_participant::topology_state::iso_utc(at),
-        (limit.saturating_sub(consumed.extra_consumed)) + base
+        limit
+            .saturating_sub(consumed.extra_consumed)
+            .saturating_add(base)
     )
 }
 
@@ -176,10 +178,11 @@ impl Traffic {
             .as_ref()
             .map_or(0, |b| b.extra_limit)
             .saturating_sub(consumed.extra_consumed);
-        if base + extra_left < spend {
+        let available = base.saturating_add(extra_left);
+        if available < spend {
             return Err(Unpaid::NotEnough {
                 cost: spend,
-                available: base + extra_left,
+                available,
                 // the state the refusal shows is the member's last one, as it was then (measured: the node prints the time of the last spend)
                 state: state_text(
                     consumed,
@@ -331,6 +334,29 @@ impl Traffic {
             purchased.as_ref().map(|b| b.serial),
         )
     }
+
+    /// Number of members currently tracked in the in-memory traffic map.
+    pub fn member_count(&self) -> usize {
+        self.members
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Evicts traffic entries for members that are no longer registered in topology and carry no
+    /// purchased extra-traffic state (`Purchased` serial/balance records are always preserved) (`RT-030`).
+    pub fn evict_offboarded<F>(&self, is_registered: F) -> usize
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut members = self
+            .members
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = members.len();
+        members.retain(|member, (_, purchased)| is_registered(member) || purchased.is_some());
+        before - members.len()
+    }
 }
 
 /// What `member` has spent, as of its last spend: `T <member> <at> <extra consumed> <base remainder> <last cost>`.
@@ -432,5 +458,20 @@ mod tests {
         };
         assert_eq!(free.event_cost(&[]), 0);
         assert_eq!(Traffic::default().check("PAR::a", None, 0, 1, &free), Ok(0));
+    }
+
+    #[test]
+    fn rt030_evict_offboarded_drops_unpaid_but_preserves_registered_and_purchased() {
+        let p = measured();
+        let t = Traffic::default();
+        t.consume("PAR::active", 10, 100, &p);
+        t.consume("PAR::offboarded-free", 10, 100, &p);
+        t.purchase("PAR::offboarded-paid", 1, 5_000, 100, &p)
+            .unwrap();
+        assert_eq!(t.member_count(), 3);
+        let evicted = t.evict_offboarded(|m| m == "PAR::active");
+        assert_eq!(evicted, 1, "only offboarded unpaid member may be evicted");
+        assert_eq!(t.member_count(), 2);
+        assert_eq!(t.last_serial("PAR::offboarded-paid"), Some(1));
     }
 }

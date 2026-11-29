@@ -210,6 +210,26 @@ pub struct ServeArgs {
     #[arg(long)]
     pub xray: bool,
 
+    /// OTLP/HTTP collector endpoint URL for OpenTelemetry trace export (e.g. `http://127.0.0.1:4318`; unset = zero-overhead no-op).
+    #[arg(long, env = "OTEL_EXPORTER_OTLP_ENDPOINT")]
+    pub otel_endpoint: Option<String>,
+
+    /// Deterministic trace sampling ratio in integer basis points (`0..=10000`, default `10000` = 100%; error spans always sampled).
+    #[arg(
+        long,
+        env = "CANTON_RS_OTEL_SAMPLE_RATIO_BPS",
+        default_value_t = crate::otel::DEFAULT_SAMPLE_RATIO_BPS
+    )]
+    pub otel_sample_ratio_bps: u32,
+
+    /// Maximum bounded span queue size for async OTLP batch export (default `2048`; excess spans drop without blocking).
+    #[arg(
+        long,
+        env = "CANTON_RS_OTEL_MAX_QUEUE_SIZE",
+        default_value_t = crate::otel::DEFAULT_MAX_QUEUE_SIZE
+    )]
+    pub otel_max_queue_size: usize,
+
     /// Write what the Ledger API's administration changes (users with their rights and annotations, party records, identity providers, uploaded DARs) to the
     /// official tables of the database `--official-pg-url` / `--canton-conf` names, so the official participant or another Rust one started on it finds
     /// them. Without this the database is only read (U-47).
@@ -440,6 +460,25 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
     if args.xray {
         service.observability.set_wiretap_active(true);
     }
+    let otel_cfg = crate::otel::OtelConfig {
+        otel_endpoint: args.otel_endpoint.clone(),
+        sample_ratio_bps: args.otel_sample_ratio_bps,
+        max_queue_size: args.otel_max_queue_size,
+        ..crate::otel::OtelConfig::default()
+    };
+    service
+        .observability
+        .configure_otel(otel_cfg)
+        .map_err(|e| format!("Invalid OpenTelemetry configuration: {e}"))?;
+    if let Some(ref endpoint) = args.otel_endpoint {
+        emit_banner(
+            &args.on_banner,
+            format_args!(
+                " OTLP/HTTP tracing: on ({endpoint}, sample={}bps, queue={})",
+                args.otel_sample_ratio_bps, args.otel_max_queue_size
+            ),
+        );
+    }
     #[cfg(feature = "protocol")]
     let official_target = match (&args.official_pg_url, &conf) {
         (Some(url), _) => Some(
@@ -493,6 +532,17 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
         ),
         None => None,
     };
+
+    #[cfg(feature = "protocol")]
+    let conf_has_auth = conf.as_ref().is_some_and(|c| c.auth.is_some());
+    #[cfg(not(feature = "protocol"))]
+    let conf_has_auth = false;
+    validate_auth_flag_conflicts(
+        conf_has_auth,
+        args.jwt_hmac_secret.is_some(),
+        args.jwt_hmac_secret_file.is_some() || pending_hmac_file_secret.is_some(),
+        args.auth_cert.is_some(),
+    )?;
 
     #[cfg(feature = "protocol")]
     if let Some(ref c) = conf {
@@ -765,7 +815,9 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
         }
         // Restore uploaded DARs and administration state FIRST so dynamically uploaded templates
         // are known to `Node` before hydrating persisted contracts.
-        let (dars, admin) = committer.restore_admin_in(&service);
+        let (dars, admin) = committer
+            .restore_admin_in(&service)
+            .map_err(|e| format!("Cannot restore the participant's administration state: {e}"))?;
         if dars > 0 || admin {
             emit_banner(
                 &args.on_banner,
@@ -813,7 +865,9 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
             );
         }
         // what other participants get approved for this participant's parties is shown AFTER journals and ledger_end are restored
-        committer.show_remote_transactions_in(Arc::clone(&service));
+        committer
+            .show_remote_transactions_in(Arc::clone(&service))
+            .map_err(|e| format!("Cannot replay unshown participant transactions: {e}"))?;
         if let Some(recorder) = &recorder {
             committer.record_salts_in(Arc::clone(recorder));
         }
@@ -983,7 +1037,36 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
     #[cfg(not(feature = "protocol"))]
     let node = "participant".to_string();
     crate::http::set_request_log(args.log_encoder, format!("participant={node}"));
-    run_server(service, listener, shutdown).map_err(|e| e.to_string())
+    let served = run_server(Arc::clone(&service), listener, shutdown).map_err(|e| e.to_string());
+    let _ = service.observability.shutdown_otel();
+    served
+}
+
+/// Rejects conflicting JWT authentication configurations (`RT-019`).
+///
+/// [CANTON-NOTE: DEFENSIVE] When `--canton-conf` already configures `auth-services` (e.g., RS256 /
+/// JWKS), CLI HMAC or certificate flags (`--jwt-hmac-secret`, `--jwt-hmac-secret-file`,
+/// `--auth-cert`, or `--dev-auth`) MUST fail closed instead of silently overwriting or downgrading
+/// the configured verifier. Likewise, combining `--auth-cert` with HMAC flags is rejected.
+pub fn validate_auth_flag_conflicts(
+    conf_has_auth: bool,
+    has_jwt_hmac_secret: bool,
+    has_jwt_hmac_secret_file: bool,
+    has_auth_cert: bool,
+) -> Result<(), String> {
+    if conf_has_auth && (has_jwt_hmac_secret || has_jwt_hmac_secret_file || has_auth_cert) {
+        return Err(
+            "conflicting JWT authentication configuration: --canton-conf already configures auth-services; refusing to overwrite or downgrade it with CLI auth flags (--jwt-hmac-secret / --jwt-hmac-secret-file / --auth-cert / --dev-auth)"
+                .to_string(),
+        );
+    }
+    if has_auth_cert && (has_jwt_hmac_secret || has_jwt_hmac_secret_file) {
+        return Err(
+            "conflicting JWT authentication configuration: --auth-cert (RS256) cannot be combined with HMAC flags (--jwt-hmac-secret / --jwt-hmac-secret-file)"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Sets `shutdown` on SIGTERM or SIGINT: the server stops accepting and lets the requests in flight finish (see `run_server`).

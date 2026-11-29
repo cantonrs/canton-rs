@@ -73,6 +73,11 @@ impl Sequencer {
         signed_request: &[u8],
     ) -> Result<(), Status> {
         use crate::submission_validator::{validate, Invalid, Scope};
+        if let Some(fault) = self.journal_fault() {
+            return Err(Status::unavailable(format!(
+                "sequencer journal unavailable (fail-closed): {fault}"
+            )));
+        }
         let now = wall_micros();
         let submission =
             Submission::parse(signed_request, self.inner.store.max_request_size_at(now))?;
@@ -105,12 +110,34 @@ impl Sequencer {
             }
         }
         checked.map_err(|why| why.send_async_status(&submission, member, now))?;
+        self.check_unacked_backlog(member)?;
         self.inner.confirmation_rates.check(
             &submission,
             self.inner.store.confirmation_requests_max_rate(),
         )?;
         // traffic control, when the parameters in force turn it on: the submission pays its cost
         self.pay(&submission, member, now, false)?;
+        Ok(())
+    }
+
+    /// Enforces the per-member unacknowledged in-memory event ceiling (`RT-001`): flushes any
+    /// already-acknowledged events for `member` before rejecting with `SEQUENCER_OVERLOADED`.
+    fn check_unacked_backlog(&self, member: &str) -> Result<(), Status> {
+        let limit = self.max_unacked_events_per_member();
+        if limit == 0 {
+            return Ok(());
+        }
+        if self.member_event_count(member) >= limit {
+            // [CANTON-NOTE: DEFENSIVE] Reclaim already-acknowledged events for this member first so
+            // honest members that have acknowledged older events are never falsely throttled.
+            let _ = self.forget_acknowledged_for(member);
+            let remaining = self.member_event_count(member);
+            if remaining >= limit {
+                return Err(super::overloaded(format!(
+                    "Member {member} has {remaining} unacknowledged in-memory events (limit {limit}); acknowledge delivered events before submitting more"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -430,6 +457,10 @@ impl Sequencer {
                             &envelope.content,
                             &outcomes,
                         );
+                        let _ = self
+                            .inner
+                            .traffic
+                            .evict_offboarded(|m| self.inner.registry.is_registered(m));
                         self.follow_mediators();
                         self.inner.news.notify_waiters();
                     }
@@ -455,9 +486,13 @@ impl Sequencer {
                         signatures: s.clone(),
                     })
                     .collect();
-                journal.write(&crate::persistence::mediator_input_line(
+                if let Err(err) = journal.write(&crate::persistence::mediator_input_line(
                     timestamp, member, &stored,
-                ));
+                )) {
+                    crate::diag::diag_eprintln!(
+                        "JOURNAL write failed for mediator input at {timestamp}: {err}"
+                    );
+                }
             }
         }
         // the mediators of their own processes read this as events of their own; the ones inside the sequencer run only when there are none
@@ -530,13 +565,17 @@ impl Sequencer {
             _ => None,
         };
         if let (Some(delivered_at), Some(journal)) = (delivered_at, self.inner.journal.get()) {
-            journal.write(&crate::aggregation::contribution_line(
+            if let Err(err) = journal.write(&crate::aggregation::contribution_line(
                 &digest,
                 submission.max_sequencing_time,
                 member,
                 delivered_at,
                 &signatures,
-            ));
+            )) {
+                crate::diag::diag_eprintln!(
+                    "JOURNAL write failed for aggregation contribution of {member}: {err}"
+                );
+            }
         }
         Some((outcome, printed))
     }

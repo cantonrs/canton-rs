@@ -2,6 +2,7 @@
 //! and hash for hash, and the reassignment ids of a real reassignment between two synchronizers are the ones Rust derives.
 //! Run through `scripts/verify-reassignment-wire.sh`, which prints the node's values.
 #![cfg(feature = "sequencer-tests")]
+#![allow(clippy::unwrap_used, reason = "integration test")]
 use canton_participant::merkle_wire::{LeafNode, Tree};
 use canton_participant::reassignment_wire as rw;
 use canton_proto::com::digitalasset::canton::protocol::v30::{

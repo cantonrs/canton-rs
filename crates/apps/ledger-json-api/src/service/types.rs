@@ -137,6 +137,32 @@ pub struct SignedTopologyRecord {
     pub stored: Vec<u8>,
 }
 
+/// One vetted package entry with optional `[valid_from_micros, valid_until_micros)` bounds (U-61-R2-F5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolVettedPackage {
+    pub package_id: String,
+    pub valid_from_micros: Option<i64>,
+    pub valid_until_micros: Option<i64>,
+}
+
+/// Snapshot of a participant's authoritative vetted packages on one connected protocol synchronizer (U-61-R2-F1/F3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolVettedState {
+    pub synchronizer_id: String,
+    pub serial: u64,
+    pub packages: Vec<ProtocolVettedPackage>,
+}
+
+/// Read-only snapshot of party hosting and unconverged proposals on one connected synchronizer (`S-DIAG-004`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProtocolRoutingView {
+    pub synchronizer_id: String,
+    /// Party -> `(threshold, Vec<(participant_uid_or_member, permission)>)`.
+    pub hosting: std::collections::BTreeMap<String, (u32, Vec<(String, i32)>)>,
+    /// Party -> highest pending `PartyToParticipant` proposal serial (`Outcome::Waiting`).
+    pub pending_serials: std::collections::BTreeMap<String, u32>,
+}
+
 pub trait ProtocolCommitter: Send + Sync {
     /// The transaction at `serial` that makes this participant vet `package_ids` (the whole list), signed with its namespace key (U-50). `None`: not offered.
     fn vetting_transaction(
@@ -212,14 +238,78 @@ pub trait ProtocolCommitter: Send + Sync {
     /// Judges `commit` before it is applied. `Ok` means the synchronizer approved it; `Err` is what the client is told, and nothing is applied.
     fn commit(&self, commit: &TransactionCommit) -> Result<(), ApiError>;
 
+    /// Loads a pre-parsed DAR into all connected protocol nodes' local engines without mutating or
+    /// broadcasting topology `VettedPackages` (used during the storage phase of DAR upload and when
+    /// `vetAllPackages=false`, matching Canton 3.7.2 `PackageService.scala:561-588`, U-61-R4-F2).
+    fn load_loaded_dar(&self, _loaded: &lf_archive::LoadedDar) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    /// Loads a [`lf_archive::SharedLoadedDar`] sharing decoded [`std::sync::Arc`] ASTs across
+    /// `ExecutionService`, `Node`, and `ViewConformance` (`M-008`). Defaults to materializing a
+    /// legacy `LoadedDar` so test doubles overriding [`Self::load_loaded_dar`] continue to fire.
+    fn load_shared_dar(&self, loaded: &lf_archive::SharedLoadedDar) -> Result<(), ApiError> {
+        self.load_loaded_dar(&loaded.to_loaded_dar())
+    }
+
+    /// Unloads exclusive package IDs of a removed DAR from all connected protocol nodes' local
+    /// `World` / `Engine` / package-name registries (Small #2).
+    fn unload_packages(&self, _exclusive_ids: &[String], _fallback_main: Option<&str>) {}
+
+    /// Loads `dars` sequentially into all connected protocol nodes' local engines (rolling back an
+    /// individual DAR across nodes ONLY if loading that DAR fails) and, when `vet_target` is
+    /// `Some((synchronizer_id, entries))`, broadcasts ONE `VettedPackages` topology transaction on
+    /// `synchronizer_id`. Mirrors Canton 3.7.2 `PackageService.scala:561-588`: vetting failures
+    /// NEVER roll back already-loaded DARs (U-66).
+    fn load_and_optionally_vet_dars(
+        &self,
+        dars: &[&lf_archive::LoadedDar],
+        vet_target: Option<(&str, &[ProtocolVettedPackage])>,
+    ) -> Result<(), ApiError> {
+        for dar in dars {
+            self.load_loaded_dar(dar)?;
+        }
+        if let Some((synchronizer_id, entries)) = vet_target {
+            self.sync_vetted_entries(Some(synchronizer_id), entries)?;
+        }
+        Ok(())
+    }
+
     /// Loads and vets a dynamically uploaded DAR on the backing protocol node (if any).
     fn vet_dar(&self, _dar_bytes: &[u8]) -> Result<(), ApiError> {
         Ok(())
     }
 
+    /// Loads a dynamically uploaded DAR into all connected nodes' local engines and vets it ONLY
+    /// on the resolved target synchronizer (`None` autodetects a single connected synchronizer per
+    /// Canton 3.7.2 `CantonSyncService.autoDetectSynchronizer` / `GrpcPackageService.findSynchronizerId`).
+    fn vet_dar_on(&self, _synchronizer_id: Option<&str>, dar_bytes: &[u8]) -> Result<(), ApiError> {
+        self.vet_dar(dar_bytes)
+    }
+
     /// Loads and vets a pre-parsed dynamically uploaded DAR on the backing protocol node (if any).
     fn vet_loaded_dar(&self, _loaded: &lf_archive::LoadedDar) -> Result<(), ApiError> {
         Ok(())
+    }
+
+    /// Loads a pre-parsed dynamically uploaded DAR into all connected nodes' local engines and
+    /// vets it ONLY on the resolved target synchronizer (`None` autodetects a single connected
+    /// synchronizer).
+    fn vet_loaded_dar_on(
+        &self,
+        _synchronizer_id: Option<&str>,
+        loaded: &lf_archive::LoadedDar,
+    ) -> Result<(), ApiError> {
+        self.vet_loaded_dar(loaded)
+    }
+
+    /// Like [`Self::vet_loaded_dar_on`] for a [`lf_archive::SharedLoadedDar`] (`M-008`).
+    fn vet_shared_dar_on(
+        &self,
+        synchronizer_id: Option<&str>,
+        loaded: &lf_archive::SharedLoadedDar,
+    ) -> Result<(), ApiError> {
+        self.vet_loaded_dar_on(synchronizer_id, &loaded.to_loaded_dar())
     }
 
     /// Synchronizes the exact set of vetted package IDs with the backing protocol node (if any).
@@ -229,6 +319,33 @@ pub trait ProtocolCommitter: Send + Sync {
         _vetted_pkg_ids: &[String],
     ) -> Result<(), ApiError> {
         Ok(())
+    }
+
+    /// Synchronizes the exact set of vetted package entries (including optional validity bounds)
+    /// with the resolved target synchronizer and returns the resolved logical synchronizer ID.
+    fn sync_vetted_entries(
+        &self,
+        synchronizer_id: Option<&str>,
+        entries: &[ProtocolVettedPackage],
+    ) -> Result<Option<String>, ApiError> {
+        let ids: Vec<String> = entries.iter().map(|e| e.package_id.clone()).collect();
+        self.sync_vetted_packages(synchronizer_id, &ids)?;
+        Ok(synchronizer_id.filter(|s| !s.is_empty()).map(String::from))
+    }
+
+    /// Resolves the target synchronizer (Canton 3.7.2 `autoDetectSynchronizer`) and returns its
+    /// current authoritative topology vetting state (`None` when the committer has no topology store).
+    fn vetted_state_for(
+        &self,
+        _synchronizer_id: Option<&str>,
+    ) -> Option<Result<ProtocolVettedState, ApiError>> {
+        None
+    }
+
+    /// Returns the authoritative topology vetting state for every connected protocol synchronizer
+    /// (empty when the committer has no backing topology store).
+    fn all_vetted_states(&self) -> Vec<ProtocolVettedState> {
+        Vec::new()
     }
 
     /// Pending effective-time topology changes queued in the backing protocol runtime.
@@ -296,6 +413,30 @@ pub trait ProtocolCommitter: Send + Sync {
         None
     }
 
+    /// Like [`Self::priced_confirmation_request`], returning per-envelope kind and deduplicated
+    /// `PAR::...` recipient members from the same single request build (`S-DIAG-001`, zero Zstd-salt drift).
+    fn detailed_confirmation_request(
+        &self,
+        _commits: &[TransactionCommit],
+        _command_id: &str,
+        _external: Option<
+            &canton_proto::com::digitalasset::canton::protocol::v32::ExternalAuthorization,
+        >,
+    ) -> Option<Result<Vec<crate::cost_estimation::DetailedPricedEnvelope>, ApiError>> {
+        None
+    }
+
+    /// Estimates the confirmation response `(content size, recipients)` that `participant_member`
+    /// (`PAR::<uid>`) would send for `confirming_parties` at `at_micros` (`S-DIAG-001`).
+    fn estimate_participant_response_envelope(
+        &self,
+        _participant_member: &str,
+        _confirming_parties: &[String],
+        _at_micros: i64,
+    ) -> Option<(usize, usize)> {
+        None
+    }
+
     /// The synchronizers this participant is connected to, as `(alias, logical id)`, the first being the one transactions go to. Empty: the
     /// service's own single synchronizer.
     fn synchronizers(&self) -> Vec<(String, String)> {
@@ -332,6 +473,28 @@ pub trait ProtocolCommitter: Send + Sync {
     fn protocol_in_flight(&self) -> usize {
         0
     }
+
+    /// Read-only party-hosting and pending-proposal snapshots across all connected synchronizers (`S-DIAG-004`).
+    fn routing_views(&self) -> Option<Vec<ProtocolRoutingView>> {
+        None
+    }
+
+    /// Read-only synchronizer limit context (`max_request_size`, rate-limit enforcement, and participant
+    /// available traffic snapshot) for `POST /_simulate` (`S-SIM-003` + `S-SIM-004`).
+    fn simulation_limit_context(&self, _at_micros: i64) -> Option<SimulationLimitContext> {
+        None
+    }
+}
+
+/// Synchronizer limit snapshot returned by [`ProtocolCommitter::simulation_limit_context`] for `S-SIM-004`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimulationLimitContext {
+    /// Dynamic synchronizer `max_request_size` in bytes (`None` -> default 10 MiB).
+    pub max_request_size: Option<u64>,
+    /// Whether `TrafficControlParameters.enforce_rate_limiting` is enabled.
+    pub enforce_rate_limiting: bool,
+    /// Participant available traffic balance snapshot at evaluation time `at`.
+    pub traffic_balance: crate::sim_limits::TrafficBalanceSnapshot,
 }
 
 /// One command of `submit-and-wait-for-reassignment`.

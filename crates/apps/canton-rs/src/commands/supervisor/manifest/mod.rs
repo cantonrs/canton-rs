@@ -827,6 +827,278 @@ fn resolve_rel(base_dir: &Path, raw: &str) -> PathBuf {
     normalize_lexical_path(&joined)
 }
 
+/// Kind of DAR path field encountered while rewriting raw manifest YAML (`D1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DarYamlPathKind {
+    File,
+    Dir,
+}
+
+/// Rewrites `dars:`, `dar:`, and `dar_dir:` path literals inside raw `canton-daemon.yaml` text
+/// while preserving all comments, indentation, formatting, and `${VAR}` placeholders verbatim.
+///
+/// [CANTON-NOTE: INVARIANT] Never expands `${VAR}` references so `.env`/process secrets are never
+/// baked into `<state_dir>/manifest.yaml` or snapshot bundles.
+pub(crate) fn rewrite_manifest_dar_paths<F>(raw_yaml: &str, mut rewrite_path: F) -> String
+where
+    F: FnMut(DarYamlPathKind, &str) -> Option<String>,
+{
+    let had_trailing_newline = raw_yaml.ends_with('\n');
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_dars_block: Option<usize> = None;
+
+    for raw_line in raw_yaml.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let trimmed = line.trim();
+
+        if let Some(key_indent) = in_dars_block {
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                out_lines.push(line.to_string());
+                continue;
+            }
+            if indent >= key_indent && (trimmed == "-" || trimmed.starts_with("- ")) {
+                let after_dash = trimmed.strip_prefix('-').unwrap_or("").trim_start();
+                let (val_part, comment_part) = split_yaml_trailing_comment(after_dash);
+                let unquoted = unquote_yaml_scalar(val_part.trim());
+                if !unquoted.is_empty() && !unquoted.contains("${") {
+                    if let Some(rewritten) = rewrite_path(DarYamlPathKind::File, &unquoted) {
+                        let quoted = format_yaml_double_quoted(&rewritten);
+                        let prefix = &line[..indent];
+                        if comment_part.is_empty() {
+                            out_lines.push(format!("{prefix}- {quoted}"));
+                        } else {
+                            out_lines.push(format!("{prefix}- {quoted} {comment_part}"));
+                        }
+                        continue;
+                    }
+                }
+                out_lines.push(line.to_string());
+                continue;
+            }
+            in_dars_block = None;
+        }
+
+        if let Some((key, rest)) = split_yaml_key_value(trimmed) {
+            match key {
+                "dars" => {
+                    let (val_part, comment_part) = split_yaml_trailing_comment(rest);
+                    let val_trim = val_part.trim();
+                    if val_trim.is_empty() {
+                        in_dars_block = Some(indent);
+                        out_lines.push(line.to_string());
+                        continue;
+                    }
+                    if let Some(inner) =
+                        val_trim.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                    {
+                        let items = split_yaml_inline_list(inner);
+                        let mut changed = false;
+                        let mut rebuilt = Vec::with_capacity(items.len());
+                        for raw_item in items {
+                            let unquoted = unquote_yaml_scalar(raw_item.trim());
+                            if !unquoted.is_empty() && !unquoted.contains("${") {
+                                if let Some(rewritten) =
+                                    rewrite_path(DarYamlPathKind::File, &unquoted)
+                                {
+                                    rebuilt.push(format_yaml_double_quoted(&rewritten));
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                            rebuilt.push(raw_item.trim().to_string());
+                        }
+                        if changed {
+                            let prefix = &line[..indent];
+                            let list_str = format!("[{}]", rebuilt.join(", "));
+                            if comment_part.is_empty() {
+                                out_lines.push(format!("{prefix}dars: {list_str}"));
+                            } else {
+                                out_lines.push(format!("{prefix}dars: {list_str} {comment_part}"));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                "dar" | "dar_dir" => {
+                    let kind = if key == "dar_dir" {
+                        DarYamlPathKind::Dir
+                    } else {
+                        DarYamlPathKind::File
+                    };
+                    let (val_part, comment_part) = split_yaml_trailing_comment(rest);
+                    let unquoted = unquote_yaml_scalar(val_part.trim());
+                    if !unquoted.is_empty() && !unquoted.contains("${") {
+                        if let Some(rewritten) = rewrite_path(kind, &unquoted) {
+                            let prefix = &line[..indent];
+                            let quoted = format_yaml_double_quoted(&rewritten);
+                            if comment_part.is_empty() {
+                                out_lines.push(format!("{prefix}{key}: {quoted}"));
+                            } else {
+                                out_lines.push(format!("{prefix}{key}: {quoted} {comment_part}"));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        out_lines.push(line.to_string());
+    }
+
+    let mut out = out_lines.join("\n");
+    if had_trailing_newline {
+        out.push('\n');
+    }
+    out
+}
+
+/// Resolves relative `dars:`, `dar:`, and `dar_dir:` paths inside a raw YAML manifest relative to
+/// `src_manifest_path` into canonical absolute paths so `<state_dir>/manifest.yaml` remains valid
+/// when restarted from `<state_dir>` (`D1`).
+pub(crate) fn resolve_manifest_dars_for_state_dir(
+    raw_yaml: &str,
+    src_manifest_path: &Path,
+) -> String {
+    let abs_src = if src_manifest_path.is_absolute() {
+        src_manifest_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(src_manifest_path))
+            .unwrap_or_else(|_| src_manifest_path.to_path_buf())
+    };
+    let src_base_dir = abs_src
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    rewrite_manifest_dar_paths(raw_yaml, |_kind, raw_path| {
+        let resolved = resolve_rel_existing(src_base_dir, raw_path);
+        let abs = if resolved.is_absolute() {
+            resolved
+        } else {
+            std::env::current_dir()
+                .map(|cwd| normalize_lexical_path(&cwd.join(&resolved)))
+                .unwrap_or(resolved)
+        };
+        let canonical = std::fs::canonicalize(&abs).unwrap_or(abs);
+        let rendered = canonical.display().to_string();
+        (rendered != raw_path).then_some(rendered)
+    })
+}
+
+fn split_yaml_key_value(trimmed: &str) -> Option<(&str, &str)> {
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+        return None;
+    }
+    let colon = trimmed.find(':')?;
+    let key = trimmed[..colon].trim();
+    if key.is_empty() || key.contains(char::is_whitespace) {
+        return None;
+    }
+    let after = &trimmed[colon + 1..];
+    if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
+        return None;
+    }
+    Some((key, after.trim_start()))
+}
+
+fn split_yaml_trailing_comment(s: &str) -> (&str, &str) {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'#' if idx == 0 || bytes[idx - 1].is_ascii_whitespace() => {
+                return (s[..idx].trim_end(), &s[idx..]);
+            }
+            _ => {}
+        }
+    }
+    (s.trim_end(), "")
+}
+
+fn split_yaml_inline_list(inner: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            ',' => {
+                let seg = inner[start..idx].trim();
+                if !seg.is_empty() {
+                    items.push(seg);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    items
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        if let Ok(parsed) = serde_json::from_str::<String>(s) {
+            return parsed;
+        }
+        return s[1..s.len() - 1].to_string();
+    }
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return s[1..s.len() - 1].replace("''", "'");
+    }
+    s.to_string()
+}
+
+fn format_yaml_double_quoted(val: &str) -> String {
+    serde_json::to_string(val).unwrap_or_else(|_| format!("\"{}\"", val.replace('"', "\\\"")))
+}
+
 /// Resolves an input file/dir relative to `base_dir`, falling back to the process working directory
 /// when the manifest itself lives in `/tmp` or another folder outside the workspace root.
 fn resolve_rel_existing(base_dir: &Path, raw: &str) -> PathBuf {

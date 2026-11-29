@@ -1,11 +1,14 @@
 //! Admin API inspection and removal of DARs and packages (contents, references, validation, unvetting).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::service::ExecutionService;
+use crate::service::{ExecutionService, ProtocolVettedPackage};
 
 use super::admin_dars::check_vetting_synchronizer;
-use super::{check_upgrades, is_valid_package_id, ADMIN_PING_PACKAGE_ID};
+use super::vetting::protocol_entries_from_known;
+use super::{
+    check_upgrades_shared, is_valid_package_id, lock_vetting_update, ADMIN_PING_PACKAGE_ID,
+};
 
 /// Package summary entry returned by Admin DAR/Package inspection calls:
 /// `(package_id, name, version, payload_size_bytes)`.
@@ -41,9 +44,8 @@ pub(super) fn find_dalf_archive_bytes(
         .v2_state()
         .loaded_dars
         .lock()
-        .ok()
-        .map(|d| d.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     for dar in &dars {
         if let Ok(entries) = lf_archive::dalf_entries(&dar.bytes) {
             if let Some((_, archive_bytes, payload)) =
@@ -86,18 +88,15 @@ pub fn admin_get_dar_contents(
         .v2_state()
         .packages
         .lock()
-        .ok()
-        .map(|k| {
-            k.iter()
-                .map(|(id, r)| {
-                    (
-                        id.clone(),
-                        (r.name.clone(), r.version.clone(), r.payload.len()),
-                    )
-                })
-                .collect()
+        .map_err(|_| (13, "packages lock poisoned".to_string()))?
+        .iter()
+        .map(|(id, r)| {
+            (
+                id.clone(),
+                (r.name.clone(), r.version.clone(), r.payload.len()),
+            )
         })
-        .unwrap_or_default();
+        .collect();
     let dalf_sizes: BTreeMap<String, usize> = lf_archive::dalf_payloads(&entry.bytes)
         .unwrap_or_default()
         .into_iter()
@@ -143,8 +142,9 @@ pub fn admin_get_package_contents(
         .v2_state()
         .packages
         .lock()
-        .ok()
-        .and_then(|k| k.get(package_id).cloned());
+        .map_err(|_| (13, "packages lock poisoned".to_string()))?
+        .get(package_id)
+        .cloned();
     let found_dalf = find_dalf_archive_bytes(service, package_id);
     if stored.is_none() && found_dalf.is_none() {
         return Err((
@@ -273,37 +273,39 @@ pub fn admin_validate_dar(
     synchronizer_id: Option<&str>,
 ) -> Result<String, (i32, String)> {
     if let Some(sync) = synchronizer_id.filter(|s| !s.is_empty()) {
-        check_vetting_synchronizer(service, Some(sync))?;
+        let _ = check_vetting_synchronizer(service, Some(sync))?;
     }
-    let loaded = lf_archive::parse_loaded_dar(std::io::Cursor::new(bytes))
-        .map_err(|e| (3, format!("{}(8,00000000): {e}", e.node_code())))?;
-    if let Err(e) = lf_archive::check_dar_for_upload(&loaded, &std::collections::HashSet::new()) {
+    let (loaded, _payloads) =
+        lf_archive::parse_shared_dar_for_upload_with_payloads(std::io::Cursor::new(bytes))
+            .map_err(|e| (3, format!("{}(8,00000000): {e}", e.node_code())))?;
+    if let Err(e) =
+        lf_archive::check_shared_dar_for_upload(&loaded, &std::collections::HashSet::new())
+    {
         return Err((3, format!("{}(8,00000000): {e}", e.node_code())));
     }
-    let _ = lf_archive::dalf_payloads(bytes).map_err(|_| {
-        (
-            3,
-            "INVALID_DAR(8,00000000): Dar file is corrupt".to_string(),
-        )
-    })?;
     // [CANTON-NOTE: SEMANTICS] `GrpcPackageService.validateDar` (`GrpcPackageService.scala:77-92`)
     // delegates to `PackageService.validateDar`, so gRPC Admin `ValidateDar` runs the same upgrade check.
-    if let Err(e) = check_upgrades(service, &loaded) {
-        return Err((3, format!("{}(8,00000000): {e}", e.code())));
+    if let Err(e) = check_upgrades_shared(service, &loaded) {
+        return Err(e.to_admin_err());
     }
     Ok(loaded.archive.main_package_id)
 }
 
 /// Revokes vetting for all exclusive packages (and main package) of `main_package_id` (`PackageService/UnvetDar`).
+///
+/// [CANTON-NOTE: SEMANTICS] Serialized via `V2State::vetting_update_lock`, synchronizes topology
+/// BEFORE mutating local state, and preserves validity bounds on unrelated packages
+/// (`PackageOps.scala:235-250`, U-61-R3-F1, U-61-R3-F4).
 pub fn admin_unvet_dar(
     service: &ExecutionService,
     main_package_id: &str,
     synchronizer_id: Option<&str>,
 ) -> Result<(), (i32, String)> {
-    check_vetting_synchronizer(service, synchronizer_id)?;
     if !is_valid_package_id(main_package_id) {
         return Err((3, format!("Invalid DAR main package-id: {main_package_id}")));
     }
+    let _update_guard = lock_vetting_update(service);
+    let _ = check_vetting_synchronizer(service, synchronizer_id)?;
     let (entry, remaining) = {
         let dars = service
             .v2_state()
@@ -330,7 +332,7 @@ pub fn admin_unvet_dar(
         (entry, remaining)
     };
 
-    let unvet_targets: Vec<String> = entry
+    let unvet_targets: BTreeSet<String> = entry
         .package_ids
         .iter()
         .filter(|id| {
@@ -338,37 +340,96 @@ pub fn admin_unvet_dar(
         })
         .cloned()
         .collect();
-    let mut changed = false;
-    let remaining_vetted: Vec<String> = {
-        let mut known = service.v2_state().packages.lock().expect("packages lock");
-        for id in &unvet_targets {
-            if let Some(rec) = known.get_mut(id) {
-                if rec.vetted {
-                    rec.vetted = false;
-                    changed = true;
+
+    if let Some(topo_res) = service.protocol_vetted_state(synchronizer_id) {
+        let topo_state =
+            topo_res.map_err(|e| (9, format!("PACKAGE_VETTING_FAILED(9,00000000): {e}")))?;
+        let next_entries: Vec<ProtocolVettedPackage> = topo_state
+            .packages
+            .iter()
+            .filter(|p| !unvet_targets.contains(&p.package_id))
+            .cloned()
+            .collect();
+        if next_entries.len() != topo_state.packages.len() {
+            service
+                .sync_vetted_entries(Some(&topo_state.synchronizer_id), &next_entries)
+                .map_err(|e| (9, format!("PACKAGE_VETTING_FAILED(9,00000000): {e}")))?;
+            let is_primary = service
+                .protocol_all_vetted_states()
+                .first()
+                .is_some_and(|s| s.synchronizer_id == topo_state.synchronizer_id);
+            if is_primary {
+                let mut known = service
+                    .v2_state()
+                    .packages
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for id in &unvet_targets {
+                    if let Some(rec) = known.get_mut(id) {
+                        rec.vetted = false;
+                        rec.valid_from = None;
+                        rec.valid_until = None;
+                    }
                 }
+                drop(known);
+                let mut serial_guard = service
+                    .v2_state()
+                    .vetting_serial
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *serial_guard = (*serial_guard).max(topo_state.serial + 1);
             }
         }
-        known
+        return Ok(());
+    }
+
+    let (changed, next_entries) = {
+        let known = service
+            .v2_state()
+            .packages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let any = unvet_targets
             .iter()
-            .filter(|(_, rec)| rec.vetted)
-            .map(|(id, _)| id.clone())
-            .collect()
+            .any(|id| known.get(id).is_some_and(|rec| rec.vetted));
+        let entries = if any {
+            protocol_entries_from_known(&known, &unvet_targets)
+        } else {
+            Vec::new()
+        };
+        (any, entries)
     };
     if changed {
+        service
+            .sync_vetted_entries(synchronizer_id, &next_entries)
+            .map_err(|e| (9, format!("PACKAGE_VETTING_FAILED(9,00000000): {e}")))?;
+        let mut known = service
+            .v2_state()
+            .packages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for id in &unvet_targets {
+            if let Some(rec) = known.get_mut(id) {
+                rec.vetted = false;
+                rec.valid_from = None;
+                rec.valid_until = None;
+            }
+        }
+        drop(known);
         *service
             .v2_state()
             .vetting_serial
             .lock()
-            .expect("serial lock") += 1;
-        service
-            .sync_vetted_packages(synchronizer_id, &remaining_vetted)
-            .map_err(|e| (9, format!("PACKAGE_VETTING_FAILED(9,00000000): {e}")))?;
+            .unwrap_or_else(|e| e.into_inner()) += 1;
     }
     Ok(())
 }
 
 /// Removes an individual unvetted, unused package (`PackageService/RemovePackage`).
+///
+/// [CANTON-NOTE: SEMANTICS] Serialized via `V2State::vetting_update_lock` and verifies vetting
+/// status across ALL connected synchronizers (`protocol_all_vetted_states()`, matching Canton 3.7.2
+/// `PackageService.scala:155-167`, `PackageOps.scala:55-66,178-206`, U-61-R4-F5).
 pub fn admin_remove_package(
     service: &ExecutionService,
     package_id: &str,
@@ -377,14 +438,19 @@ pub fn admin_remove_package(
     if !is_valid_package_id(package_id) {
         return Err((3, format!("Invalid package ID: {package_id}")));
     }
+    let _update_guard = lock_vetting_update(service);
     let exists_in_pkgs = service
         .v2_state()
         .packages
         .lock()
-        .ok()
-        .is_some_and(|k| k.contains_key(package_id));
+        .map_err(|_| (13, "packages lock poisoned".to_string()))?
+        .contains_key(package_id);
     let referenced_dars = admin_get_package_references(service, package_id)?;
-    if !exists_in_pkgs && referenced_dars.is_empty() {
+    let vetted_in_protocol = service
+        .protocol_all_vetted_states()
+        .iter()
+        .any(|state| state.packages.iter().any(|p| p.package_id == package_id));
+    if !exists_in_pkgs && referenced_dars.is_empty() && !vetted_in_protocol {
         return Err((
             5,
             format!("PACKAGE_NOT_FOUND(11,00000000): Could not find package {package_id}"),
@@ -408,14 +474,16 @@ pub fn admin_remove_package(
                 ),
             ));
         }
+        // [CANTON-NOTE: INVARIANT] Fail closed (`INTERNAL`) on poisoned package/contract locks so
+        // lock poison can never silently skip vetting or active-contract removal checks (S-QUAL-002).
         let is_vetted = service
             .v2_state()
             .packages
             .lock()
-            .ok()
-            .and_then(|k| k.get(package_id).map(|r| r.vetted))
-            .unwrap_or(false);
-        if is_vetted {
+            .map_err(|_| (13, "packages lock poisoned".to_string()))?
+            .get(package_id)
+            .is_some_and(|r| r.vetted);
+        if is_vetted || vetted_in_protocol {
             return Err((
                 9,
                 format!(
@@ -423,7 +491,11 @@ pub fn admin_remove_package(
                 ),
             ));
         }
-        if let Ok(contracts) = service.generic_contracts.read() {
+        {
+            let contracts = service
+                .generic_contracts
+                .read()
+                .map_err(|_| (13, "generic_contracts lock poisoned".to_string()))?;
             if let Some(c) = contracts.values().find(|c| {
                 c.active && (c.package_id == package_id || c.template_id.package_id == package_id)
             }) {
@@ -437,17 +509,133 @@ pub fn admin_remove_package(
             }
         }
     }
-    if let Ok(mut known) = service.v2_state().packages.lock() {
-        known.remove(package_id);
-    }
-    if let Ok(mut known) = service.v2_state().known_packages.lock() {
-        known.retain(|id| id != package_id);
-    }
-    if let Ok(mut names) = service.package_names.write() {
-        names.retain(|(_, id, _)| id != package_id);
-    }
-    if let Ok(mut pkgs) = service.lf_packages.write() {
-        pkgs.retain(|p| p.main_package_id != package_id);
-    }
+    service
+        .v2_state()
+        .packages
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(package_id);
+    service
+        .v2_state()
+        .known_packages
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|id| id != package_id);
+    service
+        .package_names
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(_, id, _)| id != package_id);
+    service
+        .lf_packages
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|p| p.main_package_id != package_id);
+    let fallback_main = service
+        .v2_state()
+        .loaded_dars
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .find(|d| d.main_package_id != package_id)
+        .map(|d| d.main_package_id.clone());
+    service.unload_protocol_packages(&[package_id.to_string()], fallback_main.as_deref());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::service::{ApiError, ProtocolCommitter, ProtocolVettedState, TransactionCommit};
+    use crate::v2_packages::PackageRec;
+
+    struct TwoSyncSecondaryVettedCommitter {
+        pkg_id: String,
+    }
+
+    impl ProtocolCommitter for TwoSyncSecondaryVettedCommitter {
+        fn commit(&self, _commit: &TransactionCommit) -> Result<(), ApiError> {
+            Ok(())
+        }
+
+        fn all_vetted_states(&self) -> Vec<ProtocolVettedState> {
+            vec![
+                ProtocolVettedState {
+                    synchronizer_id:
+                        "syncA::1220111111111111111111111111111111111111111111111111111111111111"
+                            .to_string(),
+                    serial: 1,
+                    packages: Vec::new(),
+                },
+                ProtocolVettedState {
+                    synchronizer_id:
+                        "syncB::1220222222222222222222222222222222222222222222222222222222222222"
+                            .to_string(),
+                    serial: 1,
+                    packages: vec![ProtocolVettedPackage {
+                        package_id: self.pkg_id.clone(),
+                        valid_from_micros: None,
+                        valid_until_micros: None,
+                    }],
+                },
+            ]
+        }
+    }
+
+    #[test]
+    fn admin_remove_package_rejects_package_vetted_only_on_secondary_sync() {
+        let svc = Arc::new(ExecutionService::new());
+        let pkg_id = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        svc.v2_state()
+            .packages
+            .lock()
+            .expect("packages lock")
+            .insert(
+                pkg_id.to_string(),
+                PackageRec {
+                    payload: vec![1, 2, 3],
+                    name: "secondary-only".to_string(),
+                    version: "1.0.0".to_string(),
+                    vetted: false,
+                    valid_from: None,
+                    valid_until: None,
+                },
+            );
+        svc.set_committer(Arc::new(TwoSyncSecondaryVettedCommitter {
+            pkg_id: pkg_id.to_string(),
+        }));
+        // Confirm primary mirror still has vetted = false (so only protocol_all_vetted_states catches it).
+        assert!(
+            !svc.v2_state()
+                .packages
+                .lock()
+                .expect("packages lock")
+                .get(pkg_id)
+                .expect("package present")
+                .vetted
+        );
+
+        let err = admin_remove_package(&svc, pkg_id, false)
+            .expect_err("package vetted only on syncB must not be removed without force");
+        assert_eq!(
+            err.0, 9,
+            "expected gRPC FailedPrecondition (9), got {err:?}"
+        );
+        assert!(
+            err.1.contains("PACKAGE_OR_DAR_REMOVAL_ERROR") && err.1.contains("currently vetted"),
+            "unexpected error: {}",
+            err.1
+        );
+        assert!(
+            svc.v2_state()
+                .packages
+                .lock()
+                .expect("packages lock")
+                .contains_key(pkg_id),
+            "rejected admin_remove_package must leave package intact"
+        );
+    }
 }

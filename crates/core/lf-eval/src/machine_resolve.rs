@@ -36,6 +36,7 @@ impl<'a> Machine<'a> {
         self.world
             .packages
             .get(&self.package_id)
+            .map(std::sync::Arc::as_ref)
             .ok_or_else(|| EvalError::MissingDef {
                 module: self.package_id.clone(),
                 name: "package".to_string(),

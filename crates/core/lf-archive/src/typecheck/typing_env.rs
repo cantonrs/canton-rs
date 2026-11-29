@@ -108,7 +108,8 @@ impl<'a, 'b> TypingEnv<'a, 'b> {
     pub(super) fn check_type(&self, ty: &LType, expected: &LKind) -> Result<(), TypeError> {
         // External-package constructors whose package wasn't passed in `packages` cannot have their kind verified.
         if let LType::Con(id) = ty {
-            if !self.v.packages.contains_key(&id.pkg) && !self.v.data_types.contains_key(id) {
+            if !self.v.packages.contains_key(id.pkg.as_str()) && !self.v.data_types.contains_key(id)
+            {
                 return Ok(());
             }
         }
@@ -510,7 +511,7 @@ impl<'a, 'b> TypingEnv<'a, 'b> {
                     )
                 })?;
             Some(ch.arg_type.clone())
-        } else if !self.v.packages.contains_key(&target.pkg) {
+        } else if !self.v.packages.contains_key(target.pkg.as_str()) {
             None
         } else {
             return Err(self.err(

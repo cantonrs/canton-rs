@@ -588,7 +588,7 @@ impl Sim {
             };
             let proof = self.proof(epoch);
             if let Some(node) = self.nodes[i].as_mut() {
-                node.queue_proof(proof);
+                let _ = node.queue_proof(proof);
             }
         }
     }

@@ -28,7 +28,10 @@ mod tracker;
 
 pub use auth::{required_auth, unique_key, Authorizers, Code, RequiredAuth, UniqueKey};
 pub use psid::{decentralized_namespace_of, is_forbidden_protocol_version_downgrade, Lsu, Psid};
-pub use tracker::{Applied, MediatorGroup, Outcome, Refusal, SequencerGroup, Tracker};
+pub use tracker::{
+    Applied, MediatorGroup, Outcome, PartyHostingSnapshot, PendingPartyProposal, Refusal,
+    SequencerGroup, Tracker,
+};
 
 use crate::topology_wire as tw;
 use crate::view_acs::Timeouts;

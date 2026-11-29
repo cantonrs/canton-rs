@@ -3,9 +3,22 @@ use super::{now_micros, Sequencer, LAST};
 use canton_participant::sequencing_wire as sw;
 use canton_participant::topology_wire as tw;
 use canton_proto::com::digitalasset::canton::protocol::v30::SignedContent;
-use prost::Message;
 use std::collections::BTreeMap;
 use tonic::Status;
+
+/// Threshold of buffered in-memory events per member above which `acknowledge()` eagerly runs
+/// in-memory compaction (`M-007`), while leaving small logs (`<= 16`) for explicit or periodic compaction.
+pub(crate) const AUTO_FORGET_ACK_THRESHOLD: usize = 16;
+
+/// Idle capacity cap for per-member `Vec<StoredEvent>` after compaction or pruning (`RT-001`).
+pub(crate) const MAX_IDLE_LOG_CAP: usize = 64;
+
+/// Shrinks an oversized per-member event log vector once most of its capacity is idle (`RT-001`).
+pub(super) fn shrink_idle_log(log: &mut Vec<super::StoredEvent>) {
+    if log.capacity() > MAX_IDLE_LOG_CAP && log.len().saturating_mul(4) < log.capacity() {
+        log.shrink_to(log.len().max(MAX_IDLE_LOG_CAP));
+    }
+}
 
 impl Sequencer {
     /// An acknowledgement (`SignedContent[AcknowledgeRequest]`) from the authenticated `member`: its events up to the timestamp may be
@@ -18,12 +31,13 @@ impl Sequencer {
         if version != sw::SIGNED_CONTENT_VERSION {
             return Err(bad("a signed content of another version"));
         }
-        let signed = SignedContent::decode(data.as_slice()).map_err(|e| bad(&e.to_string()))?;
+        let signed = canton_proto::depth::decode::<SignedContent>(data.as_slice())
+            .map_err(|e| bad(&e.to_string()))?;
         let content = signed.content.ok_or_else(|| bad("no content"))?;
         let (request_bytes, _) = tw::unversioned(&content).ok_or_else(|| bad("not versioned"))?;
-        let request = canton_proto::com::digitalasset::canton::sequencer::api::v30::AcknowledgeRequest::decode(
-            request_bytes.as_slice(),
-        )
+        let request = canton_proto::depth::decode::<
+            canton_proto::com::digitalasset::canton::sequencer::api::v30::AcknowledgeRequest,
+        >(request_bytes.as_slice())
         .map_err(|e| bad(&e.to_string()))?;
         if request.member != member {
             return Err(Status::permission_denied(format!(
@@ -76,9 +90,20 @@ impl Sequencer {
             return Ok(());
         }
         if let Some(journal) = self.inner.journal.get() {
-            journal.write(&format!("K {member} {}", request.timestamp));
+            journal
+                .write(&format!("K {member} {}", request.timestamp))
+                .map_err(|e| Status::unavailable(format!("sequencer journal unavailable: {e}")))?;
         }
         acks.insert(member.to_string(), request.timestamp);
+        drop(acks);
+        // [CANTON-NOTE: INVARIANT] Trigger eager in-memory compaction on acknowledge once a member's
+        // buffered log exceeds `AUTO_FORGET_ACK_THRESHOLD` so long-running sequencers never grow
+        // unboundedly even without `RUST_SEQUENCER_COMPACT_SECONDS` (`M-007`).
+        let _ = self.forget_acknowledged_for_if_over(
+            member,
+            request.timestamp,
+            AUTO_FORGET_ACK_THRESHOLD,
+        );
         Ok(())
     }
 
@@ -93,9 +118,45 @@ impl Sequencer {
         *known = (*known).max(timestamp);
     }
 
+    /// Forgets acknowledged events for a single `member` using its latest recorded acknowledgement.
+    pub(crate) fn forget_acknowledged_for(&self, member: &str) -> usize {
+        let until = self
+            .inner
+            .acks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(member)
+            .copied();
+        let Some(until) = until else {
+            return 0;
+        };
+        self.forget_acknowledged_for_if_over(member, until, 0)
+    }
+
+    fn forget_acknowledged_for_if_over(&self, member: &str, until: i64, threshold: usize) -> usize {
+        let mut events = self
+            .inner
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(log) = events.get_mut(member) else {
+            return 0;
+        };
+        if log.len() <= threshold {
+            return 0;
+        }
+        let before = log.len();
+        // [CANTON-NOTE: INVARIANT] A member's last event stays: the next event names it as `previous_timestamp`, and a log
+        // emptied here would start a new chain (`previous = None`) that the member refuses as a gap.
+        let last = log.last().map(|e| e.timestamp);
+        log.retain(|e| e.timestamp > until || Some(e.timestamp) == last);
+        shrink_idle_log(log);
+        before - log.len()
+    }
+
     /// The events every member acknowledged are forgotten: each member's log loses what is up to its acknowledgement. The chain links of
     /// the events that stay are not changed (the next event still names the one before it).
-    pub(crate) fn forget_acknowledged(&self) -> usize {
+    pub fn forget_acknowledged(&self) -> usize {
         let acks = self
             .inner
             .acks
@@ -115,10 +176,27 @@ impl Sequencer {
                 // emptied here would start a new chain (`previous = None`) that the member refuses as a gap.
                 let last = log.last().map(|e| e.timestamp);
                 log.retain(|e| e.timestamp > until || Some(e.timestamp) == last);
+                shrink_idle_log(log);
                 forgotten += before - log.len();
             }
         }
+        drop(events);
+        self.compact_auxiliary_state();
         forgotten
+    }
+
+    /// Reclaims bounded auxiliary in-memory state during periodic compaction (`RT-030`):
+    /// slides embedded mediator `finalized` windows, evicts idle rate limiters, and drops
+    /// offboarded unpaid traffic entries.
+    pub(crate) fn compact_auxiliary_state(&self) {
+        for mediator in &self.inner.mediators {
+            let _ = mediator.auto_prune_finalized();
+        }
+        let _ = self.inner.confirmation_rates.evict_idle();
+        let _ = self
+            .inner
+            .traffic
+            .evict_offboarded(|m| self.inner.registry.is_registered(m));
     }
 
     /// The oldest request any mediator still waits to decide.
@@ -211,7 +289,6 @@ impl Sequencer {
     /// belongs to a request registered in between (its time is later than the clock read first) survives. The acknowledgements only grow, so a
     /// stale copy keeps more, never less.
     pub fn compact_running(&self) -> Option<(usize, usize, usize)> {
-        let journal = std::sync::Arc::clone(self.inner.journal.get()?);
         let reached = LAST.load(std::sync::atomic::Ordering::SeqCst);
         let clock = now_micros();
         let pending = self.earliest_pending_request();
@@ -222,7 +299,12 @@ impl Sequencer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        // [CANTON-NOTE: INVARIANT] Run in-memory `forget_acknowledged()` BEFORE checking whether a
+        // durable journal is attached so journal-less / memory-only sequencers still reclaim RAM (`RT-001`).
         let forgotten = self.forget_acknowledged();
+        let Some(journal) = self.inner.journal.get().map(std::sync::Arc::clone) else {
+            return Some((forgotten, 0, 0));
+        };
         let (before, after) = journal
             .rewrite(|lines| Self::compact_with(&lines, &acks, Some(keep_from), reached))
             .ok()?;

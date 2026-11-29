@@ -185,9 +185,8 @@ pub fn pbft_discriminator(signed: &SignedMessage) -> Option<(i64, i64, i64, i16)
     use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::{
         consensus_message::Message, ConsensusMessage,
     };
-    use prost::Message as _;
     let inner = canton_bft_orderer::wire::unwrap_versioned(&signed.message, 30).ok()?;
-    let msg = ConsensusMessage::decode(inner.as_slice()).ok()?;
+    let msg = canton_proto::depth::decode::<ConsensusMessage>(inner.as_slice()).ok()?;
     let meta = msg.block_metadata?;
     let disc = match msg.message? {
         Message::PrePrepare(_) => 0,

@@ -1,6 +1,7 @@
 use super::{
-    contract_line, parse_dar_package_names, replay_contracts, replay_unassignments,
-    split_qualified, stored_from, Board, LateFate, Node, ReassignmentDone,
+    contract_line, parse_dar_package_names, replay_contracts_with_len,
+    replay_unassignments_with_len, split_qualified, stored_from, unassignment_line, Board,
+    LateFate, Node, ReassignmentDone, CONTRACTS_JOURNAL, UNASSIGNED_JOURNAL,
 };
 use crate::participant_runtime::{Config, Runtime};
 use crate::sequencer_connect::{SequencerConnect, Token};
@@ -17,6 +18,38 @@ use std::time::{Duration, Instant};
 
 /// How long a joining node waits for its boot packages' vetting to take effect in the topology it follows.
 const BOOT_VETTING_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Loads `contracts.journal` and atomically truncates any unterminated trailing line left by a
+/// crash or failed append rollback before further appends can concatenate onto it (U-67).
+pub(super) fn open_contracts_journal(
+    store: &dyn StateStore,
+) -> Result<BTreeMap<String, StoredContract>, String> {
+    let text = store.read(CONTRACTS_JOURNAL)?.unwrap_or_default();
+    let (contracts, good) = replay_contracts_with_len(&text);
+    if good < text.len() {
+        // [CANTON-NOTE: INVARIANT] Mirrors `view_acs::Ledger::open_in`: cut the incomplete tail
+        // atomically before any subsequent `append` lands on the same line and hides a `-\t<cid>`
+        // or `+\t...` record.
+        store.write(CONTRACTS_JOURNAL, &text[..good])?;
+    }
+    Ok(contracts)
+}
+
+/// Loads `unassigned.journal` and atomically truncates any unterminated trailing line left by a
+/// crash or failed append rollback before further appends can concatenate onto it (U-67).
+pub(super) fn open_unassigned_journal(
+    store: &dyn StateStore,
+) -> Result<BTreeMap<String, (ReassignmentDone, String, String)>, String> {
+    let text = store.read(UNASSIGNED_JOURNAL)?.unwrap_or_default();
+    let (unassigned, good) = replay_unassignments_with_len(&text);
+    if good < text.len() {
+        // [CANTON-NOTE: INVARIANT] Mirrors `view_acs::Ledger::open_in`: cut the incomplete tail
+        // atomically before any subsequent `append` lands on the same line and hides a `-\t<rid>`
+        // or `+\t...` record.
+        store.write(UNASSIGNED_JOURNAL, &text[..good])?;
+    }
+    Ok(unassigned)
+}
 
 impl Node {
     /// A node that continues from `start_cursor` (the sequencing time after which it reads events) on the synchronizer `physical`, running the
@@ -175,12 +208,10 @@ impl Node {
             clock: crate::sequencer_time::TimeKeeper::new(Instant::now(), start_cursor),
         };
         if let Some(store) = store {
-            node.contracts =
-                replay_contracts(&store.read("contracts.journal")?.unwrap_or_default());
-            node.unassigned =
-                replay_unassignments(&store.read("unassigned.journal")?.unwrap_or_default());
+            node.contracts = open_contracts_journal(store.as_ref())?;
+            node.unassigned = open_unassigned_journal(store.as_ref())?;
             node.store = Some(store);
-            node.reconcile_contracts();
+            node.reconcile_contracts()?;
         }
         node.clock = crate::sequencer_time::TimeKeeper::new(Instant::now(), node.runtime.cursor());
         // [CANTON-NOTE: SEMANTICS] The fates decided before a restart and not handed over yet are handed over now: nobody waits for them.
@@ -195,7 +226,8 @@ impl Node {
             let transaction = settled
                 .request_id
                 .and_then(|r| unshown.remove(&r))
-                .map(|a| node.show(a));
+                .map(|a| node.show(a))
+                .transpose()?;
             node.late.push(LateFate {
                 settled,
                 transaction,
@@ -228,13 +260,16 @@ impl Node {
         Ok(node)
     }
 
-    /// Adds a contract this node can exercise (and keeps it, when the node has a state directory).
-    pub(super) fn remember(&mut self, stored: StoredContract) {
+    /// Adds a contract this node can exercise (and keeps it durably before updating memory, when the node has a state store).
+    pub(super) fn remember(&mut self, stored: StoredContract) -> Result<(), String> {
         if let Some(store) = &self.store {
-            let _ = store.append("contracts.journal", &contract_line(&stored));
+            store
+                .append(CONTRACTS_JOURNAL, &contract_line(&stored))
+                .map_err(|e| self.board.note_storage_fault(&e))?;
         }
         self.contracts
             .insert(stored.contract_id_hex.clone(), stored);
+        Ok(())
     }
 
     /// Makes a contract that was created elsewhere (on an official participant's database: `--official-pg-url`) one this node can exercise. It is not written
@@ -251,35 +286,39 @@ impl Node {
         Ok(())
     }
 
-    /// Keeps an approved unassignment until its assignment is approved (and across a restart of the node).
-    pub(super) fn remember_unassignment(&mut self, done: &ReassignmentDone, target: &str) {
+    /// Keeps an approved unassignment until its assignment is approved (and across a restart of the node), failing closed without mutating memory if persistence fails.
+    pub(super) fn remember_unassignment(
+        &mut self,
+        done: &ReassignmentDone,
+        target: &str,
+    ) -> Result<(), String> {
         if let Some(store) = &self.store {
-            let _ = store.append(
-                "unassigned.journal",
-                &format!(
-                    "+\t{}\t{}\t{}\t{}\t{}\t{}",
-                    done.reassignment_id,
-                    self.physical,
-                    target,
-                    done.request_id.map(|t| t.to_string()).unwrap_or_default(),
-                    done.counter,
-                    hex::encode(&done.instance)
-                ),
-            );
+            store
+                .append(
+                    UNASSIGNED_JOURNAL,
+                    &unassignment_line(done, &self.physical, target),
+                )
+                .map_err(|e| self.board.note_storage_fault(&e))?;
         }
         self.unassigned.insert(
             done.reassignment_id.clone(),
             (done.clone(), self.physical.clone(), target.to_string()),
         );
+        Ok(())
     }
 
     /// The assignment of `reassignment_id` was approved on the target: the unassignment is no longer pending.
-    pub fn forget_unassignment(&mut self, reassignment_id: &str) {
-        if self.unassigned.remove(reassignment_id).is_some() {
+    /// Persists the removal line before mutating in-memory state so journal errors fail closed.
+    pub fn forget_unassignment(&mut self, reassignment_id: &str) -> Result<(), String> {
+        if self.unassigned.contains_key(reassignment_id) {
             if let Some(store) = &self.store {
-                let _ = store.append("unassigned.journal", &format!("-\t{reassignment_id}"));
+                store
+                    .append(UNASSIGNED_JOURNAL, &format!("-\t{reassignment_id}"))
+                    .map_err(|e| self.board.note_storage_fault(&e))?;
             }
+            self.unassigned.remove(reassignment_id);
         }
+        Ok(())
     }
 
     /// The unassignments this node submitted that no assignment has completed (kept across a restart): each with this node's synchronizer (the
@@ -288,13 +327,17 @@ impl Node {
         self.unassigned.values().cloned().collect()
     }
 
-    /// Drops a contract that was consumed.
-    pub(super) fn forget(&mut self, id: &str) {
-        if self.contracts.remove(id).is_some() {
+    /// Drops a contract that was consumed, persisting the removal line before mutating in-memory state so journal errors fail closed.
+    pub(super) fn forget(&mut self, id: &str) -> Result<(), String> {
+        if self.contracts.contains_key(id) {
             if let Some(store) = &self.store {
-                let _ = store.append("contracts.journal", &format!("-\t{id}"));
+                store
+                    .append(CONTRACTS_JOURNAL, &format!("-\t{id}"))
+                    .map_err(|e| self.board.note_storage_fault(&e))?;
             }
+            self.contracts.remove(id);
         }
+        Ok(())
     }
 
     /// The serialized instance of a contract this node created or was told of (as its views carry it), by hex contract id.
@@ -577,6 +620,18 @@ impl Node {
         self.now()
     }
 
+    /// Queries the sequencer read-only for this participant member's live traffic state at `at_micros`
+    /// (`GetTrafficStateForMember`, `S-SIM-004` `L2`).
+    pub fn member_traffic_state(
+        &mut self,
+        at_micros: i64,
+    ) -> Result<crate::sequencer_connect::TrafficFigures, String> {
+        let member = self.identity.member();
+        self.client
+            .traffic_state(&member, &self.physical, &self.token, &member, at_micros)
+            .map_err(|e| e.to_string())
+    }
+
     /// Sends the requests built from now on to mediator group `group` (0 unless set).
     pub fn use_mediator_group(&mut self, group: u32) {
         self.mediator_group = group;
@@ -605,5 +660,467 @@ impl Node {
                 .ok_or_else(|| format!("unknown template {module}:{name}"))?,
         };
         Ok((package_id, module, name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        contract_line, replay_contracts_with_len, replay_unassignments_with_len, unassignment_line,
+        Board, Node, ReassignmentDone, SharedNode, Verdict, CONTRACTS_JOURNAL, UNASSIGNED_JOURNAL,
+    };
+    use super::{open_contracts_journal, open_unassigned_journal};
+    use crate::participant_runtime::{Config, Runtime};
+    use crate::sequencer_connect::{SequencerConnect, Token};
+    use crate::sequencer_time::TimeKeeper;
+    use crate::state_store::{FileStore, StateStore};
+    use crate::submit::StoredContract;
+    use crate::topology_wire::ParticipantIdentity;
+    use crate::view_acs::{Applied, Timeouts};
+    use crate::view_conformance::Engine;
+    use lf_eval::World;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "canton_rs_lifecycle_{label}_{}_{}_{}",
+            std::process::id(),
+            seq,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_contract(id: &str) -> StoredContract {
+        StoredContract {
+            contract_id_hex: id.to_string(),
+            instance: vec![0xde, 0xad, 0xbe, 0xef],
+            package_id: "aa".repeat(32),
+            module: vec!["AssetHolding".to_string()],
+            name: vec!["AssetHolding".to_string()],
+            signatories: vec!["alice::1220aa".to_string()],
+            stakeholders: vec!["alice::1220aa".to_string(), "bob::1220bb".to_string()],
+        }
+    }
+
+    fn sample_unassignment(rid: &str, request_id: i64, counter: i64) -> ReassignmentDone {
+        ReassignmentDone {
+            verdict: Verdict::Approved,
+            request_id: Some(request_id),
+            reassignment_id: rid.to_string(),
+            counter,
+            instance: vec![0xca, 0xfe, 0xba, 0xbe],
+        }
+    }
+
+    struct ToggleFailStore {
+        inner: Arc<FileStore>,
+        fail_appends: AtomicBool,
+    }
+
+    impl ToggleFailStore {
+        fn new(inner: Arc<FileStore>, fail_appends: bool) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                fail_appends: AtomicBool::new(fail_appends),
+            })
+        }
+
+        fn set_fail_appends(&self, fail: bool) {
+            self.fail_appends.store(fail, Ordering::SeqCst);
+        }
+    }
+
+    impl StateStore for ToggleFailStore {
+        fn read(&self, key: &str) -> Result<Option<String>, String> {
+            self.inner.read(key)
+        }
+
+        fn write(&self, key: &str, text: &str) -> Result<(), String> {
+            self.inner.write(key, text)
+        }
+
+        fn append(&self, key: &str, line: &str) -> Result<(), String> {
+            if self.fail_appends.load(Ordering::SeqCst) {
+                return Err(format!(
+                    "append refused for poisoned key {key:?}: injected journal append failure"
+                ));
+            }
+            self.inner.append(key, line)
+        }
+
+        fn create_new(&self, key: &str, text: &str) -> Result<bool, String> {
+            self.inner.create_new(key, text)
+        }
+
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+    }
+
+    fn test_node(store: Arc<dyn StateStore>) -> Node {
+        let identity = ParticipantIdentity::generate("u67-unit");
+        let physical = "synca::1220aa::37-0".to_string();
+        let config = Config {
+            member: identity.member(),
+            encryption_fingerprint: identity.encryption_fingerprint(),
+            encryption_secret: *identity.encryption_secret(),
+            hosted_parties: Vec::new(),
+            timeouts: Timeouts::default(),
+            submitter_keys: Vec::new(),
+            mediator_keys: Vec::new(),
+            peer_encryption_keys: Default::default(),
+            physical_synchronizer_id: physical.clone(),
+            follow_topology: false,
+            topology_change_delay_micros: 250_000,
+        };
+        let runtime = Runtime::open_in(config, Engine::empty(), None, 0).expect("open runtime");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind dummy port");
+        let port = listener.local_addr().expect("local addr").port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().flatten() {
+                held.push(stream);
+            }
+        });
+        let client =
+            SequencerConnect::connect(&format!("http://127.0.0.1:{port}")).expect("lazy connect");
+        Node {
+            runtime,
+            last_notes: Vec::new(),
+            identity,
+            client,
+            token: Token {
+                token: vec![1],
+                expires_at_seconds: i64::MAX,
+            },
+            physical,
+            mediator_group: 0,
+            user_id: "u67-user".to_string(),
+            world: World::empty(),
+            vetted_package_ids: BTreeSet::new(),
+            package_names_by_id: BTreeMap::new(),
+            contracts: BTreeMap::new(),
+            unassigned: BTreeMap::new(),
+            store: Some(store),
+            directory: BTreeMap::new(),
+            board: Arc::new(Board::default()),
+            most_in_flight: 0,
+            remote: Vec::new(),
+            late: Vec::new(),
+            clock: TimeKeeper::new(Instant::now(), 0),
+        }
+    }
+
+    #[test]
+    fn u67_contracts_journal_open_truncates_partial_tail_so_subsequent_archive_persists() {
+        let dir = temp_dir("u67_contracts_tail");
+        let store = FileStore::new(&dir).unwrap();
+        let c1 = sample_contract("00cid1");
+        let c2 = sample_contract("00cid2");
+        let valid_prefix = format!("{}\n{}\n", contract_line(&c1), contract_line(&c2));
+        let crashed = format!("{valid_prefix}+\ttruncated-without-newline");
+        std::fs::write(dir.join(CONTRACTS_JOURNAL), &crashed).unwrap();
+
+        let opened = open_contracts_journal(store.as_ref()).expect("open contracts journal");
+        assert!(opened.contains_key("00cid1"));
+        assert!(opened.contains_key("00cid2"));
+        assert_eq!(
+            store.read(CONTRACTS_JOURNAL).unwrap().as_deref(),
+            Some(valid_prefix.as_str()),
+            "open_contracts_journal must atomically truncate the incomplete trailing line"
+        );
+
+        // Attach to a real Node, archive `00cid1`, and verify a fresh re-open keeps `00cid1` archived.
+        let mut node = test_node(Arc::clone(&store) as Arc<dyn StateStore>);
+        node.contracts = opened;
+        node.forget("00cid1").expect("forget c1");
+
+        let reopened_store = FileStore::new(&dir).unwrap();
+        let reopened =
+            open_contracts_journal(reopened_store.as_ref()).expect("re-open contracts journal");
+        assert!(
+            !reopened.contains_key("00cid1"),
+            "00cid1 must stay archived and never resurrect after tail-truncated recovery"
+        );
+        assert!(
+            reopened.contains_key("00cid2"),
+            "valid record 00cid2 must survive tail truncation and subsequent delete"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn u67_unassigned_journal_open_truncates_partial_tail_so_subsequent_remove_persists() {
+        let dir = temp_dir("u67_unassigned_tail");
+        let store = FileStore::new(&dir).unwrap();
+        let u1 = sample_unassignment("rid-1", 100, 1);
+        let u2 = sample_unassignment("rid-2", 200, 2);
+        let source = "synca::1220aa::37-0";
+        let target = "syncb::1220bb::37-0";
+        let valid_prefix = format!(
+            "{}\n{}\n",
+            unassignment_line(&u1, source, target),
+            unassignment_line(&u2, source, target)
+        );
+        let crashed = format!("{valid_prefix}+\ttruncated-rid-without-newline");
+        std::fs::write(dir.join(UNASSIGNED_JOURNAL), &crashed).unwrap();
+
+        let opened = open_unassigned_journal(store.as_ref()).expect("open unassigned journal");
+        assert!(opened.contains_key("rid-1"));
+        assert!(opened.contains_key("rid-2"));
+        assert_eq!(
+            store.read(UNASSIGNED_JOURNAL).unwrap().as_deref(),
+            Some(valid_prefix.as_str()),
+            "open_unassigned_journal must atomically truncate the incomplete trailing line"
+        );
+
+        let mut node = test_node(Arc::clone(&store) as Arc<dyn StateStore>);
+        node.unassigned = opened;
+        node.forget_unassignment("rid-1").expect("forget rid-1");
+
+        let reopened_store = FileStore::new(&dir).unwrap();
+        let reopened =
+            open_unassigned_journal(reopened_store.as_ref()).expect("re-open unassigned journal");
+        assert!(
+            !reopened.contains_key("rid-1"),
+            "rid-1 must stay removed and never resurrect after tail-truncated recovery"
+        );
+        assert!(
+            reopened.contains_key("rid-2"),
+            "valid record rid-2 must survive tail truncation and subsequent remove"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn u67_negative_control_without_open_truncation_append_concatenates_and_resurrects() {
+        let dir = temp_dir("u67_neg_control");
+        let store = FileStore::new(&dir).unwrap();
+
+        // Contracts negative control: without open-time truncation, `-\t00cid1` glues onto the
+        // partial tail, turns into an unrecognized line ignored by replay, and resurrects `00cid1`.
+        let c1 = sample_contract("00cid1");
+        std::fs::write(
+            dir.join(CONTRACTS_JOURNAL),
+            format!("{}\n+\ttruncated-without-newline", contract_line(&c1)),
+        )
+        .unwrap();
+        store.append(CONTRACTS_JOURNAL, "-\t00cid1").unwrap();
+        let raw_contracts = store.read(CONTRACTS_JOURNAL).unwrap().unwrap();
+        let (replayed_contracts, _) = replay_contracts_with_len(&raw_contracts);
+        assert!(
+            replayed_contracts.contains_key("00cid1"),
+            "negative control: without open-time truncation, concatenated delete is ignored and 00cid1 resurrects"
+        );
+
+        // Unassigned negative control: same resurrection without open-time truncation.
+        let u1 = sample_unassignment("rid-1", 100, 1);
+        std::fs::write(
+            dir.join(UNASSIGNED_JOURNAL),
+            format!(
+                "{}\n+\ttruncated-rid-without-newline",
+                unassignment_line(&u1, "synca::1220aa::37-0", "syncb::1220bb::37-0")
+            ),
+        )
+        .unwrap();
+        store.append(UNASSIGNED_JOURNAL, "-\trid-1").unwrap();
+        let raw_unassigned = store.read(UNASSIGNED_JOURNAL).unwrap().unwrap();
+        let (replayed_unassigned, _) = replay_unassignments_with_len(&raw_unassigned);
+        assert!(
+            replayed_unassigned.contains_key("rid-1"),
+            "negative control: without open-time truncation, concatenated delete is ignored and rid-1 resurrects"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn u67_lifecycle_journal_append_errors_fail_closed_without_mutating_memory() {
+        let dir = temp_dir("u67_fail_closed_append");
+        let file_store = FileStore::new(&dir).unwrap();
+        let store = ToggleFailStore::new(Arc::clone(&file_store), true);
+        let mut node = test_node(Arc::clone(&store) as Arc<dyn StateStore>);
+        let c1 = sample_contract("00cid1");
+        let c2 = sample_contract("00cid2");
+        let u1 = sample_unassignment("rid-1", 100, 1);
+        let target = "syncb::1220bb::37-0";
+
+        // 1. Failing `contracts.journal` append refuses `remember` without mutating `node.contracts`.
+        let err = node.remember(c1.clone()).unwrap_err();
+        assert!(err.contains("poisoned key"), "{err}");
+        assert!(
+            !node.contracts.contains_key("00cid1"),
+            "failed remember must not mutate in-memory contracts"
+        );
+
+        // 2. Failing `unassigned.journal` append refuses `remember_unassignment` without mutating memory.
+        let err = node.remember_unassignment(&u1, target).unwrap_err();
+        assert!(err.contains("poisoned key"), "{err}");
+        assert!(
+            !node.unassigned.contains_key("rid-1"),
+            "failed remember_unassignment must not mutate in-memory unassigned map"
+        );
+
+        // 3. Allow initial persists to succeed so we can test failing deletes/callers.
+        store.set_fail_appends(false);
+        node.remember(c1).unwrap();
+        node.remember_unassignment(&u1, target).unwrap();
+        assert!(node.contracts.contains_key("00cid1"));
+        assert!(node.unassigned.contains_key("rid-1"));
+
+        // 4. Failing `contracts.journal` append refuses `forget`, `apply_exercise`, and `show`
+        // without dropping `00cid1` from memory.
+        store.set_fail_appends(true);
+        let err = node.forget("00cid1").unwrap_err();
+        assert!(err.contains("poisoned key"), "{err}");
+        assert!(
+            node.contracts.contains_key("00cid1"),
+            "failed forget must not remove contract from memory"
+        );
+
+        let err = node.apply_exercise("00cid1", true, vec![c2]).unwrap_err();
+        assert!(err.contains("poisoned key"), "{err}");
+        assert!(node.contracts.contains_key("00cid1"));
+        assert!(!node.contracts.contains_key("00cid2"));
+
+        let err = node
+            .show(Applied {
+                request_id: 42,
+                consumed: vec!["00cid1".to_string()],
+                created: Vec::new(),
+                reassignment: None,
+                root_hash: Vec::new(),
+                remote_events: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(err.contains("poisoned key"), "{err}");
+        assert!(node.contracts.contains_key("00cid1"));
+
+        // 5. Failing `unassigned.journal` append refuses `forget_unassignment` on both `Node` and `SharedNode`.
+        let err = node.forget_unassignment("rid-1").unwrap_err();
+        assert!(err.contains("poisoned key"), "{err}");
+        assert!(
+            node.unassigned.contains_key("rid-1"),
+            "failed forget_unassignment must not remove pending unassignment from memory"
+        );
+
+        let shared = SharedNode::new(node);
+        let err = shared.forget_unassignment("rid-1").unwrap_err();
+        assert!(err.contains("poisoned key"), "{err}");
+        assert_eq!(shared.pending_unassignments().len(), 1);
+
+        // 6. Once appends recover, `SharedNode::forget_unassignment` persists and clears memory.
+        store.set_fail_appends(false);
+        shared.forget_unassignment("rid-1").unwrap();
+        assert!(shared.pending_unassignments().is_empty());
+        let reopened = open_unassigned_journal(file_store.as_ref()).unwrap();
+        assert!(reopened.is_empty());
+
+        // 7. Real `FileStore` I/O failure (`EISDIR` on `contracts.journal`) also fails closed.
+        let real_err_dir = temp_dir("u67_real_filestore_err");
+        std::fs::create_dir(real_err_dir.join(CONTRACTS_JOURNAL)).unwrap();
+        let real_store = FileStore::new(&real_err_dir).unwrap();
+        let mut real_node = test_node(real_store as Arc<dyn StateStore>);
+        assert!(
+            real_node.remember(sample_contract("00cid-eisdir")).is_err(),
+            "real FileStore append failure must propagate instead of being swallowed"
+        );
+        assert!(
+            !real_node.contracts.contains_key("00cid-eisdir"),
+            "real FileStore append failure must not mutate node.contracts"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&real_err_dir);
+    }
+
+    #[test]
+    fn u67_r1_f5_open_truncates_first_line_tail_and_multibyte_utf8_byte_offsets() {
+        let dir = temp_dir("u67_good_zero_and_utf8");
+        let store = FileStore::new(&dir).unwrap();
+
+        // 1. Truncated first line (`good == 0`, zero newlines) truncates to empty cleanly so the
+        // next record lands on line 1 instead of concatenating onto the partial fragment.
+        std::fs::write(dir.join(CONTRACTS_JOURNAL), "+\tpartial-first-line-no-nl").unwrap();
+        let opened = open_contracts_journal(store.as_ref()).expect("open good==0 contracts");
+        assert!(opened.is_empty());
+        assert_eq!(store.read(CONTRACTS_JOURNAL).unwrap().as_deref(), Some(""));
+        let c1 = sample_contract("00cid-after-zero");
+        store
+            .append(CONTRACTS_JOURNAL, &contract_line(&c1))
+            .unwrap();
+        let reopened = open_contracts_journal(store.as_ref()).expect("reopen after good==0");
+        assert!(reopened.contains_key("00cid-after-zero"));
+
+        std::fs::write(dir.join(UNASSIGNED_JOURNAL), "+\tpartial-rid-first-line").unwrap();
+        let opened_u = open_unassigned_journal(store.as_ref()).expect("open good==0 unassigned");
+        assert!(opened_u.is_empty());
+        assert_eq!(store.read(UNASSIGNED_JOURNAL).unwrap().as_deref(), Some(""));
+
+        // 2. Multi-byte UTF-8 characters before an incomplete tail: byte length `good` must slice
+        // cleanly at the exact `\n` byte boundary (never char count) and preserve the valid line.
+        let mut utf8_contract = sample_contract("00cid-한글-€");
+        utf8_contract.signatories = vec!["영희::1220aa".to_string()];
+        utf8_contract.stakeholders = vec!["영희::1220aa".to_string(), "철수::1220bb".to_string()];
+        let valid_utf8_prefix = format!("{}\n", contract_line(&utf8_contract));
+        assert!(
+            valid_utf8_prefix.len() > valid_utf8_prefix.chars().count(),
+            "test fixture must contain multi-byte UTF-8"
+        );
+        std::fs::write(
+            dir.join(CONTRACTS_JOURNAL),
+            format!("{valid_utf8_prefix}+\t잘린-끝-줄"),
+        )
+        .unwrap();
+        let opened_utf8 = open_contracts_journal(store.as_ref()).expect("open utf8 contracts");
+        assert!(opened_utf8.contains_key("00cid-한글-€"));
+        assert_eq!(
+            store.read(CONTRACTS_JOURNAL).unwrap().as_deref(),
+            Some(valid_utf8_prefix.as_str())
+        );
+        store.append(CONTRACTS_JOURNAL, "-\t00cid-한글-€").unwrap();
+        assert!(
+            !open_contracts_journal(store.as_ref())
+                .unwrap()
+                .contains_key("00cid-한글-€"),
+            "archive after UTF-8 tail truncation must persist cleanly"
+        );
+
+        let utf8_unassigned = sample_unassignment("rid-한글-€", 777, 3);
+        let valid_utf8_u = format!(
+            "{}\n",
+            unassignment_line(
+                &utf8_unassigned,
+                "동기화A::1220aa::37-0",
+                "동기화B::1220bb::37-0"
+            )
+        );
+        std::fs::write(
+            dir.join(UNASSIGNED_JOURNAL),
+            format!("{valid_utf8_u}+\t잘린-재할당"),
+        )
+        .unwrap();
+        let opened_utf8_u = open_unassigned_journal(store.as_ref()).expect("open utf8 unassigned");
+        assert!(opened_utf8_u.contains_key("rid-한글-€"));
+        assert_eq!(
+            store.read(UNASSIGNED_JOURNAL).unwrap().as_deref(),
+            Some(valid_utf8_u.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

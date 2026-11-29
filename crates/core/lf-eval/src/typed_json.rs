@@ -211,6 +211,7 @@ impl<'w> Types<'w> {
         self.world
             .packages
             .get(package_id)
+            .map(std::sync::Arc::as_ref)
             .ok_or_else(|| format!("package {package_id} is not loaded"))
     }
 
@@ -802,7 +803,7 @@ mod tests {
     fn map_inputs_are_ordered_as_speedy_imports_them() {
         let world = World {
             main_package_id: String::new(),
-            packages: std::collections::HashMap::new(),
+            packages: std::collections::BTreeMap::new(),
             val_cache: crate::world::ValCache::default(),
             ctor_cache: crate::world::CtorCache::default(),
         };
@@ -900,8 +901,8 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mut packages = std::collections::HashMap::new();
-        packages.insert("pkg1".to_string(), pkg);
+        let mut packages = std::collections::BTreeMap::new();
+        packages.insert("pkg1".to_string(), std::sync::Arc::new(pkg));
         let world = World {
             main_package_id: "pkg1".to_string(),
             packages,

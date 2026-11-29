@@ -214,7 +214,9 @@ fn peer(name: &str, shared: &str, uploads: &[&str]) -> Peer {
         "sample-contract",
         Duration::from_secs(60),
     ));
-    committer.show_remote_transactions_in(Arc::clone(&service));
+    committer
+        .show_remote_transactions_in(Arc::clone(&service))
+        .expect("show remote transactions");
     service.set_committer(committer);
     // the party is hosted already: this only makes the service know it
     assert_eq!(service.protocol_party(shared).unwrap().unwrap(), party);
@@ -1352,7 +1354,7 @@ fn rust_prepare_estimates_the_request_cost_the_official_sequencer_charges() {
     // deviation about 6, so about 2 for the mean of 10). A round may differ by 1% of the charged cost; the mean may be off by at most 8
     // (about four times its spread). A systematic error, e.g. a mediator group counted as no member, moves the mean by about 25.
     const ROUNDS: usize = 10;
-    // C-A1 (가): the mean difference is at most 8, compared in integers as `|sum| <= 8 * rounds` (no floats on a cost path)
+    // C-A1 (a): the mean difference is at most 8, compared in integers as `|sum| <= 8 * rounds` (no floats on a cost path)
     const MAX_MEAN_BIAS: i64 = 8;
     let peer = peer("sim001-req", "sima", &[]);
     let sima = peer.party.clone();
@@ -2260,7 +2262,7 @@ fn rust_prepare_estimates_an_externally_signed_request_the_official_sequencer_ch
     // [CANTON-NOTE: WHY] as `rust_prepare_estimates_the_request_cost_the_official_sequencer_charges` (whose measurement set the tolerances):
     // a round may differ by 1% of the charged cost, the mean by at most 8
     const ROUNDS: usize = 6;
-    // C-A1 (가): the mean difference is at most 8, compared in integers as `|sum| <= 8 * rounds` (no floats on a cost path)
+    // C-A1 (a): the mean difference is at most 8, compared in integers as `|sum| <= 8 * rounds` (no floats on a cost path)
     const MAX_MEAN_BIAS: i64 = 8;
     let peer = peer(
         "sim-ext",
@@ -3030,7 +3032,7 @@ fn sim001_k03_k05_what_a_change_adds_is_what_it_adds_on_the_official_participant
             println!("SIM001 traffic disable: {}", (self.0)("disable"));
         }
     }
-    // K-03 (가) first: at a read-vs-write scaling factor of 10000 every recipient of an envelope costs as much as writing it, so a recipient
+    // K-03 (a) first: at a read-vs-write scaling factor of 10000 every recipient of an envelope costs as much as writing it, so a recipient
     // counted wrongly moves the estimate far from what the official sequencer charges (at 200 a recipient is about 2% of a view's size, inside
     // the C-A1 tolerances). 1000 bytes of base traffic: less than the request costs, so the paid request is refused and the refusal names
     // the charge
@@ -3148,7 +3150,7 @@ fn sim001_k03_k05_what_a_change_adds_is_what_it_adds_on_the_official_participant
         }
         assert!(
             refusal.contains("AboveTrafficLimit") && !refusal.contains("IncorrectEventCost"),
-            "K-03 (가): the paid request is refused only for want of traffic: {refusal}"
+            "K-03 (a): the paid request is refused only for want of traffic: {refusal}"
         );
         let charged: u64 = refusal
             .split("trafficCost = ")
@@ -3156,14 +3158,14 @@ fn sim001_k03_k05_what_a_change_adds_is_what_it_adds_on_the_official_participant
             .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
             .and_then(|n| n.parse().ok())
             .expect("the official sequencer names the cost");
-        println!("SIM001 K-03 (가) round={round} rust={rust} official-charged={charged}");
+        println!("SIM001 K-03 (a) round={round} rust={rust} official-charged={charged}");
         charged_rounds.push(json!({"rust": rust, "officialCharged": charged}));
         assert!(
             rust.abs_diff(charged) * 100 <= charged,
-            "K-03 (가): the estimate {rust} of a request to a further participant is within 1% of what the official sequencer charges ({charged})"
+            "K-03 (a): the estimate {rust} of a request to a further participant is within 1% of what the official sequencer charges ({charged})"
         );
     }
-    // K-03 (나), K-05: what a change adds, compared at 200. At 10000 it is no measure: the two executing participants start from different
+    // K-03 (b), K-05: what a change adds, compared at 200. At 10000 it is no measure: the two executing participants start from different
     // recipients (p1 alone for p1, p1 and the Rust node for the Rust node: the executing participant's admin party confirms the root views,
     // `TransactionViewDecompositionFactory.informeesParticipantsAndThreshold`), so what a larger view adds is multiplied by different counts
     let enabled = traffic("enable,1000000,200,7");

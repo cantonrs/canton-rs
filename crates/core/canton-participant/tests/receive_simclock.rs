@@ -5,6 +5,7 @@
 //!
 //! Needs the sandbox and its facts: `scripts/verify-receive-simclock.sh`. Compiled only with the `sequencer-tests` feature.
 #![cfg(feature = "sequencer-tests")]
+#![allow(clippy::unwrap_used, reason = "integration test")]
 
 mod p1_peer;
 use p1_peer::*;

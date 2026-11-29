@@ -22,7 +22,7 @@ impl<'a> Validator<'a> {
         if let Some(d) = self.data_types.get(id) {
             return Ok(Some(d));
         }
-        if !self.packages.contains_key(&id.pkg) {
+        if !self.packages.contains_key(id.pkg.as_str()) {
             // Package outside the validated set (provided via participant `known`).
             return Ok(None);
         }
@@ -41,7 +41,7 @@ impl<'a> Validator<'a> {
         if let Some(s) = self.type_syns.get(id) {
             return Ok(Some(s));
         }
-        if !self.packages.contains_key(&id.pkg) {
+        if !self.packages.contains_key(id.pkg.as_str()) {
             return Ok(None);
         }
         Err(err(
@@ -59,7 +59,7 @@ impl<'a> Validator<'a> {
         if let Some(v) = self.values.get(id) {
             return Ok(Some(v));
         }
-        if !self.packages.contains_key(&id.pkg) {
+        if !self.packages.contains_key(id.pkg.as_str()) {
             return Ok(None);
         }
         Err(err(
@@ -77,7 +77,7 @@ impl<'a> Validator<'a> {
         if let Some(t) = self.templates.get(id) {
             return Ok(Some(t));
         }
-        if !self.packages.contains_key(&id.pkg) {
+        if !self.packages.contains_key(id.pkg.as_str()) {
             return Ok(None);
         }
         Err(err(
@@ -95,7 +95,7 @@ impl<'a> Validator<'a> {
         if let Some(i) = self.interfaces.get(id) {
             return Ok(Some(i));
         }
-        if !self.packages.contains_key(&id.pkg) {
+        if !self.packages.contains_key(id.pkg.as_str()) {
             return Ok(None);
         }
         Err(err(
@@ -113,7 +113,7 @@ impl<'a> Validator<'a> {
         if let Some(e) = self.exceptions.get(id) {
             return Ok(Some(e));
         }
-        if !self.packages.contains_key(&id.pkg) {
+        if !self.packages.contains_key(id.pkg.as_str()) {
             return Ok(None);
         }
         Err(err(

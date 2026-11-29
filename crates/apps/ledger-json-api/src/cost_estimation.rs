@@ -306,6 +306,165 @@ pub fn cost_estimation_json(estimate: &Estimate) -> Json {
     }
 }
 
+/// Sum of plain envelope content byte lengths `Σ w` for `(w, r) ∈ env(batch(tx))` (`S-SIM-002`, `X-A2`, `A6`).
+pub fn plain_envelope_bytes(envelopes: &[(usize, usize)]) -> u64 {
+    envelopes.iter().fold(0u64, |acc, (size, _)| {
+        acc.saturating_add(u64::try_from(*size).unwrap_or(u64::MAX))
+    })
+}
+
+/// One confirmation-request envelope with its kind (`"mediator_message"`, `"root_hash_message"`,
+/// or `"encrypted_view"`), uncompressed content length, resolved recipient count, and deduplicated
+/// `PAR::...` member recipients (`S-DIAG-001` read-only breakdown).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedPricedEnvelope {
+    pub kind: String,
+    pub size: usize,
+    pub recipients: usize,
+    pub participant_recipients: Vec<String>,
+}
+
+/// Exact traffic cost of a single envelope excluding `base_event_cost`, using the single SSOT
+/// formula [`canton_algo::traffic_cost::event_cost`] (`S-DIAG-001`, `INV-2`).
+///
+/// [CANTON-NOTE: INVARIANT] `base_event_cost + Σ envelope_cost_bytes(scaling, e)` is identically
+/// equal to `canton_algo::traffic_cost::event_cost(scaling, base_event_cost, &all_envelopes)`.
+pub fn envelope_cost_bytes(read_vs_write_scaling: u64, size: usize, recipients: usize) -> u64 {
+    canton_algo::traffic_cost::event_cost(read_vs_write_scaling, 0, &[(size, recipients)])
+}
+
+/// Exact marginal request cost (in traffic bytes) added to the submitter's confirmation request by
+/// `participant_member` (`PAR::<uid>`), computed by subtracting `event_cost` without that recipient
+/// from the full `event_cost` (`S-DIAG-001`, `DG1-01`, `DG1-04`, `F1`).
+///
+/// [CANTON-NOTE: SEMANTICS] Uses full `event_cost` subtraction rather than `w * scaling / 10_000`
+/// to avoid ±1 floor-division remainder drift, and drops single-recipient envelopes dedicated solely
+/// to `participant_member`.
+pub fn marginal_participant_request_cost(
+    traffic: &TrafficCostInputs,
+    envelopes: &[DetailedPricedEnvelope],
+    participant_member: &str,
+) -> u64 {
+    let full_pairs: Vec<(usize, usize)> =
+        envelopes.iter().map(|e| (e.size, e.recipients)).collect();
+    let full_cost = canton_algo::traffic_cost::event_cost(
+        traffic.read_vs_write_scaling,
+        traffic.base_event_cost,
+        &full_pairs,
+    );
+    let without_pairs: Vec<(usize, usize)> = envelopes
+        .iter()
+        .filter_map(|e| {
+            let targeted = e
+                .participant_recipients
+                .iter()
+                .any(|p| p == participant_member);
+            if !targeted {
+                return Some((e.size, e.recipients));
+            }
+            if e.recipients <= 1 && e.participant_recipients.len() == 1 {
+                return None;
+            }
+            Some((e.size, e.recipients.saturating_sub(1)))
+        })
+        .collect();
+    let without_cost = canton_algo::traffic_cost::event_cost(
+        traffic.read_vs_write_scaling,
+        traffic.base_event_cost,
+        &without_pairs,
+    );
+    full_cost.saturating_sub(without_cost)
+}
+
+/// Canonical submission traffic-cost estimator shared by `prepare` (`S-SIM-001`), X-Ray (`S-SIM-002`),
+/// and future simulation/cost-report callers (`S-SIM-003`, `S-SIM-005`).
+pub fn estimate_submission_cost(
+    hints: Option<&CostHints>,
+    traffic: Option<&TrafficCostInputs>,
+    request: Option<&[(usize, usize)]>,
+    estimation_timestamp: String,
+) -> Estimate {
+    estimate(hints, traffic, request, estimation_timestamp)
+}
+
+/// Builds a Canton v32 confirmation-request-equivalent `(plain_bytes, recipient_count)` batch for
+/// standalone (non-protocol) X-Ray measurement when no synchronizer/committer is attached (`S-SIM-002`).
+///
+/// [CANTON-NOTE: INVARIANT] Only `view_payload_bytes` (a numeric byte count) is used to size the
+/// synthetic encrypted view frame; no contract arguments or secret strings are ever copied (`X-A4`).
+pub fn standalone_confirmation_request_envelopes(
+    synchronizer_id: &str,
+    root_hash_bytes: &[u8],
+    submission_time_micros: i64,
+    view_payload_bytes: usize,
+    recipient_count: usize,
+) -> Vec<(usize, usize)> {
+    use canton_proto::com::digitalasset::canton::crypto::v30::{
+        Signature, SignatureFormat, SigningAlgorithmSpec, SymmetricKeyScheme,
+    };
+    use canton_proto::com::digitalasset::canton::protocol::v30::{
+        InformeeMessage, RootHashMessage, ViewType,
+    };
+    use canton_proto::com::digitalasset::canton::protocol::v32::{
+        envelope_content::SomeEnvelopeContent, EncryptedMultipleViewsMessage, EnvelopeContent,
+    };
+    use canton_proto::com::digitalasset::canton::version::v1::{
+        untyped_versioned_message::Wrapper, UntypedVersionedMessage,
+    };
+    use prost::Message;
+
+    if view_payload_bytes == 0 {
+        return Vec::new();
+    }
+    let versioned_len = |content: EnvelopeContent| -> usize {
+        UntypedVersionedMessage {
+            wrapper: Some(Wrapper::Data(content.encode_to_vec())),
+            version: 32,
+        }
+        .encoded_len()
+    };
+    let mock_sig = || Signature {
+        format: SignatureFormat::Concat as i32,
+        signature: vec![0u8; 64],
+        signed_by: format!("1220{}", "00".repeat(32)),
+        signing_algorithm_spec: SigningAlgorithmSpec::Ed25519 as i32,
+        signature_delegation: None,
+    };
+    let informee_len = versioned_len(EnvelopeContent {
+        some_envelope_content: Some(SomeEnvelopeContent::InformeeMessage(InformeeMessage {
+            full_informee_tree: None,
+            submitting_participant_signature: Some(mock_sig()),
+        })),
+    });
+    let root_hash_len = versioned_len(EnvelopeContent {
+        some_envelope_content: Some(SomeEnvelopeContent::RootHashMessage(RootHashMessage {
+            root_hash: root_hash_bytes.to_vec(),
+            physical_synchronizer_id: synchronizer_id.to_string(),
+            view_type: ViewType::Transaction as i32,
+            submission_topology_time: submission_time_micros,
+            payload: Vec::new(),
+        })),
+    });
+    let view_len = versioned_len(EnvelopeContent {
+        some_envelope_content: Some(SomeEnvelopeContent::EncryptedMultipleViewsMessage(
+            EncryptedMultipleViewsMessage {
+                compressed_view_trees: vec![0u8; view_payload_bytes],
+                view_hashes: vec![root_hash_bytes.to_vec()],
+                encryption_scheme: SymmetricKeyScheme::Aes128gcm as i32,
+                submitting_participant_signature: Some(mock_sig()),
+                session_key_lookup: Vec::new(),
+                physical_synchronizer_id: synchronizer_id.to_string(),
+                view_type: ViewType::Transaction as i32,
+            },
+        )),
+    });
+    vec![
+        (informee_len, 1),
+        (root_hash_len, 2),
+        (view_len, recipient_count.max(1)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +621,35 @@ mod tests {
         assert_eq!(
             mock_external_authorization(&CostHints::default(), &[("local".into(), None)]),
             None
+        );
+    }
+
+    #[test]
+    fn plain_envelope_bytes_and_estimate_submission_cost_match_estimate() {
+        let envelopes = [(1000, 2), (200, 1)];
+        assert_eq!(plain_envelope_bytes(&envelopes), 1200);
+        assert_eq!(plain_envelope_bytes(&[]), 0);
+        let traffic = measured(Some((100, 1)));
+        assert_eq!(
+            estimate_submission_cost(
+                Some(&CostHints::default()),
+                Some(&traffic),
+                Some(&envelopes),
+                "t".into(),
+            ),
+            estimate(
+                Some(&CostHints::default()),
+                Some(&traffic),
+                Some(&envelopes),
+                "t".into(),
+            )
+        );
+        let standalone =
+            standalone_confirmation_request_envelopes("sync::1", &[0u8; 34], 1, 128, 2);
+        assert_eq!(standalone.len(), 3);
+        assert!(plain_envelope_bytes(&standalone) > 128);
+        assert!(
+            standalone_confirmation_request_envelopes("sync::1", &[0u8; 34], 1, 0, 1).is_empty()
         );
     }
 }

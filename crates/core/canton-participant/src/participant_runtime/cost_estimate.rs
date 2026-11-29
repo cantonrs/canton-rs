@@ -149,8 +149,13 @@ pub fn submission_cost_with(
     signed_request: &[u8],
 ) -> Option<u64> {
     let params = tracker.traffic_control()?;
+    let max_request_size = tracker
+        .max_request_size()
+        .map_or(crate::sequencing_wire::MAX_DECOMPRESSED_BYTES, |s| {
+            s as usize
+        });
     let envelopes: Vec<(usize, usize)> =
-        crate::sequencing_wire::submission_envelopes(signed_request)?
+        crate::sequencing_wire::submission_envelopes_within(signed_request, max_request_size)?
             .into_iter()
             .map(|(size, addresses)| {
                 (

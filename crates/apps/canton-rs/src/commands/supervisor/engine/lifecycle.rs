@@ -579,12 +579,14 @@ fn ensure_mode_a_mediator_onboarded(
     let exe = &ctx.exe_path;
 
     let mut init_args = vec![
+        "node".to_string(),
         "mediator".to_string(),
         "init".to_string(),
         "--name".to_string(),
         svc.name.clone(),
     ];
     let mut print_args = vec![
+        "node".to_string(),
         "mediator".to_string(),
         "onboarding".to_string(),
         "--out".to_string(),
@@ -607,7 +609,7 @@ fn ensure_mode_a_mediator_onboarded(
     run_command_to_end(&mut print_cmd, "mediator onboarding")?;
 
     let mut add_cmd = super::super::process::exe_command(exe);
-    add_cmd.args(["sequencer", "add-mediator", "--group", "0"]);
+    add_cmd.args(["node", "sequencer", "add-mediator", "--group", "0"]);
     if is_first_mediator {
         add_cmd.arg("--replace");
     }

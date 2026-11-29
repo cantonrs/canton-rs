@@ -24,15 +24,17 @@
 //! rejected for it.
 //!
 //! [CANTON-NOTE: LIMITATION] Create, exercise and fetch views only; a view rooted in any other action is refused as nonconforming.
+mod consistency;
+
 use crate::confirmation_wire::Outcome;
 use crate::view_acs::{effects_of, Effects, Ledger};
 use crate::view_conformance::{
-    check_discriminators_at, check_exercise_view_with_events, check_fetch_view, check_quorums,
-    check_view, Engine, Nonconformance,
+    check_create_view_with_trace, check_discriminators_at, check_exercise_view_with_events,
+    check_fetch_view_with_trace, check_quorums, Engine, Nonconformance, ViewKeyTrace,
 };
 use crate::view_informees::{check_informees, single_node_informees, CoreInformees};
 use crate::view_receive::{
-    check_views, decrypt_views, revealed_common_metadata, revealed_participant_metadata,
+    check_views, decrypt_views_within, revealed_common_metadata, revealed_participant_metadata,
     revealed_submitter_metadata, ReceiveError, RevealedView,
 };
 use crate::view_validation::{
@@ -41,6 +43,7 @@ use crate::view_validation::{
 };
 use canton_proto::com::digitalasset::canton::crypto::v30::Signature;
 use canton_proto::com::digitalasset::canton::protocol::v31::action_description::Description;
+use consistency::check_internal_consistency;
 
 /// What this participant is: its encryption key, its engine, and the parties it hosts.
 pub struct Participant<'a> {
@@ -156,6 +159,8 @@ struct Checked<'v> {
     confirming: Vec<String>,
     /// What the view does when it conforms (Canton's model conformance), or why it does not.
     conforming: Result<Effects, String>,
+    /// Per-view NUCK key trace produced when the view conforms, for cross-view internal consistency checking.
+    key_trace: Option<ViewKeyTrace>,
     /// The answer before the contract set is consulted: `Ok` to approve, else the refusal (a rejection or a malformed view).
     verdict: Result<(), Outcome>,
 }
@@ -166,6 +171,16 @@ struct Checked<'v> {
 ///
 /// `Err` when the request is not processed at all (nothing is answered or locked): the views declare another mediator group than
 /// `mediator_group`, the one the root hash message is sent to (`None`: the caller does not check it).
+/// Inputs to [`decide_all_envelopes_within`], including the synchronizer's dynamic `max_request_size`.
+pub struct EnvelopeBatchRequest<'a> {
+    pub request_time: i64,
+    pub decision_time: Option<i64>,
+    pub announced_root_hash: &'a [u8],
+    pub mediator_group: Option<u32>,
+    pub view_envelopes: &'a [&'a [u8]],
+    pub max_request_size: usize,
+}
+
 pub fn decide_all_envelopes(
     participant: &Participant,
     ledger: &mut Ledger,
@@ -175,16 +190,45 @@ pub fn decide_all_envelopes(
     mediator_group: Option<u32>,
     view_envelopes: &[&[u8]],
 ) -> Result<Vec<Decision>, String> {
+    decide_all_envelopes_within(
+        participant,
+        ledger,
+        &EnvelopeBatchRequest {
+            request_time,
+            decision_time,
+            announced_root_hash,
+            mediator_group,
+            view_envelopes,
+            max_request_size: crate::sequencing_wire::MAX_DECOMPRESSED_BYTES,
+        },
+    )
+}
+
+/// Like [`decide_all_envelopes`], bounding encrypted view Zstd decompression by `req.max_request_size`.
+pub fn decide_all_envelopes_within(
+    participant: &Participant,
+    ledger: &mut Ledger,
+    req: &EnvelopeBatchRequest<'_>,
+) -> Result<Vec<Decision>, String> {
     use canton_proto::com::digitalasset::canton::protocol::v30::{
         CommonMetadata, GenTransactionTree,
     };
+    let EnvelopeBatchRequest {
+        request_time,
+        decision_time,
+        announced_root_hash,
+        mediator_group,
+        view_envelopes,
+        max_request_size,
+    } = *req;
 
     let mut entries: Vec<(RevealedView, GenTransactionTree, CommonMetadata)> = Vec::new();
     for env in view_envelopes {
-        let views = match decrypt_views(
+        let views = match decrypt_views_within(
             env,
             participant.encryption_fingerprint,
             participant.encryption_secret,
+            max_request_size,
         ) {
             Ok(v) => v,
             Err(e) => return Ok(vec![malformed_receive(e)]),
@@ -246,10 +290,14 @@ pub fn decide_all_envelopes(
     let times = request_times(entries.iter().map(|(_, tree, _)| tree), request_time)
         .map(|t| check_times(&t, participant.time_tolerances));
     let all_trees: Vec<&GenTransactionTree> = entries.iter().map(|(_, tree, _)| tree).collect();
-    let checked: Vec<Checked> = entries
+    let mut checked: Vec<Checked> = entries
         .iter()
         .map(|(view, tree, common)| {
-            let conforming = check_one(participant, view, &all_revealed, tree, common, ledger);
+            let (conforming, key_trace) =
+                match check_one(participant, view, &all_revealed, tree, common) {
+                    Ok((effects, trace)) => (Ok(effects), Some(trace)),
+                    Err(why) => (Err(why), None),
+                };
             let verdict = authorize(participant, view, &all_revealed, tree, &all_trees)
                 .map_err(Outcome::Malformed)
                 .and_then(|()| {
@@ -268,16 +316,34 @@ pub fn decide_all_envelopes(
                 view,
                 confirming: confirmed_by(view, participant.hosted_parties),
                 conforming,
+                key_trace,
                 verdict,
             }
         })
         .collect();
+    // [CANTON-NOTE: SEMANTICS] `TransactionProcessingSteps.scala:898-913`, `NextGenInternalConsistencyChecker.scala:26-80`:
+    // once every revealed view conforms individually, verify cross-view contract and hosted-key consistency across all
+    // root-of-revealed views in pre-order (`ContractStateMachine`). Failures produce `Malformed` (`ModelConformance`).
+    if checked.iter().all(|c| c.conforming.is_ok()) {
+        if let Err(why) = check_internal_consistency(participant, &checked, &all_revealed) {
+            for c in &mut checked {
+                if !matches!(c.verdict, Err(Outcome::Malformed(_))) {
+                    c.verdict = Err(Outcome::Malformed(format!(
+                        "LOCAL_VERDICT_FAILED_MODEL_CONFORMANCE_CHECK: internal consistency: {why}"
+                    )));
+                }
+            }
+        }
+    }
     // one lock for the request: the effects of every view that passed, together
     let approved: Vec<&Checked> = checked.iter().filter(|c| c.verdict.is_ok()).collect();
     let conflict = if approved.is_empty() {
         None
     } else {
-        let effects = combined_effects(participant, ledger, &approved, &all_revealed);
+        let effects = match combined_effects(participant, ledger, &approved, &all_revealed) {
+            Ok(effects) => effects,
+            Err(why) => return Ok(vec![malformed(&why)]),
+        };
         let uses = match used_contracts(participant, &checked, &effects) {
             Ok(uses) => uses,
             Err(why) => return Ok(vec![malformed(&why)]),
@@ -297,7 +363,10 @@ pub fn decide_all_envelopes(
         .filter(|c| (c.verdict.is_err() || conflict.is_some()) && family_conforms(c.view, &checked))
         .collect();
     if !refused.is_empty() {
-        let effects = combined_effects(participant, ledger, &refused, &all_revealed);
+        let effects = match combined_effects(participant, ledger, &refused, &all_revealed) {
+            Ok(effects) => effects,
+            Err(why) => return Ok(vec![malformed(&why)]),
+        };
         if let Err(conflict) =
             ledger.keep_refused(request_time, effects, decision_time.unwrap_or(i64::MAX))
         {
@@ -428,39 +497,38 @@ fn combined_effects(
     ledger: &Ledger,
     views: &[&Checked],
     revealed: &[RevealedView],
-) -> Effects {
-    let consumed_has_hosted_stakeholder = |view: &RevealedView, cid: &str| -> bool {
-        use canton_proto::com::digitalasset::daml::lf::transaction::{
-            FatContractInstance, Versioned,
-        };
-        use prost::Message;
-        if participant.hosted_parties.is_empty() {
-            return true;
-        }
-        for input in &view.participant_data.core_inputs {
-            let Ok(v) = Versioned::decode(input.contract.as_slice()) else {
-                continue;
+) -> Result<Effects, String> {
+    let consumed_has_hosted_stakeholder =
+        |view: &RevealedView, cid: &str| -> Result<bool, String> {
+            use canton_proto::com::digitalasset::daml::lf::transaction::{
+                FatContractInstance, Versioned,
             };
-            let Ok(fci) = FatContractInstance::decode(v.payload.as_slice()) else {
-                continue;
-            };
-            if hex::encode(&fci.contract_id) != cid {
-                continue;
+            use prost::Message;
+            if participant.hosted_parties.is_empty() {
+                return Ok(true);
             }
-            let maintainers = fci
-                .contract_key_with_maintainers
-                .as_ref()
-                .map(|k| k.maintainers.as_slice())
-                .unwrap_or(&[]);
-            return fci
-                .non_maintainer_signatories
-                .iter()
-                .chain(&fci.non_signatory_stakeholders)
-                .chain(maintainers)
-                .any(|p| participant.hosted_parties.contains(p));
-        }
-        true
-    };
+            for input in &view.participant_data.core_inputs {
+                let v = Versioned::decode(input.contract.as_slice())
+                    .map_err(|e| format!("a core input does not decode: {e}"))?;
+                let fci = FatContractInstance::decode(v.payload.as_slice())
+                    .map_err(|e| format!("a core input contract does not decode: {e}"))?;
+                if hex::encode(&fci.contract_id) != cid {
+                    continue;
+                }
+                let maintainers = fci
+                    .contract_key_with_maintainers
+                    .as_ref()
+                    .map(|k| k.maintainers.as_slice())
+                    .unwrap_or(&[]);
+                return Ok(fci
+                    .non_maintainer_signatories
+                    .iter()
+                    .chain(&fci.non_signatory_stakeholders)
+                    .chain(maintainers)
+                    .any(|p| participant.hosted_parties.contains(p)));
+            }
+            Ok(true)
+        };
     let mut ordered: Vec<&Checked> = views.to_vec();
     ordered.sort_by_cached_key(|c| view_preorder_key(&c.view.position));
     let mut all = Effects::default();
@@ -470,7 +538,7 @@ fn combined_effects(
         };
         for id in &e.consumes {
             let require_local =
-                ledger.knows_contract(id) || consumed_has_hosted_stakeholder(c.view, id);
+                ledger.knows_contract(id) || consumed_has_hosted_stakeholder(c.view, id)?;
             if require_local && !all.consumes.contains(id) {
                 all.consumes.push(id.clone());
             }
@@ -483,7 +551,7 @@ fn combined_effects(
             all.remote_events.extend(e.remote_events.iter().cloned());
         }
     }
-    all
+    Ok(all)
 }
 
 /// The authorization of `view` when it is a root of what this participant sees (a view below a revealed one is authorized by its parent's
@@ -560,8 +628,7 @@ fn check_one(
     revealed: &[RevealedView],
     tree: &canton_proto::com::digitalasset::canton::protocol::v30::GenTransactionTree,
     common: &canton_proto::com::digitalasset::canton::protocol::v30::CommonMetadata,
-    ledger: &Ledger,
-) -> Result<Effects, String> {
+) -> Result<(Effects, ViewKeyTrace), String> {
     // the choice code the engine replays may read the ledger time (`getTime`): it is the request's, which the participant metadata carries
     if let Ok(metadata) = revealed_participant_metadata(tree) {
         participant.engine.set_ledger_time(metadata.ledger_time);
@@ -571,14 +638,18 @@ fn check_one(
     let mut core = CoreInformees::Unknown;
     let mut exercise_events: Vec<crate::view_acs::RemoteEvent> = Vec::new();
     let mut party_packages = crate::view_vetting::PartyPackages::new();
-    let mut exhaustive_keys = Vec::new();
+    let mut key_trace = ViewKeyTrace::default();
     let conformance: Result<(), Nonconformance> = match view
         .participant_data
         .action_description
         .as_ref()
         .and_then(|a| a.description.as_ref())
     {
-        Some(Description::Create(_)) => check_view(participant.engine, view, common).map(|_| ()),
+        Some(Description::Create(_)) => {
+            check_create_view_with_trace(participant.engine, view, common).map(|(_, trace)| {
+                key_trace = trace;
+            })
+        }
         Some(Description::Exercise(_)) => {
             let subviews: Vec<&RevealedView> = revealed
                 .iter()
@@ -602,15 +673,19 @@ fn check_one(
                 root_admin.as_deref(),
                 participant.hosts_of,
             )
-            .map(|(conforming, placed, informees, events)| {
-                party_packages = conforming.party_packages;
-                exhaustive_keys = conforming.exhaustive_keys;
-                positions = Some(placed);
-                core = informees;
-                exercise_events = events;
+            .map(|out| {
+                party_packages = out.conforming.party_packages;
+                positions = Some(out.positions);
+                core = out.informees;
+                exercise_events = out.remote_events;
+                key_trace = out.key_trace;
             })
         }
-        Some(Description::Fetch(_)) => check_fetch_view(participant.engine, view).map(|_| ()),
+        Some(Description::Fetch(_)) => {
+            check_fetch_view_with_trace(participant.engine, view).map(|(_, trace)| {
+                key_trace = trace;
+            })
+        }
         _ => Err(Nonconformance::Unsupported(
             "an action other than a create, an exercise or a fetch".into(),
         )),
@@ -647,22 +722,6 @@ fn check_one(
             "LOCAL_VERDICT_FAILED_MODEL_CONFORMANCE_CHECK: model conformance: {n:?}"
         ));
     }
-    // [CANTON-NOTE: SEMANTICS] U-21: an exhaustive key query (`Node.QueryByKey.exhaustive`: `found.len() < limit`) must include
-    // every active visible contract with that key known to this participant's ACS (unless consumed earlier in the same view).
-    for q in &exhaustive_keys {
-        for (cid, stakeholders) in ledger.active_contracts_for_key(&q.key_hash) {
-            if q.stated_ids.contains(&cid) || q.consumed_before.contains(&cid) {
-                continue;
-            }
-            let visible = stakeholders.iter().any(|p| q.submitters.contains(p));
-            if visible {
-                return Err(format!(
-                    "LOCAL_VERDICT_FAILED_MODEL_CONFORMANCE_CHECK: model conformance: KeyDiffers(\"exhaustive key query of {} omitted active contract {cid}\")",
-                    q.template_id
-                ));
-            }
-        }
-    }
     // [CANTON-NOTE: SEMANTICS] U-62 / `ModelConformanceChecker.checkTxPackageVetting`: every participant hosting a party that sees a node of
     // the reinterpreted view must vet the node's packages at the ledger time, this participant included; else `UnvettedPackages`.
     if let (Some(hosts_of), Some(vetted_at)) = (participant.hosts_of, participant.vetted_at) {
@@ -678,7 +737,7 @@ fn check_one(
     if !exercise_events.is_empty() && !view.participant_data.rolled_back {
         effects.remote_events = exercise_events;
     }
-    Ok(effects)
+    Ok((effects, key_trace))
 }
 
 /// The trees of externally signed requests this process received, kept only while a test asks for them (U-56): the test vectors the
@@ -738,5 +797,114 @@ pub mod external_trees {
                 .collect();
             kept.push((encoded, verified.clone()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canton_proto::com::digitalasset::canton::protocol::v30::{InputContract, ViewCommonData};
+    use canton_proto::com::digitalasset::canton::protocol::v32::ViewParticipantData;
+
+    fn dummy_participant<'a>(
+        engine: &'a Engine,
+        hosted_parties: &'a [String],
+        verify: &'a dyn Fn(Option<&str>, &Signature, &[u8]) -> bool,
+    ) -> Participant<'a> {
+        Participant {
+            encryption_fingerprint: "fp",
+            encryption_secret: &[0u8; 32],
+            engine,
+            hosted_parties,
+            verify_submitter: verify,
+            time_tolerances: TimeTolerances::default(),
+            uid: "p1::1220aa",
+            hosts_of: None,
+            party_keys: None,
+            vetted_at: None,
+        }
+    }
+
+    /// FO-F6 (A7-1): `used_contracts` must fail closed (`Err`) on an undecodable non-consumed `core_input`
+    /// rather than silently `continue`ing (catches `M-A7-used-contracts-skip`).
+    #[test]
+    fn used_contracts_rejects_corrupt_non_consumed_core_input_a7_1() {
+        let engine = Engine::empty();
+        let hosted = vec!["alice::1220aa".to_string()];
+        let verify = |_: Option<&str>, _: &Signature, _: &[u8]| true;
+        let participant = dummy_participant(&engine, &hosted, &verify);
+        let view = RevealedView {
+            position: vec![vec![]],
+            view_hash: vec![0; 32],
+            common_data: ViewCommonData {
+                informees: hosted.clone(),
+                ..Default::default()
+            },
+            participant_data: ViewParticipantData {
+                core_inputs: vec![InputContract {
+                    contract: b"not-valid-versioned-protobuf".to_vec(),
+                    consumed: false,
+                }],
+                ..Default::default()
+            },
+            has_subviews: false,
+        };
+        let checked = vec![Checked {
+            view: &view,
+            confirming: hosted.clone(),
+            conforming: Ok(Effects::default()),
+            key_trace: None,
+            verdict: Ok(()),
+        }];
+        let err = used_contracts(&participant, &checked, &Effects::default())
+            .expect_err("corrupt non-consumed core_input must fail closed");
+        assert!(
+            err.contains("does not decode"),
+            "expected decode error, got: {err}"
+        );
+    }
+
+    /// FO-F7: `combined_effects` fails closed (`Err`) on a corrupt `core_inputs` entry rather than silently skipping it.
+    #[test]
+    fn combined_effects_rejects_corrupt_core_input_f7() {
+        let engine = Engine::empty();
+        let hosted = vec!["alice::1220aa".to_string()];
+        let verify = |_: Option<&str>, _: &Signature, _: &[u8]| true;
+        let participant = dummy_participant(&engine, &hosted, &verify);
+        let ledger = Ledger::new();
+        let view = RevealedView {
+            position: vec![vec![]],
+            view_hash: vec![0; 32],
+            common_data: ViewCommonData {
+                informees: hosted.clone(),
+                ..Default::default()
+            },
+            participant_data: ViewParticipantData {
+                core_inputs: vec![InputContract {
+                    contract: b"corrupt-bytes".to_vec(),
+                    consumed: true,
+                }],
+                ..Default::default()
+            },
+            has_subviews: false,
+        };
+        let checked = Checked {
+            view: &view,
+            confirming: hosted.clone(),
+            conforming: Ok(Effects {
+                consumes: vec!["00aa".into()],
+                ..Default::default()
+            }),
+            key_trace: None,
+            verdict: Ok(()),
+        };
+        let err = combined_effects(
+            &participant,
+            &ledger,
+            &[&checked],
+            std::slice::from_ref(&view),
+        )
+        .expect_err("corrupt core_input in combined_effects must fail closed");
+        assert!(err.contains("does not decode"), "{err}");
     }
 }

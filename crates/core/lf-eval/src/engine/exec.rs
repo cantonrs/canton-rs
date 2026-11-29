@@ -246,9 +246,31 @@ impl Engine<'_> {
             // Reported as ContractNotFound before checking active status or authorization.
             let visible = self.visible_to_command(contract, actors);
             if !actors.is_empty() && !visible {
+                let auth: BTreeSet<String> =
+                    actors.iter().map(|a| a.as_ref().to_string()).collect();
+                crate::trace::record_pre_host_root_failure(
+                    crate::trace::TraceNodeKind::Exercise,
+                    format!("{}:{}", contract.package_id, contract.template_id),
+                    Some(choice),
+                    &auth,
+                    &EvalError::ContractNotFound {
+                        contract_id: contract_id.to_string(),
+                    },
+                );
                 return Err(ExecError::ContractNotFound(contract_id.to_string()));
             }
             if !contract.active {
+                let auth: BTreeSet<String> =
+                    actors.iter().map(|a| a.as_ref().to_string()).collect();
+                crate::trace::record_pre_host_root_failure(
+                    crate::trace::TraceNodeKind::Exercise,
+                    format!("{}:{}", contract.package_id, contract.template_id),
+                    Some(choice),
+                    &auth,
+                    &EvalError::ContractNotActive {
+                        contract_id: contract_id.to_string(),
+                    },
+                );
                 return Err(ExecError::ContractNotActive(contract_id.to_string()));
             }
             (contract.package_id.clone(), contract.template_id.clone())
@@ -363,9 +385,31 @@ impl Engine<'_> {
                 .ok_or_else(|| ExecError::ContractNotFound(contract_id.to_string()))?;
             let visible = self.visible_to_command(contract, actors);
             if !actors.is_empty() && !visible {
+                let auth: BTreeSet<String> =
+                    actors.iter().map(|a| a.as_ref().to_string()).collect();
+                crate::trace::record_pre_host_root_failure(
+                    crate::trace::TraceNodeKind::Exercise,
+                    format!("{}:{}", contract.package_id, contract.template_id),
+                    Some(choice),
+                    &auth,
+                    &EvalError::ContractNotFound {
+                        contract_id: contract_id.to_string(),
+                    },
+                );
                 return Err(ExecError::ContractNotFound(contract_id.to_string()));
             }
             if !contract.active {
+                let auth: BTreeSet<String> =
+                    actors.iter().map(|a| a.as_ref().to_string()).collect();
+                crate::trace::record_pre_host_root_failure(
+                    crate::trace::TraceNodeKind::Exercise,
+                    format!("{}:{}", contract.package_id, contract.template_id),
+                    Some(choice),
+                    &auth,
+                    &EvalError::ContractNotActive {
+                        contract_id: contract_id.to_string(),
+                    },
+                );
                 return Err(ExecError::ContractNotActive(contract_id.to_string()));
             }
         }

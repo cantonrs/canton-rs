@@ -58,7 +58,7 @@ impl Submission {
                 "OtherError(Unable to find deserializer for version ProtoVersion({version}) and message SignedContent. This indicates that the node is trying to parse a message with a proto version that is not supported anymore.)"
             )));
         }
-        let signed = SignedContent::decode(data.as_slice())
+        let signed = canton_proto::depth::decode::<SignedContent>(data.as_slice())
             .map_err(|e| bad(&format!("BufferException({e})")))?;
         let content = signed
             .content
@@ -70,7 +70,7 @@ impl Submission {
                 "OtherError(Unable to find deserializer for version ProtoVersion({request_version}) and message SubmissionRequest.)"
             )));
         }
-        let request = SubmissionRequest::decode(request_bytes.as_slice())
+        let request = canton_proto::depth::decode::<SubmissionRequest>(request_bytes.as_slice())
             .map_err(|e| bad(&format!("BufferException({e})")))?;
         // [CANTON-NOTE: SEMANTICS] A message id is a `String73` (`MessageId`): longer, and the request does not deserialize, so the official
         // sequencer names neither id nor sender (`GrpcSequencerService.requestDeserializationError`). The length is the Java string's (UTF-16
@@ -84,13 +84,24 @@ impl Submission {
         }
         let (id, sender) = (request.message_id.clone(), request.sender.clone());
         let batch = request.batch.unwrap_or_default();
-        let decompressed_recipients =
-            sw::decompress_within(&batch.compressed_recipients, max_request_size)
-                .ok()
-                .and_then(|b| {
-                    canton_proto::depth::decode::<DecompressedRecipients>(b.as_slice()).ok()
-                })
-                .unwrap_or_default();
+        let decompressed_recipients = if batch.compressed_recipients.is_empty() {
+            DecompressedRecipients::default()
+        } else {
+            match sw::decompress_within(&batch.compressed_recipients, max_request_size) {
+                Ok(b) => canton_proto::depth::decode::<DecompressedRecipients>(b.as_slice())
+                    .unwrap_or_default(),
+                Err(sw::DecompressError::TooLarge) => {
+                    return Err(malformed(
+                        &id,
+                        &sender,
+                        &format!(
+                            "Batch contains recipients with max bytes exceeded. The limit is {max_request_size} bytes."
+                        ),
+                    ));
+                }
+                Err(sw::DecompressError::Invalid) => DecompressedRecipients::default(),
+            }
+        };
         let recipient_protos: Vec<Vec<u8>> = decompressed_recipients
             .recipients
             .iter()
@@ -125,7 +136,9 @@ impl Submission {
             match sw::decompress_within(compressed, budget) {
                 Ok(bytes) => {
                     budget -= bytes.len();
-                    if let Ok(envelope) = EnvelopeWithoutRecipients::decode(bytes.as_slice()) {
+                    if let Ok(envelope) =
+                        canton_proto::depth::decode::<EnvelopeWithoutRecipients>(bytes.as_slice())
+                    {
                         envelopes.push(envelope);
                     }
                 }
@@ -252,12 +265,12 @@ fn request_of(signed_request: &[u8]) -> Option<SubmissionRequest> {
     if version != sw::SIGNED_CONTENT_VERSION {
         return None;
     }
-    let signed = SignedContent::decode(data.as_slice()).ok()?;
+    let signed = canton_proto::depth::decode::<SignedContent>(data.as_slice()).ok()?;
     let (request_bytes, request_version) = tw::unversioned(&signed.content?)?;
     if request_version != sw::SUBMISSION_REQUEST_VERSION {
         return None;
     }
-    SubmissionRequest::decode(request_bytes.as_slice()).ok()
+    canton_proto::depth::decode::<SubmissionRequest>(request_bytes.as_slice()).ok()
 }
 
 /// Reads who sent a signed submission and the id the sender gave it (`SubmissionRequest.sender`, `.message_id`): what an ordering request of the BFT orderer
@@ -357,7 +370,8 @@ pub fn may_change_ordering_topology(signed_request: &[u8], stricter: bool) -> bo
         let Some(raw_env) = sw::decompress(compressed) else {
             continue;
         };
-        let Ok(env) = EnvelopeWithoutRecipients::decode(raw_env.as_slice()) else {
+        let Ok(env) = canton_proto::depth::decode::<EnvelopeWithoutRecipients>(raw_env.as_slice())
+        else {
             continue;
         };
         let Some(txs) = broadcast_transactions(&env.content) else {
@@ -406,5 +420,58 @@ mod tests {
         assert_eq!(for_p1, vec![root]);
         let for_p2 = trees_for_member(&for_p1, "PAR::p2::1220bb", &resolve);
         assert_eq!(for_p2, vec![subview]);
+    }
+
+    #[test]
+    fn parse_enforces_exact_cumulative_max_request_size_and_oversized_recipients() {
+        let key = tw::Ed25519Key::from_seed([21u8; 32]);
+        let envs = vec![
+            (vec!["PAR::a::1".to_string()], vec![b'A'; 400]),
+            (vec!["PAR::a::1".to_string()], vec![b'B'; 300]),
+        ];
+        let exact = sw::envelopes_decompressed_bytes(&envs) as usize;
+        let signed = sw::signed_submission_request(
+            sw::submission_request_to_groups("PAR::me::1", "m-exact", &envs, 100),
+            &key,
+        );
+        // Exact boundary N succeeds
+        let parsed = Submission::parse(&signed, exact).expect("exact boundary accepted");
+        assert_eq!(parsed.envelopes.len(), 2);
+        // N - 1 fails with SEQUENCER_SUBMISSION_REQUEST_MALFORMED
+        let err = Submission::parse(&signed, exact - 1)
+            .err()
+            .expect("over boundary rejected");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message()
+                .contains("SEQUENCER_SUBMISSION_REQUEST_MALFORMED(5,0)")
+                && err.message().contains(&format!(
+                    "Batch contains envelope with max bytes exceeded. The limit is {} bytes.",
+                    exact - 1
+                )),
+            "{}",
+            err.message()
+        );
+        // Oversized recipients explicitly returns SEQUENCER_SUBMISSION_REQUEST_MALFORMED
+        let rcpt_err = Submission::parse(&signed, 4)
+            .err()
+            .expect("oversized recipients rejected");
+        assert_eq!(rcpt_err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            rcpt_err
+                .message()
+                .contains("SEQUENCER_SUBMISSION_REQUEST_MALFORMED(5,0)")
+                && rcpt_err.message().contains(
+                    "Batch contains recipients with max bytes exceeded. The limit is 4 bytes."
+                ),
+            "{}",
+            rcpt_err.message()
+        );
+        // Empty batch with limit == 0 succeeds
+        let empty = sw::signed_submission_request(
+            sw::submission_request_to_groups("PAR::me::1", "m-zero", &[], 100),
+            &key,
+        );
+        assert!(Submission::parse(&empty, 0).is_ok());
     }
 }

@@ -48,6 +48,23 @@ pub enum DpmAction {
     Tui(DpmTuiArgs),
 }
 
+impl DpmAction {
+    /// Returns the canonical `v0.9.0` replacement command string for deprecation warnings.
+    pub fn deprecation_replacement(&self) -> &'static str {
+        match self {
+            Self::Version => "canton-rs dar version",
+            Self::InspectDar(_) => "canton-rs dar inspect",
+            Self::ValidateDar(_) => "canton-rs dar validate",
+            Self::Codegen(_) => "canton-rs dar codegen",
+            Self::Packages(_) => "canton-rs dar packages",
+            Self::AuditPack(_) => "canton-rs dar audit-pack",
+            Self::Fuzz(_) => "canton-rs dar fuzz",
+            Self::Mcp(_) => "canton-rs mcp",
+            Self::Tui(_) => "canton-rs dar tui",
+        }
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct InspectDarArgs {
     /// Path to the `.dar` archive file.

@@ -28,7 +28,8 @@ pub(crate) use decode::{
 };
 pub(crate) use types::{Ident, LKind, LType};
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use crate::proto::daml_lf_2::Package;
 
@@ -86,8 +87,8 @@ struct NamedEntity {
 }
 
 struct Validator<'a> {
-    packages: &'a HashMap<String, Package>,
-    versions: &'a HashMap<String, String>,
+    packages: BTreeMap<&'a str, &'a Package>,
+    versions: BTreeMap<&'a str, &'a str>,
     data_types: HashMap<Ident, DecodedDataType>,
     type_syns: HashMap<Ident, DecodedTypeSyn>,
     values: HashMap<Ident, DecodedValue>,
@@ -171,8 +172,8 @@ fn topo_check<'a>(
 
 impl<'a> Validator<'a> {
     fn new(
-        packages: &'a HashMap<String, Package>,
-        versions: &'a HashMap<String, String>,
+        packages: BTreeMap<&'a str, &'a Package>,
+        versions: BTreeMap<&'a str, &'a str>,
     ) -> Result<Self, TypeError> {
         let mut data_types = HashMap::new();
         let mut type_syns = HashMap::new();
@@ -181,11 +182,7 @@ impl<'a> Validator<'a> {
         let mut interfaces = HashMap::new();
         let mut exceptions = HashMap::new();
 
-        let mut pkg_ids: Vec<&String> = packages.keys().collect();
-        pkg_ids.sort();
-
-        for pkg_id in pkg_ids {
-            let pkg = &packages[pkg_id];
+        for (&pkg_id, &pkg) in &packages {
             for module in &pkg.modules {
                 let mod_name =
                     dotted_string(pkg_id, pkg, module.name_interned_dname, "Module.name")?;
@@ -194,7 +191,7 @@ impl<'a> Validator<'a> {
                     let (name, data_type) = decode_data_type(pkg_id, pkg, &mod_name, def)?;
                     data_types.insert(
                         Ident {
-                            pkg: pkg_id.clone(),
+                            pkg: pkg_id.to_string(),
                             module: mod_name.clone(),
                             name,
                         },
@@ -209,7 +206,7 @@ impl<'a> Validator<'a> {
                     let replacement = decode_type(pkg_id, pkg, syn.r#type.as_ref(), 0)?;
                     type_syns.insert(
                         Ident {
-                            pkg: pkg_id.clone(),
+                            pkg: pkg_id.to_string(),
                             module: mod_name.clone(),
                             name,
                         },
@@ -233,7 +230,7 @@ impl<'a> Validator<'a> {
                     let typ = decode_type(pkg_id, pkg, nwt.r#type.as_ref(), 0)?;
                     values.insert(
                         Ident {
-                            pkg: pkg_id.clone(),
+                            pkg: pkg_id.to_string(),
                             module: mod_name.clone(),
                             name,
                         },
@@ -285,7 +282,7 @@ impl<'a> Validator<'a> {
                     }
                     templates.insert(
                         Ident {
-                            pkg: pkg_id.clone(),
+                            pkg: pkg_id.to_string(),
                             module: mod_name.clone(),
                             name,
                         },
@@ -334,7 +331,7 @@ impl<'a> Validator<'a> {
                     }
                     interfaces.insert(
                         Ident {
-                            pkg: pkg_id.clone(),
+                            pkg: pkg_id.to_string(),
                             module: mod_name.clone(),
                             name,
                         },
@@ -353,7 +350,7 @@ impl<'a> Validator<'a> {
                         dotted_string(pkg_id, pkg, exc.name_interned_dname, "DefException.name")?;
                     exceptions.insert(
                         Ident {
-                            pkg: pkg_id.clone(),
+                            pkg: pkg_id.to_string(),
                             module: mod_name.clone(),
                             name,
                         },
@@ -380,7 +377,7 @@ impl<'a> Validator<'a> {
     fn is_dev(&self, pkg_id: &str) -> bool {
         self.versions
             .get(pkg_id)
-            .is_some_and(|v| v == "2.dev" || v == "dev")
+            .is_some_and(|&v| v == "2.dev" || v == "dev")
     }
 }
 
@@ -397,13 +394,42 @@ pub fn check_packages_with_versions(
     packages: &HashMap<String, Package>,
     versions: &HashMap<String, String>,
 ) -> Result<(), TypeError> {
+    let pkg_refs: BTreeMap<&str, &Package> =
+        packages.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let ver_refs: BTreeMap<&str, &str> = versions
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    run_check_on_large_stack(&pkg_refs, &ver_refs)
+}
+
+/// Validates a set of shared [`Arc<Package>`] ASTs without cloning any package (M-008).
+pub fn check_shared_packages_with_versions(
+    packages: &BTreeMap<String, Arc<Package>>,
+    versions: &BTreeMap<String, String>,
+) -> Result<(), TypeError> {
+    let pkg_refs: BTreeMap<&str, &Package> = packages
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_ref()))
+        .collect();
+    let ver_refs: BTreeMap<&str, &str> = versions
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    run_check_on_large_stack(&pkg_refs, &ver_refs)
+}
+
+fn run_check_on_large_stack(
+    packages: &BTreeMap<&str, &Package>,
+    versions: &BTreeMap<&str, &str>,
+) -> Result<(), TypeError> {
     // [CANTON-NOTE: INVARIANT] Run on a 16 MiB stack so unoptimized debug builds or 2 MiB
     // Tokio / `cargo test` worker threads cannot stack-overflow on deep Splice expressions.
     std::thread::scope(|s| {
         match std::thread::Builder::new()
             .name("lf-typecheck".to_string())
             .stack_size(16 * 1024 * 1024)
-            .spawn_scoped(s, || check_packages_with_versions_inner(packages, versions))
+            .spawn_scoped(s, || check_package_refs(packages.clone(), versions.clone()))
         {
             Ok(handle) => match handle.join() {
                 Ok(res) => res,
@@ -413,20 +439,18 @@ pub fn check_packages_with_versions(
                     "typechecker worker thread panicked",
                 )),
             },
-            Err(_) => check_packages_with_versions_inner(packages, versions),
+            Err(_) => check_package_refs(packages.clone(), versions.clone()),
         }
     })
 }
 
-fn check_packages_with_versions_inner(
-    packages: &HashMap<String, Package>,
-    versions: &HashMap<String, String>,
+fn check_package_refs(
+    packages: BTreeMap<&str, &Package>,
+    versions: BTreeMap<&str, &str>,
 ) -> Result<(), TypeError> {
     let validator = Validator::new(packages, versions)?;
-    let mut ids: Vec<&String> = packages.keys().collect();
-    ids.sort();
-    for id in ids {
-        validator.check_package(id, &packages[id])?;
+    for (&id, &pkg) in &validator.packages {
+        validator.check_package(id, pkg)?;
     }
     Ok(())
 }

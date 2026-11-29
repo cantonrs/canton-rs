@@ -553,10 +553,20 @@ pub struct ExporterState {
     pub api_telemetry: Arc<RwLock<BTreeMap<String, NodeApiTelemetry>>>,
 }
 
+/// One parsed HTTP/1.x request passed to [`serve_tiny_http`] handlers (`RT-025`, `RT-028`).
+pub struct TinyRequest<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub authorization: Option<&'a str>,
+    pub peer_is_loopback: bool,
+    pub bind_is_loopback: bool,
+}
+
 /// One response from a [`serve_tiny_http`] handler.
 pub struct TinyResponse {
     pub status: &'static str,
     pub content_type: &'static str,
+    pub extra_headers: Vec<(&'static str, &'static str)>,
     pub body: String,
 }
 
@@ -565,13 +575,60 @@ impl TinyResponse {
         Self {
             status,
             content_type: "text/plain; charset=utf-8",
+            extra_headers: Vec::new(),
             body: body.into(),
         }
     }
+
+    pub(crate) fn json(status: &'static str, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            extra_headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    pub(crate) fn with_header(mut self, name: &'static str, value: &'static str) -> Self {
+        self.extra_headers.push((name, value));
+        self
+    }
 }
+
+/// Constant-time bearer comparison for supervisor/mediator HTTP control & metrics auth (`RT-025`, `RT-028`).
+pub(crate) fn bearer_matches_env(auth_header: Option<&str>, env_var: &str) -> Option<bool> {
+    let expected = std::env::var(env_var)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())?;
+    let Some(raw) = auth_header.map(str::trim) else {
+        return Some(false);
+    };
+    let Some((scheme, rest)) = raw.split_once(' ') else {
+        return Some(false);
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Some(false);
+    }
+    let provided = rest.trim().as_bytes();
+    let exp = expected.as_bytes();
+    if provided.len() != exp.len() {
+        return Some(false);
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in provided.iter().zip(exp.iter()) {
+        diff |= a ^ b;
+    }
+    Some(diff == 0)
+}
+
+/// Environment variable guarding supervisor `/metrics` (on non-loopback) and `/snapshot` (`RT-028`).
+pub const ENV_SUPERVISOR_METRICS_TOKEN: &str = "CANTON_RS_METRICS_TOKEN";
 
 /// Connections served at once; further ones are closed unanswered.
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+/// Maximum HTTP header bytes accepted per tiny-HTTP request (`RT-025`, `RT-028`).
+const MAX_TINY_HTTP_HEADER_BYTES: usize = 8192;
 /// Shorter than the supervisor probe timeout (2.5 s) so a stuck client never outlives a probe.
 const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(1);
 const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -584,7 +641,7 @@ impl Drop for ActiveConnection {
     }
 }
 
-/// Serves `GET <path>` on `listener`, one thread per connection, until `shutdown` is set.
+/// Serves HTTP/1.x requests on `listener`, one thread per connection, until `shutdown` is set.
 ///
 /// Shared by the supervisor exporter and the mediator health port.
 pub fn serve_tiny_http<H>(
@@ -593,8 +650,11 @@ pub fn serve_tiny_http<H>(
     handler: H,
 ) -> Result<std::thread::JoinHandle<()>, String>
 where
-    H: Fn(&str) -> TinyResponse + Send + Sync + 'static,
+    H: Fn(&TinyRequest<'_>) -> TinyResponse + Send + Sync + 'static,
 {
+    let bind_is_loopback = listener
+        .local_addr()
+        .is_ok_and(|addr| addr.ip().is_loopback());
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("cannot configure HTTP listener: {e}"))?;
@@ -603,19 +663,25 @@ where
     Ok(std::thread::spawn(move || {
         while !shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
-                Ok((stream, _)) => {
+                Ok((stream, peer)) => {
                     if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT_CONNECTIONS {
                         active.fetch_sub(1, Ordering::SeqCst);
                         continue;
                     }
                     let slot = ActiveConnection(Arc::clone(&active));
                     let handler = Arc::clone(&handler);
+                    let peer_is_loopback = peer.ip().is_loopback();
                     // A failed spawn drops the closure, and with it `slot`.
                     let _ = std::thread::Builder::new()
                         .name("tiny-http-conn".into())
                         .spawn(move || {
                             let _slot = slot;
-                            serve_connection(stream, handler.as_ref());
+                            serve_connection(
+                                stream,
+                                handler.as_ref(),
+                                peer_is_loopback,
+                                bind_is_loopback,
+                            );
                         });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -629,28 +695,89 @@ where
     }))
 }
 
-fn serve_connection(mut stream: std::net::TcpStream, handler: &dyn Fn(&str) -> TinyResponse) {
+fn serve_connection(
+    mut stream: std::net::TcpStream,
+    handler: &dyn Fn(&TinyRequest<'_>) -> TinyResponse,
+    peer_is_loopback: bool,
+    bind_is_loopback: bool,
+) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(CONNECTION_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CONNECTION_WRITE_TIMEOUT));
-    let mut buf = [0u8; 2048];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let path = req
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .unwrap_or("/");
-    let path = path.split('?').next().unwrap_or(path);
-    let resp = handler(path);
-    let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+
+    let mut raw = Vec::with_capacity(512);
+    let mut tmp = [0u8; 1024];
+    let deadline = std::time::Instant::now() + CONNECTION_READ_TIMEOUT;
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break Some(pos);
+        }
+        if raw.len() >= MAX_TINY_HTTP_HEADER_BYTES || std::time::Instant::now() >= deadline {
+            break None;
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => break None,
+            Ok(n) => {
+                let take = n.min(MAX_TINY_HTTP_HEADER_BYTES - raw.len());
+                raw.extend_from_slice(&tmp[..take]);
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let resp = if let Some(end) = header_end {
+        let head = String::from_utf8_lossy(&raw[..end]);
+        let mut lines = head.split("\r\n");
+        let req_line = lines.next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let raw_target = parts.next().unwrap_or("");
+        let version = parts.next().unwrap_or("");
+        if method.is_empty()
+            || raw_target.is_empty()
+            || !version.starts_with("HTTP/1.")
+            || parts.next().is_some()
+        {
+            TinyResponse::text("400 Bad Request", "malformed HTTP request line\n")
+        } else {
+            let path = raw_target.split('?').next().unwrap_or(raw_target);
+            let mut authorization: Option<String> = None;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("authorization") {
+                        authorization = Some(v.trim().to_string());
+                    }
+                }
+            }
+            let req = TinyRequest {
+                method,
+                path,
+                authorization: authorization.as_deref(),
+                peer_is_loopback,
+                bind_is_loopback,
+            };
+            handler(&req)
+        }
+    } else if raw.is_empty() {
+        return;
+    } else {
+        TinyResponse::text("400 Bad Request", "incomplete HTTP request headers\n")
+    };
+
+    let mut header = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         resp.status,
         resp.content_type,
         resp.body.len()
     );
+    for (k, v) in &resp.extra_headers {
+        header.push_str(&format!("{k}: {v}\r\n"));
+    }
+    header.push_str("\r\n");
     let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(resp.body.as_bytes());
+    if !raw.starts_with(b"HEAD ") {
+        let _ = stream.write_all(resp.body.as_bytes());
+    }
     let _ = stream.flush();
 }
 
@@ -666,12 +793,20 @@ pub fn spawn_metrics_server(
         .map_err(|e| format!("invalid metrics bind address {bind}:{port}: {e}"))?;
     let listener = TcpListener::bind(addr)
         .map_err(|e| format!("cannot bind supervisor metrics on {addr}: {e}"))?;
-    serve_tiny_http(listener, shutdown, move |path| {
-        exporter_response(&state, path)
+    serve_tiny_http(listener, shutdown, move |req| {
+        exporter_response(&state, req)
     })
 }
 
-fn exporter_response(state: &ExporterState, path: &str) -> TinyResponse {
+fn exporter_response(state: &ExporterState, req: &TinyRequest<'_>) -> TinyResponse {
+    if !matches!(req.method, "GET" | "HEAD") {
+        return TinyResponse::text(
+            "405 Method Not Allowed",
+            "method not allowed; use GET or HEAD\n",
+        )
+        .with_header("Allow", "GET, HEAD");
+    }
+
     let snapshot = || {
         state
             .snapshot
@@ -679,7 +814,7 @@ fn exporter_response(state: &ExporterState, path: &str) -> TinyResponse {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     };
-    match path {
+    match req.path {
         "/livez" => TinyResponse::text("200 OK", "ok\n"),
         "/readyz" => match snapshot() {
             Some(s)
@@ -700,7 +835,22 @@ fn exporter_response(state: &ExporterState, path: &str) -> TinyResponse {
                 "[-] cluster snapshot not yet initialized\n",
             ),
         },
+        // [CANTON-NOTE: DEFENSIVE] RT-028: `/metrics` is loopback-only unless
+        // `CANTON_RS_METRICS_TOKEN` is configured (fail-closed `401` on non-loopback without token,
+        // or when token is set and Bearer header does not match).
         "/metrics" => {
+            let authorized =
+                match bearer_matches_env(req.authorization, ENV_SUPERVISOR_METRICS_TOKEN) {
+                    Some(ok) => ok,
+                    None => req.bind_is_loopback && req.peer_is_loopback,
+                };
+            if !authorized {
+                return TinyResponse::text(
+                    "401 Unauthorized",
+                    "unauthorized: /metrics requires loopback access or valid CANTON_RS_METRICS_TOKEN Bearer auth\n",
+                )
+                .with_header("WWW-Authenticate", "Bearer realm=\"canton-rs-metrics\"");
+            }
             let tel = state
                 .api_telemetry
                 .read()
@@ -709,18 +859,34 @@ fn exporter_response(state: &ExporterState, path: &str) -> TinyResponse {
             TinyResponse {
                 status: "200 OK",
                 content_type: "text/plain; version=0.0.4; charset=utf-8",
+                extra_headers: Vec::new(),
                 body: snapshot()
                     .map(|s| render_prometheus_metrics(&s, &tel))
                     .unwrap_or_default(),
             }
         }
-        "/snapshot" => TinyResponse {
-            status: "200 OK",
-            content_type: "application/json",
-            body: snapshot()
-                .and_then(|s| serde_json::to_string_pretty(&s).ok())
-                .unwrap_or_else(|| "null".to_string()),
-        },
+        // [CANTON-NOTE: DEFENSIVE] RT-028: `/snapshot` exposes detailed PID/port/offset/error
+        // telemetry and is NEVER served unauthenticated over HTTP (use Unix IPC `daemon.sock`
+        // locally or configure `CANTON_RS_METRICS_TOKEN`).
+        "/snapshot" => {
+            let authorized = matches!(
+                bearer_matches_env(req.authorization, ENV_SUPERVISOR_METRICS_TOKEN),
+                Some(true)
+            );
+            if !authorized {
+                return TinyResponse::text(
+                    "401 Unauthorized",
+                    "unauthorized: /snapshot requires CANTON_RS_METRICS_TOKEN Bearer auth (use Unix IPC daemon.sock locally)\n",
+                )
+                .with_header("WWW-Authenticate", "Bearer realm=\"canton-rs-metrics\"");
+            }
+            TinyResponse::json(
+                "200 OK",
+                snapshot()
+                    .and_then(|s| serde_json::to_string_pretty(&s).ok())
+                    .unwrap_or_else(|| "null".to_string()),
+            )
+        }
         _ => TinyResponse::text("404 Not Found", "not found\n"),
     }
 }
@@ -1271,5 +1437,99 @@ mod tests {
         );
         shutdown.store(true, Ordering::SeqCst);
         let _ = handle.join();
+    }
+
+    fn send_req(port: u16, raw: &str) -> String {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        s.write_all(raw.as_bytes()).expect("write");
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    #[test]
+    fn rt028_metrics_blocks_unauth_snapshot_non_get_and_non_loopback_without_token() {
+        std::env::remove_var(ENV_SUPERVISOR_METRICS_TOKEN);
+
+        // 1. Loopback listener: /metrics allowed, /snapshot -> 401, POST /metrics -> 405.
+        let port = free_port();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let handle = spawn_metrics_server(
+            "127.0.0.1",
+            port,
+            ExporterState::default(),
+            Arc::clone(&shutdown),
+        )
+        .expect("spawn loopback exporter");
+
+        let r_snap = send_req(port, "GET /snapshot HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(
+            r_snap.starts_with("HTTP/1.1 401"),
+            "unauth GET /snapshot must return 401: {r_snap}"
+        );
+        let r_post = send_req(
+            port,
+            "POST /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(
+            r_post.starts_with("HTTP/1.1 405"),
+            "POST /metrics must return 405: {r_post}"
+        );
+        assert!(r_post.contains("Allow: GET, HEAD"), "{r_post}");
+
+        let r_loop_metrics = send_req(port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(
+            r_loop_metrics.starts_with("HTTP/1.1 200"),
+            "loopback GET /metrics without token should succeed: {r_loop_metrics}"
+        );
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+
+        // 2. Non-loopback bind (0.0.0.0) without token -> /metrics and /snapshot both return 401.
+        let nl_port = free_port();
+        let nl_shutdown = Arc::new(AtomicBool::new(false));
+        let nl_handle = spawn_metrics_server(
+            "0.0.0.0",
+            nl_port,
+            ExporterState::default(),
+            Arc::clone(&nl_shutdown),
+        )
+        .expect("spawn non-loopback exporter");
+
+        let r_nl_metrics = send_req(nl_port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(
+            r_nl_metrics.starts_with("HTTP/1.1 401"),
+            "non-loopback /metrics without token must fail closed with 401: {r_nl_metrics}"
+        );
+        let r_nl_snap = send_req(nl_port, "GET /snapshot HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(
+            r_nl_snap.starts_with("HTTP/1.1 401"),
+            "non-loopback /snapshot without token must return 401: {r_nl_snap}"
+        );
+
+        // 3. With CANTON_RS_METRICS_TOKEN set, valid Bearer unlocks both /metrics and /snapshot.
+        std::env::set_var(ENV_SUPERVISOR_METRICS_TOKEN, "rt028-metrics-secret");
+        let r_wrong = send_req(
+            nl_port,
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\n\r\n",
+        );
+        assert!(r_wrong.starts_with("HTTP/1.1 401"), "{r_wrong}");
+        let r_ok_m = send_req(
+            nl_port,
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer rt028-metrics-secret\r\n\r\n",
+        );
+        assert!(r_ok_m.starts_with("HTTP/1.1 200"), "{r_ok_m}");
+        let r_ok_s = send_req(
+            nl_port,
+            "GET /snapshot HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer rt028-metrics-secret\r\n\r\n",
+        );
+        assert!(r_ok_s.starts_with("HTTP/1.1 200"), "{r_ok_s}");
+
+        std::env::remove_var(ENV_SUPERVISOR_METRICS_TOKEN);
+        nl_shutdown.store(true, Ordering::SeqCst);
+        let _ = nl_handle.join();
     }
 }

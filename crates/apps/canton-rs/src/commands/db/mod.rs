@@ -58,6 +58,8 @@ pub enum DbAction {
     /// Launch the interactive theme-safe `ratatui` Storage, Cold Archive & 4-Stage Replay TUI (`db top`).
     #[command(visible_alias = "top")]
     Tui(DbTuiArgs),
+    /// Participant Query Store (PQS) PostgreSQL projection sync, query, and pruning commands.
+    Pqs(super::pqs::PqsArgs),
 }
 
 #[derive(Args, Debug)]
@@ -301,7 +303,7 @@ pub struct DbVerifyArchiveArgs {
     pub archive_dir: PathBuf,
 
     /// Ed25519 public key (64 hex chars) every segment must be signed with; without it a signature shows integrity only.
-    #[arg(long)]
+    #[arg(long, alias = "expected-signer-key-hex")]
     pub expected_signer_hex: Option<String>,
 
     /// Emit machine-readable JSON output.
@@ -723,6 +725,7 @@ pub fn execute_db(args: DbArgs) -> Result<(), String> {
         DbAction::VerifyArchive(va_args) => execute_db_verify_archive(va_args),
         DbAction::Replay(rp_args) => execute_db_replay(rp_args),
         DbAction::Tui(tui_args) => execute_db_tui_cmd(tui_args),
+        DbAction::Pqs(pqs_args) => super::pqs::execute_pqs(pqs_args),
     }
 }
 

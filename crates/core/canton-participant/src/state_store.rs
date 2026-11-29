@@ -7,8 +7,9 @@
 //! key at once (a crash leaves the old content or the new one, never half of it), and `create_new` writes only if the key has nothing yet (an
 //! identity is never overwritten). A file's incomplete last line (the process died while writing it) is the caller's to ignore: it has no
 //! trailing newline in `read`'s text.
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub trait StateStore: Send + Sync {
     /// The text under `key` (each appended line ends with a newline), or `None` when nothing was ever written there.
@@ -23,9 +24,64 @@ pub trait StateStore: Send + Sync {
     fn describe(&self) -> String;
 }
 
+/// Low-level file and directory durability operations used by [`FileStore`].
+///
+/// [CANTON-NOTE: WHY] Routing `FileStore`'s durability barriers (`write_all`, `sync_all`,
+/// `sync_data`, `set_len`, `rename`, `remove_file`, `sync_dir`) through one private trait lets
+/// unit tests observe exact call ordering and inject rollback or directory-fsync failures directly
+/// through `StateStore::write` and `StateStore::append` without duplicating any production code
+/// path, while non-test builds dispatch statically to `RealFsOps` with zero extra fields.
+trait FsOps: Send + Sync {
+    fn write_all(&self, _path: &Path, file: &mut std::fs::File, buf: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        file.write_all(buf)
+    }
+
+    fn sync_all(&self, _path: &Path, file: &std::fs::File) -> std::io::Result<()> {
+        file.sync_all()
+    }
+
+    fn sync_data(&self, _path: &Path, file: &std::fs::File) -> std::io::Result<()> {
+        file.sync_data()
+    }
+
+    fn set_len(&self, _path: &Path, file: &std::fs::File, size: u64) -> std::io::Result<()> {
+        file.set_len(size)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(path)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        sync_dir(dir)
+    }
+}
+
+struct RealFsOps;
+
+impl FsOps for RealFsOps {}
+
 /// A directory: one file for each key.
+///
+/// [CANTON-NOTE: INVARIANT] Per-key rollback-failure poison (`poisoned_keys`) ensures fail-closed
+/// durability: if `append_with` fails to truncate a partial write back to `orig_len` via `set_len`
+/// (or fails to `sync_data` the rollback), every subsequent `append` on that key is refused before
+/// touching disk so a new `\n`-terminated record can never concatenate onto an unterminated corrupt
+/// tail. Recovery requires an atomic `write` whose temp-file `sync_all` and `rename` succeed: once
+/// `rename(&tmp, &path)` replaces the inode with a clean `sync_all()`'d file, the append-tail
+/// poison is cleared before parent-directory `sync_dir` (which still returns a durability `Err` if
+/// `sync_dir` fails). If the poison-state mutex itself is poisoned, both `append` and `write` fail
+/// closed before side effects.
 pub struct FileStore {
     dir: PathBuf,
+    poisoned_keys: Mutex<BTreeMap<String, String>>,
+    #[cfg(test)]
+    ops: Arc<dyn FsOps>,
 }
 
 impl FileStore {
@@ -33,12 +89,280 @@ impl FileStore {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         Ok(Arc::new(Self {
             dir: dir.to_path_buf(),
+            poisoned_keys: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            ops: Arc::new(RealFsOps),
         }))
+    }
+
+    #[cfg(test)]
+    fn with_ops(dir: &Path, ops: Arc<dyn FsOps>) -> Result<Arc<Self>, String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        Ok(Arc::new(Self {
+            dir: dir.to_path_buf(),
+            poisoned_keys: Mutex::new(BTreeMap::new()),
+            ops,
+        }))
+    }
+
+    #[cfg(not(test))]
+    fn fs_ops(&self) -> &'static RealFsOps {
+        &RealFsOps
+    }
+
+    #[cfg(test)]
+    fn fs_ops(&self) -> &dyn FsOps {
+        self.ops.as_ref()
     }
 
     fn path(&self, key: &str) -> PathBuf {
         self.dir.join(key)
     }
+
+    /// Randomized sibling temporary file path (`<key>.<pid>.<rand>.tmp`) used for atomic
+    /// replacement of `path` (`RT-035`: eliminates predictable `<key>.tmp` symlink races).
+    fn temp_path(path: &Path) -> PathBuf {
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(format!(".{}.{}.tmp", std::process::id(), random_hex_16()));
+        PathBuf::from(tmp)
+    }
+
+    fn parent_dir<'a>(&'a self, path: &'a Path) -> &'a Path {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&self.dir)
+    }
+
+    fn ensure_append_allowed(&self, key: &str) -> Result<(), String> {
+        let guard = self
+            .poisoned_keys
+            .lock()
+            .map_err(|_| "FileStore poison-state lock is poisoned; refusing append".to_string())?;
+        if let Some(reason) = guard.get(key) {
+            return Err(format!(
+                "append refused for poisoned key {key:?} (previous rollback failed: {reason}); recover via atomic write"
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_poison_lock_healthy(&self) -> Result<(), String> {
+        let _guard = self
+            .poisoned_keys
+            .lock()
+            .map_err(|_| "FileStore poison-state lock is poisoned; refusing write".to_string())?;
+        Ok(())
+    }
+
+    fn record_poison(&self, key: &str, reason: String) {
+        if let Ok(mut guard) = self.poisoned_keys.lock() {
+            guard.insert(key.to_string(), reason);
+        }
+    }
+
+    fn clear_poison(&self, key: &str) -> Result<(), String> {
+        let mut guard = self
+            .poisoned_keys
+            .lock()
+            .map_err(|_| "FileStore poison-state lock is poisoned".to_string())?;
+        guard.remove(key);
+        Ok(())
+    }
+
+    fn rollback_append(
+        &self,
+        key: &str,
+        path: &Path,
+        file: &std::fs::File,
+        orig_len: u64,
+        stage: &str,
+        orig_err: std::io::Error,
+    ) -> String {
+        if let Err(truncate_err) = self.fs_ops().set_len(path, file, orig_len) {
+            let reason = format!(
+                "{stage} failed ({orig_err}); rollback set_len({orig_len}) failed ({truncate_err})"
+            );
+            self.record_poison(key, reason.clone());
+            return format!("{reason}; key {key:?} poisoned against further appends");
+        }
+        if let Err(sync_err) = self.fs_ops().sync_data(path, file) {
+            let reason = format!(
+                "{stage} failed ({orig_err}); rollback sync_data after set_len({orig_len}) failed ({sync_err})"
+            );
+            self.record_poison(key, reason.clone());
+            return format!("{reason}; key {key:?} poisoned against further appends");
+        }
+        orig_err.to_string()
+    }
+
+    /// Writes a replacement file to a sibling `.tmp` path via `write_and_sync`, atomically
+    /// renames it over `key`, and fsyncs the parent directory.
+    ///
+    /// [CANTON-NOTE: INVARIANT] Crash durability of journal compaction
+    /// (`stored-unassignments.journal`, `ledger.journal`) requires both `file.sync_all()` on the
+    /// temporary file before `rename` and `sync_dir` on the parent directory after `rename`.
+    /// Without temp-file `sync_all`, a power loss can commit the rename while the new inode's
+    /// data blocks are still unwritten, leaving a zero-byte journal and wiping durable
+    /// `completed_assignments` (defeating U-60 replay protection) or ACS entries. Without
+    /// parent-directory `sync_all`, the directory entry swap itself is not crash-durable on
+    /// return. Any failure before or during `rename` removes the sibling `.tmp` file best-effort
+    /// so stale temporary files do not linger. Once `rename(&tmp, &path)` succeeds, the new inode
+    /// is already live at `path` (and `tmp` no longer exists); we immediately clear any prior
+    /// append-rollback poison for `key` because `path` now points to a freshly `sync_all()`'d clean
+    /// file with no unterminated tail. If the subsequent `sync_dir` fails, we MUST NOT unlink
+    /// `path` or `tmp`, and instead return an error explaining that the live rename completed while
+    /// parent-directory durability `fsync` failed.
+    #[doc(hidden)]
+    pub fn write_atomic_with<F>(&self, key: &str, write_and_sync: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    {
+        self.write_atomic_with_path(key, |_, file| write_and_sync(file))
+    }
+
+    fn write_atomic_with_path<F>(&self, key: &str, write_and_sync: F) -> Result<(), String>
+    where
+        F: FnOnce(&Path, &mut std::fs::File) -> std::io::Result<()>,
+    {
+        self.ensure_poison_lock_healthy()?;
+        let path = self.path(key);
+        // [CANTON-NOTE: DEFENSIVE] RT-035: Refuse writing over a pre-existing symlink at the
+        // destination path, and create the sibling temp file with a randomized name,
+        // `create_new(true)` (`O_CREAT | O_EXCL` never follows symlinks), and `0o600` mode.
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing atomic write over symlink destination {}",
+                    path.display()
+                ));
+            }
+        }
+        let tmp = Self::temp_path(&path);
+        let write_result: std::io::Result<()> = (|| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
+            write_and_sync(&tmp, &mut file)
+        })();
+        if let Err(e) = write_result {
+            let _ = self.fs_ops().remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        if let Err(e) = self.fs_ops().rename(&tmp, &path) {
+            let _ = self.fs_ops().remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        // [CANTON-NOTE: INVARIANT] U-67: once `rename(&tmp, &path)` succeeds, `path` already
+        // points to a freshly `sync_all()`'d clean file with no unterminated tail; clear any prior
+        // append-tail poison before `sync_dir(parent)` so a directory-fsync error still surfaces
+        // durability uncertainty without leaving subsequent appends permanently wedged.
+        self.clear_poison(key)?;
+        let parent = self.parent_dir(&path);
+        self.fs_ops().sync_dir(parent).map_err(|e| {
+            format!(
+                "atomic rename to {} completed on live path, but parent directory fsync ({}) failed; crash durability of directory entry is unconfirmed: {e}",
+                path.display(),
+                parent.display()
+            )
+        })
+    }
+
+    /// Appends one record to `key` via `write_and_sync`, rolling back any partial bytes on error.
+    ///
+    /// [CANTON-NOTE: INVARIANT] Fail-closed journal loaders (`open_stored_unassignments`,
+    /// `Ledger::open_in`) reject any `\n`-terminated corrupt line on restart. If a mid-record
+    /// write or `sync_data` error (such as `ENOSPC` or a transient I/O failure) left an
+    /// unterminated fragment on disk while the process stayed alive, the next `append` would
+    /// concatenate onto that fragment and terminate it with `\n`, producing a permanent corrupt
+    /// line. Capturing `orig_len` before writing and truncating back via `set_len(orig_len)` +
+    /// `sync_data()` on error guarantees clean line boundaries across recoverable I/O failures.
+    /// If rollback itself fails (`set_len` or rollback `sync_data` returns an error), the key is
+    /// poisoned so every subsequent `append` fails closed until an atomic `write` succeeds through
+    /// `rename(&tmp, &path)`.
+    #[doc(hidden)]
+    pub fn append_with<F>(&self, key: &str, write_and_sync: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    {
+        self.ensure_append_allowed(key)?;
+        let path = self.path(key);
+        let existed = path.exists();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        let orig_len = file.metadata().map_err(|e| e.to_string())?.len();
+        if let Err(e) = write_and_sync(&mut file) {
+            return Err(self.rollback_append(key, &path, &file, orig_len, "append write/sync", e));
+        }
+        // [CANTON-NOTE: WHY] Sync the parent directory on first commit to a newly created OR
+        // previously 0-byte file: if an earlier append on a brand-new key failed after
+        // `OpenOptions::create(true)` and rolled back to 0 bytes, `path.exists()` is already true
+        // on the retry, so checking `orig_len == 0` ensures the directory entry is still fsynced.
+        if !existed || orig_len == 0 {
+            if let Err(e) = self.fs_ops().sync_dir(self.parent_dir(&path)) {
+                return Err(self.rollback_append(
+                    key,
+                    &path,
+                    &file,
+                    orig_len,
+                    "parent directory fsync",
+                    e,
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Generates 16 random hex characters (64 bits) using OS entropy (`/dev/urandom` on Unix) with a
+/// monotonic counter + timestamp SHA-256 fallback so temp filenames and PG idempotency IDs are
+/// unpredictable (`RT-035`).
+fn random_hex_16() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut buf = [0u8; 8];
+    let mut got_os = false;
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut buf).is_ok() {
+                got_os = true;
+            }
+        }
+    }
+    if !got_os {
+        use sha2::{Digest, Sha256};
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h = Sha256::new();
+        h.update(std::process::id().to_le_bytes());
+        h.update(seq.to_le_bytes());
+        h.update(now.to_le_bytes());
+        let digest = h.finalize();
+        buf.copy_from_slice(&digest[..8]);
+    }
+    hex::encode(buf)
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 impl StateStore for FileStore {
@@ -51,22 +375,19 @@ impl StateStore for FileStore {
     }
 
     fn write(&self, key: &str, text: &str) -> Result<(), String> {
-        // written beside and renamed: a crash leaves the old content or the new one
-        let path = self.path(key);
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        self.write_atomic_with_path(key, |tmp, file| {
+            self.fs_ops().write_all(tmp, file, text.as_bytes())?;
+            self.fs_ops().sync_all(tmp, file)
+        })
     }
 
     fn append(&self, key: &str, line: &str) -> Result<(), String> {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.path(key))
-            .map_err(|e| e.to_string())?;
-        writeln!(file, "{line}").map_err(|e| e.to_string())?;
-        file.sync_data().map_err(|e| e.to_string())
+        let path = self.path(key);
+        let buf = format!("{line}\n");
+        self.append_with(key, |file| {
+            self.fs_ops().write_all(&path, file, buf.as_bytes())?;
+            self.fs_ops().sync_data(&path, file)
+        })
     }
 
     fn create_new(&self, key: &str, text: &str) -> Result<bool, String> {
@@ -100,7 +421,7 @@ pub use pg::PgStore;
 #[cfg(feature = "postgres")]
 mod pg {
     use super::StateStore;
-    use postgres::{Client, NoTls};
+    use postgres::Client;
     use std::sync::mpsc::{channel, Sender};
     use std::sync::{Arc, Mutex};
 
@@ -144,42 +465,49 @@ mod pg {
         crate::pgconn::RetryPolicy::from_env()
     }
 
-    /// Why a connection could not be made: the name is taken (the lock is gone for good) or the database is not there (try again).
+    /// Why a connection could not be made: invalid configuration (fail closed immediately),
+    /// the name is taken (the lock is gone for good), or the database is not there (try again).
     enum ConnectFailure {
+        InvalidConfig(String),
         Taken(String),
         Unreachable(String),
     }
 
     fn open_connection(url: &str, name: &str, lock: bool) -> Result<Client, ConnectFailure> {
         let unreachable = |e: String| ConnectFailure::Unreachable(e);
-        // Perform fresh per-attempt DNS resolution when the URL parses cleanly via PgTarget so RDS DNS flips are observed on every reconnect.
-        let mut client = if let Ok(target) =
-            crate::pgconn::PgTarget::from_url_or_jdbc(url, None, None, None)
-        {
-            let ips = crate::pgconn::resolve_fresh_hostaddrs(&target.host, target.port)
-                .map_err(|e| unreachable(format!("cannot resolve the database: {e}")))?;
-            let mut last_err = String::new();
-            let mut connected = None;
-            for ip in ips {
-                let mut attempt = target.clone();
-                attempt.hostaddr = Some(ip);
-                match crate::pgconn::connect(&attempt) {
-                    Ok(c) => {
-                        connected = Some(c);
-                        break;
-                    }
-                    Err(e) => last_err = e,
+        // [CANTON-NOTE: DEFENSIVE] RT-035: Always parse the PostgreSQL URL via `PgTarget` so
+        // `sslmode`/`sslrootcert` TLS requirements are honored; never fall back silently to
+        // plaintext `Client::connect(url, NoTls)` on parse failure.
+        let target =
+            crate::pgconn::PgTarget::from_url_or_jdbc(url, None, None, None).map_err(|e| {
+                ConnectFailure::InvalidConfig(format!(
+                    "invalid PostgreSQL state-store URL (refusing plaintext NoTls fallback): {e}"
+                ))
+            })?;
+        // Perform fresh per-attempt DNS resolution so RDS DNS flips are observed on every reconnect.
+        let ips = crate::pgconn::resolve_fresh_hostaddrs(&target.host, target.port)
+            .map_err(|e| unreachable(format!("cannot resolve the database: {e}")))?;
+        let mut last_err = String::new();
+        let mut connected = None;
+        for ip in ips {
+            let mut attempt = target.clone();
+            attempt.hostaddr = Some(ip);
+            match crate::pgconn::connect(&attempt) {
+                Ok(c) => {
+                    connected = Some(c);
+                    break;
                 }
+                Err(e) => last_err = e,
             }
-            connected
-                .ok_or_else(|| unreachable(format!("cannot connect to the database: {last_err}")))?
-        } else {
-            Client::connect(url, NoTls)
-                .map_err(|e| unreachable(format!("cannot connect to the database: {e}")))?
-        };
+        }
+        let mut client = connected
+            .ok_or_else(|| unreachable(format!("cannot connect to the database: {last_err}")))?;
         client
             // [CANTON-NOTE: WHY] Two nodes that start together both find the table missing and both create it; the second fails on the
             // catalog's unique index. The creation runs under a lock of its own.
+            // [CANTON-NOTE: INVARIANT] RT-035: `op_id` + partial unique index make retried
+            // `Op::Append` inserts idempotent across post-commit TCP drops while preserving full
+            // backwards compatibility with legacy rows (`op_id IS NULL`).
             .batch_execute(
                 "BEGIN;
                  SELECT pg_advisory_xact_lock(hashtext('canton_rs_state:schema'));
@@ -188,7 +516,11 @@ mod pg {
                      key text NOT NULL,
                      seq bigserial,
                      line text NOT NULL,
+                     op_id text,
                      PRIMARY KEY (name, key, seq));
+                 ALTER TABLE canton_rs_state ADD COLUMN IF NOT EXISTS op_id text;
+                 CREATE UNIQUE INDEX IF NOT EXISTS canton_rs_state_op_id_uq
+                     ON canton_rs_state (name, key, op_id) WHERE op_id IS NOT NULL;
                  COMMIT;",
             )
             .map_err(|e| unreachable(e.to_string()))?;
@@ -243,6 +575,9 @@ mod pg {
                         Ok(client) => {
                             self.client = Some(client);
                             break;
+                        }
+                        Err(ConnectFailure::InvalidConfig(why)) => {
+                            return Err(why);
                         }
                         Err(ConnectFailure::Taken(why)) => {
                             let why = format!("the state was taken by another process while the connection was down: {why}");
@@ -299,10 +634,15 @@ mod pg {
                 let _ = reply.send(conn.with_retry(|c| write(c, &name, &key, &text)));
             }
             Op::Append(key, line, reply) => {
+                // [CANTON-NOTE: INVARIANT] RT-035: Mint one idempotency `op_id` before the retry
+                // loop so re-executing after a post-commit TCP drop hits `ON CONFLICT DO NOTHING`
+                // instead of inserting a duplicate journal line.
+                let op_id = format!("{}-{}", std::process::id(), super::random_hex_16());
                 let _ = reply.send(conn.with_retry(|c| {
                     c.execute(
-                        "INSERT INTO canton_rs_state (name, key, line) VALUES ($1, $2, $3)",
-                        &[&name, &key, &line],
+                        "INSERT INTO canton_rs_state (name, key, line, op_id) VALUES ($1, $2, $3, $4) \
+                         ON CONFLICT (name, key, op_id) WHERE op_id IS NOT NULL DO NOTHING",
+                        &[&name, &key, &line, &op_id],
                     )
                     .map(|_| ())
                     .map_err(|e| e.to_string())
@@ -392,7 +732,11 @@ mod pg {
             let handle = std::thread::spawn(move || {
                 // the first connection is made at once: a database that is not there when the node starts is the operator's to see
                 match open_connection(&url_owned, &name_owned, lock) {
-                    Err(ConnectFailure::Taken(e)) | Err(ConnectFailure::Unreachable(e)) => {
+                    Err(
+                        ConnectFailure::InvalidConfig(e)
+                        | ConnectFailure::Taken(e)
+                        | ConnectFailure::Unreachable(e),
+                    ) => {
                         let _ = ready_tx.send(Err(e));
                     }
                     Ok(client) => {
@@ -471,3 +815,6 @@ mod pg {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

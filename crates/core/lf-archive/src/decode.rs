@@ -1,5 +1,8 @@
 //! Daml-LF2 protobuf decoding, version gating, and interned metadata resolution.
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock, RwLock, Weak};
+
 use crate::crypto::verify_package_id;
 use crate::error::DecodeError;
 use crate::proto::daml_lf::{archive_payload::Sum, Archive, ArchivePayload, HashFunction};
@@ -41,10 +44,148 @@ pub struct LoadedDalf {
     pub package: Package,
 }
 
+/// A SHA-256-verified DALF opened through the version gate, sharing its decoded AST via [`Arc`] (M-008).
+#[derive(Clone)]
+pub struct SharedLoadedDalf {
+    pub package_id: String,
+    pub lf_version: String,
+    pub package: Arc<Package>,
+}
+
+/// Process-wide weak-reference cache of SHA-256-verified Daml-LF2 package ASTs (`M-008`, `RT-003`).
+///
+/// [CANTON-NOTE: INVARIANT] ONLY packages whose `ArchivePayload` bytes have passed
+/// [`verify_package_id`] (via [`decode_dalf_envelope`] or [`load_verified_dalf_payload_shared`])
+/// may enter this cache. Unverified [`load_dalf_payload`] MUST NEVER insert into this cache.
+/// Holding [`Weak`] references ensures packages are reclaimed automatically once the last
+/// `World` or `SharedLoadedDar` referencing them is dropped.
+struct VerifiedPackageCache {
+    entries: RwLock<BTreeMap<String, (String, Weak<Package>)>>,
+}
+
+fn shared_package_cache() -> &'static VerifiedPackageCache {
+    static CACHE: OnceLock<VerifiedPackageCache> = OnceLock::new();
+    CACHE.get_or_init(|| VerifiedPackageCache {
+        entries: RwLock::new(BTreeMap::new()),
+    })
+}
+
+/// Returns the live SHA-256-verified cached AST for `package_id`, if any caller currently retains it.
+pub fn get_cached_verified_package(package_id: &str) -> Option<Arc<Package>> {
+    let guard = shared_package_cache()
+        .entries
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(package_id).and_then(|(_, weak)| weak.upgrade())
+}
+
+fn check_lf_version_gate(lf_version: &str, allow_dev: bool) -> Result<(), DecodeError> {
+    let minor = lf_version.strip_prefix("2.").unwrap_or(lf_version);
+    if !SUPPORTED_LF2_MINORS.contains(&minor) && !(allow_dev && minor == "dev") {
+        return Err(DecodeError::UnsupportedMinorVersion(minor.to_string()));
+    }
+    Ok(())
+}
+
+/// Decodes a verified `ArchivePayload` into a shared [`Arc<Package>`], reusing any live cached AST
+/// for `verified_package_id` (M-008). Callers MUST have verified `verify_package_id(payload, &verified_package_id)`
+/// before invoking this helper.
+fn load_verified_payload_cached(
+    verified_package_id: String,
+    payload: &[u8],
+    allow_dev: bool,
+) -> Result<SharedLoadedDalf, DecodeError> {
+    {
+        let guard = shared_package_cache()
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((lf_version, weak)) = guard.get(&verified_package_id) {
+            if let Some(package) = weak.upgrade() {
+                check_lf_version_gate(lf_version, allow_dev)?;
+                return Ok(SharedLoadedDalf {
+                    package_id: verified_package_id,
+                    lf_version: lf_version.clone(),
+                    package,
+                });
+            }
+        }
+    }
+
+    let loaded = load_payload_with(verified_package_id.clone(), payload, allow_dev)?;
+    // [CANTON-NOTE: INVARIANT] Validate interned table indices before inserting into the shared
+    // verified cache so a malformed package can never be published to other callers (AT-A08).
+    crate::interned::validate_interned_references(&loaded.package)?;
+
+    let mut guard = shared_package_cache()
+        .entries
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, (_, weak)| weak.strong_count() > 0);
+    if let Some((lf_version, weak)) = guard.get(&verified_package_id) {
+        if let Some(existing) = weak.upgrade() {
+            check_lf_version_gate(lf_version, allow_dev)?;
+            return Ok(SharedLoadedDalf {
+                package_id: verified_package_id,
+                lf_version: lf_version.clone(),
+                package: existing,
+            });
+        }
+    }
+    let package = Arc::new(loaded.package);
+    guard.insert(
+        verified_package_id.clone(),
+        (loaded.lf_version.clone(), Arc::downgrade(&package)),
+    );
+    Ok(SharedLoadedDalf {
+        package_id: verified_package_id,
+        lf_version: loaded.lf_version,
+        package,
+    })
+}
+
+/// Decodes a `.dalf` envelope, verifies its SHA-256 package ID, and returns a deduplicated
+/// [`SharedLoadedDalf`] backed by the verified weak AST cache (M-008, RT-003).
+pub fn load_dalf_shared_with(
+    bytes: &[u8],
+    allow_dev: bool,
+) -> Result<SharedLoadedDalf, DecodeError> {
+    let (archive, package_id) = decode_dalf_envelope(bytes)?;
+    load_verified_payload_cached(package_id, &archive.payload, allow_dev)
+}
+
+/// Decodes a `.dalf` envelope like [`load_dalf_shared_with`], also returning the raw verified
+/// `ArchivePayload` bytes so DAR upload paths can avoid decompressing the ZIP twice (RT-003).
+pub(crate) fn load_dalf_shared_with_payload(
+    bytes: &[u8],
+    allow_dev: bool,
+) -> Result<(SharedLoadedDalf, Vec<u8>), DecodeError> {
+    let (archive, package_id) = decode_dalf_envelope(bytes)?;
+    let loaded = load_verified_payload_cached(package_id, &archive.payload, allow_dev)?;
+    Ok((loaded, archive.payload))
+}
+
+/// Verifies `SHA-256(payload) == expected_package_id` and decodes into the verified shared AST
+/// cache (RT-003, M-008). Unlike unverified [`load_dalf_payload`], mismatched hashes fail with
+/// [`DecodeError::PackageIdMismatch`] and never touch the cache.
+pub fn load_verified_dalf_payload_shared(
+    expected_package_id: &str,
+    payload: &[u8],
+    allow_dev: bool,
+) -> Result<SharedLoadedDalf, DecodeError> {
+    let verified_id = verify_package_id(payload, expected_package_id)?;
+    load_verified_payload_cached(verified_id, payload, allow_dev)
+}
+
 /// Decodes the outer `daml_lf.Archive` envelope, verifies hash function and SHA-256 integrity,
 /// and returns the decoded `Archive` and verified Package ID.
 pub fn decode_dalf_envelope(bytes: &[u8]) -> Result<(Archive, String), DecodeError> {
-    let archive = Archive::decode(bytes)?;
+    // [CANTON-NOTE: DEFENSIVE] RT-031: Guard outer DALF envelope decoding with protobuf depth
+    // check before `Archive::decode` because `prost/no-recursion-limit` is unified workspace-wide.
+    let archive = canton_proto::depth::decode::<Archive>(bytes).map_err(|e| match e {
+        canton_proto::depth::BoundedDecodeError::Decode(d) => DecodeError::Protobuf(d),
+        too_deep => DecodeError::NestingTooDeep(too_deep.to_string()),
+    })?;
 
     // Verify hash function is SHA256 (0)
     if archive.hash_function != HashFunction::Sha256 as i32 {
@@ -78,7 +219,11 @@ fn load_payload_with(
     payload: &[u8],
     allow_dev: bool,
 ) -> Result<LoadedDalf, DecodeError> {
-    let payload = ArchivePayload::decode(payload)?;
+    // [CANTON-NOTE: DEFENSIVE] RT-031: Guard `ArchivePayload` envelope before decoding inner LF2 `Package`.
+    let payload = canton_proto::depth::decode::<ArchivePayload>(payload).map_err(|e| match e {
+        canton_proto::depth::BoundedDecodeError::Decode(d) => DecodeError::Protobuf(d),
+        too_deep => DecodeError::NestingTooDeep(too_deep.to_string()),
+    })?;
     let pkg_bytes = match payload.sum {
         Some(Sum::DamlLf1(_)) => {
             return Err(DecodeError::UnsupportedMajorVersion("1".to_string()));

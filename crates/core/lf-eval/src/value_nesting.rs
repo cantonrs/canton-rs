@@ -45,11 +45,9 @@ mod tests {
         value
     }
 
-    /// Takes a deep value apart one level at a time, so that the test itself does not overflow when it drops it.
-    fn dismantle(mut value: Value) {
-        while let Value::Optional(Some(inner)) = value {
-            value = *inner;
-        }
+    /// Drops a deep value iteratively via [`Value`]'s `Drop` implementation (RT-031).
+    fn dismantle(value: Value) {
+        drop(value);
     }
 
     #[test]

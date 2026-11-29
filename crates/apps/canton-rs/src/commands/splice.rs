@@ -35,8 +35,10 @@ pub enum SpliceAction {
     Serve(SpliceServeArgs),
     /// Execute an end-to-end Splice 0.10.1 App Services & Automation workflow against official DARs.
     AppWorkflow(SpliceAppWorkflowArgs),
-    /// Run the Splice DSO bootstrap as Ledger API commands on a participant's JSON API, so the Splice contracts live in that participant's ledger (U-25).
+    /// Run the Splice DSO bootstrap as Ledger API commands on a participant's JSON API, so the Splice contracts live in that participant's ledger.
     BootstrapLedger(super::splice_ledger::SpliceBootstrapLedgerArgs),
+    /// Serve the Splice Scan update history HTTP API over a history file.
+    Scan(super::scan::ScanArgs),
 }
 
 #[derive(Args, Debug)]
@@ -289,6 +291,7 @@ pub fn execute_splice(args: SpliceArgs) -> Result<(), String> {
         Some(SpliceAction::BootstrapLedger(args)) => {
             super::splice_ledger::execute_bootstrap_ledger(args)
         }
+        Some(SpliceAction::Scan(args)) => super::scan::execute_scan(args),
     }
 }
 

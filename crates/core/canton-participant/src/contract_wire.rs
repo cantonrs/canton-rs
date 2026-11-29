@@ -223,23 +223,26 @@ pub fn authentication_data_of(instance: &[u8]) -> Result<Vec<u8>, String> {
 /// Returns whether an encoded `Versioned(FatContractInstance)` carries a contract key (`Some(has_key)`),
 /// or `None` if `instance` does not decode as a `FatContractInstance`.
 pub fn instance_has_key(instance: &[u8]) -> Option<bool> {
-    let versioned = Versioned::decode(instance).ok()?;
-    let fat = FatContractInstance::decode(versioned.payload.as_slice()).ok()?;
+    let versioned = canton_proto::depth::decode::<Versioned>(instance).ok()?;
+    let fat =
+        canton_proto::depth::decode::<FatContractInstance>(versioned.payload.as_slice()).ok()?;
     Some(fat.contract_key_with_maintainers.is_some())
 }
 
 /// The package name of an encoded `Versioned(FatContractInstance)`, or `None` if it does not decode as one.
 pub fn instance_package_name(instance: &[u8]) -> Option<String> {
-    let versioned = Versioned::decode(instance).ok()?;
-    let fat = FatContractInstance::decode(versioned.payload.as_slice()).ok()?;
+    let versioned = canton_proto::depth::decode::<Versioned>(instance).ok()?;
+    let fat =
+        canton_proto::depth::decode::<FatContractInstance>(versioned.payload.as_slice()).ok()?;
     Some(fat.package_name)
 }
 
 /// The salt message and the creation time (microseconds) of a serialized contract instance.
 pub fn instance_facts(instance: &[u8]) -> Result<(Vec<u8>, i64), String> {
-    let versioned = Versioned::decode(instance).map_err(|e| e.to_string())?;
-    let fat =
-        FatContractInstance::decode(versioned.payload.as_slice()).map_err(|e| e.to_string())?;
+    let versioned =
+        canton_proto::depth::decode::<Versioned>(instance).map_err(|e| e.to_string())?;
+    let fat = canton_proto::depth::decode::<FatContractInstance>(versioned.payload.as_slice())
+        .map_err(|e| e.to_string())?;
     Ok((fat.authentication_data, fat.created_at))
 }
 

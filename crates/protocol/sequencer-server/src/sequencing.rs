@@ -21,13 +21,40 @@ use canton_participant::sequencing_wire as sw;
 use canton_participant::topology_wire as tw;
 use canton_proto::com::digitalasset::canton::crypto::v30::Signature;
 use canton_proto::com::digitalasset::canton::protocol::v30::{RecipientsTree, SignedContent};
-use prost::Message;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tonic::Status;
 
 pub use crate::submission::{may_change_ordering_topology, read_submission, submission_priority};
 pub use pruning::MediatorPruneRefused;
+
+/// Default periodic interval for in-memory `forget_acknowledged()` compaction when `RUST_SEQUENCER_COMPACT_SECONDS` is unset (`M-007`).
+pub const DEFAULT_IN_MEMORY_COMPACT_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+/// Default per-member ceiling on unacknowledged in-memory events before `SendAsync` applies `SEQUENCER_OVERLOADED` backpressure (`RT-001`).
+pub const DEFAULT_MAX_UNACKED_EVENTS_PER_MEMBER: usize = 4_096;
+
+/// Maximum concurrent active `Subscribe` streams allowed per authenticated member (`RT-002`).
+pub const MAX_SUBSCRIPTIONS_PER_MEMBER: usize = 16;
+
+/// Maximum events cloned per lock acquisition while draining a member's subscription backlog (`RT-002`).
+pub const MAX_SUB_BATCH: usize = 64;
+
+type SubscriptionSender = tokio::sync::mpsc::WeakSender<
+    Result<
+        canton_proto::com::digitalasset::canton::sequencer::api::v30::SubscriptionResponse,
+        Status,
+    >,
+>;
+
+fn default_max_unacked_events() -> usize {
+    std::env::var("RUST_SEQUENCER_MAX_UNACKED_EVENTS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_UNACKED_EVENTS_PER_MEMBER)
+}
 
 mod compaction;
 mod pruning;
@@ -100,6 +127,14 @@ struct Inner {
     quiesced: std::sync::atomic::AtomicBool,
     /// Number of active `SendAsync` calls currently inside `submit`.
     in_flight_submissions: std::sync::atomic::AtomicUsize,
+    /// Per-member ceiling on unacknowledged in-memory events (`RT-001`; `0` disables).
+    max_unacked_events_per_member: std::sync::atomic::AtomicUsize,
+    /// Active subscription handles tracked per member for concurrency limiting (`RT-002`).
+    active_subscriptions: Mutex<BTreeMap<String, Vec<(u64, SubscriptionSender)>>>,
+    /// Monotonic identifier for active subscriptions.
+    next_subscription_id: std::sync::atomic::AtomicU64,
+    /// Live count of spawned subscription tasks currently executing (`RT-002`).
+    active_subscription_tasks: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) struct SubmissionGuard(Arc<Inner>);
@@ -242,8 +277,84 @@ impl Sequencer {
                 mediator_clock: Default::default(),
                 quiesced: std::sync::atomic::AtomicBool::new(false),
                 in_flight_submissions: std::sync::atomic::AtomicUsize::new(0),
+                max_unacked_events_per_member: std::sync::atomic::AtomicUsize::new(
+                    default_max_unacked_events(),
+                ),
+                active_subscriptions: Default::default(),
+                next_subscription_id: std::sync::atomic::AtomicU64::new(1),
+                active_subscription_tasks: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
+    }
+
+    /// Configures the per-member unacknowledged in-memory event ceiling (`0` disables backpressure).
+    pub fn set_max_unacked_events_per_member(&self, limit: usize) {
+        self.inner
+            .max_unacked_events_per_member
+            .store(limit, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Current per-member unacknowledged in-memory event ceiling (`RT-001`).
+    pub fn max_unacked_events_per_member(&self) -> usize {
+        self.inner
+            .max_unacked_events_per_member
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Number of events currently buffered in memory for `member`.
+    pub fn member_event_count(&self, member: &str) -> usize {
+        self.inner
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(member)
+            .map_or(0, Vec::len)
+    }
+
+    /// Allocated capacity of the in-memory `Vec<StoredEvent>` buffer for `member`.
+    pub fn member_event_capacity(&self, member: &str) -> usize {
+        self.inner
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(member)
+            .map_or(0, Vec::capacity)
+    }
+
+    /// Total number of events currently buffered in memory across all members.
+    pub fn total_in_memory_events(&self) -> usize {
+        self.inner
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
+
+    /// Number of currently open subscriptions tracked for `member` (pruning already-closed receivers).
+    pub fn active_subscription_count(&self, member: &str) -> usize {
+        let mut active = self
+            .inner
+            .active_subscriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entries) = active.get_mut(member) else {
+            return 0;
+        };
+        entries.retain(|(_, w)| w.upgrade().is_some_and(|tx| !tx.is_closed()));
+        let len = entries.len();
+        if len == 0 {
+            active.remove(member);
+        }
+        len
+    }
+
+    /// Total number of live spawned subscription tasks currently executing across all members (`RT-002`).
+    pub fn active_subscription_tasks(&self) -> usize {
+        self.inner
+            .active_subscription_tasks
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn set_quiesced(&self, quiesced: bool) {
@@ -264,8 +375,18 @@ impl Sequencer {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Sticky journal storage fault message, if durable persistence has failed closed (`RT-035`).
+    pub fn journal_fault(&self) -> Option<String> {
+        self.inner.journal.get().and_then(|j| j.fault())
+    }
+
     pub(crate) fn try_enter_submission(&self) -> Result<SubmissionGuard, Status> {
         use std::sync::atomic::Ordering;
+        if let Some(fault) = self.journal_fault() {
+            return Err(Status::unavailable(format!(
+                "sequencer journal unavailable (fail-closed): {fault}"
+            )));
+        }
         if self.inner.quiesced.load(Ordering::SeqCst) {
             return Err(Status::unavailable("sequencer quiesced for snapshot"));
         }
@@ -542,11 +663,14 @@ impl Sequencer {
     /// a member that reads from the official sequencers and from this one acknowledges at both, and the ordered one is the same acknowledgement.
     pub fn apply_ordered_acknowledgement(&self, signed_request: &[u8]) {
         let member = tw::unversioned(signed_request)
-            .and_then(|(data, _)| SignedContent::decode(data.as_slice()).ok())
+            .and_then(|(data, _)| canton_proto::depth::decode::<SignedContent>(data.as_slice()).ok())
             .and_then(|signed| signed.content)
             .and_then(|content| tw::unversioned(&content))
             .and_then(|(bytes, _)| {
-                canton_proto::com::digitalasset::canton::sequencer::api::v30::AcknowledgeRequest::decode(bytes.as_slice()).ok()
+                canton_proto::depth::decode::<
+                    canton_proto::com::digitalasset::canton::sequencer::api::v30::AcknowledgeRequest,
+                >(bytes.as_slice())
+                .ok()
             })
             .map(|request| request.member);
         let Some(member) = member else {
@@ -897,7 +1021,9 @@ impl Sequencer {
             .collect();
         if !due.is_empty() {
             if let Some(journal) = self.inner.journal.get() {
-                journal.write(&format!("X {now}"));
+                if let Err(err) = journal.write(&format!("X {now}")) {
+                    crate::diag::diag_eprintln!("JOURNAL write failed for mediator expiry: {err}");
+                }
             }
         }
         for outgoing in due {
@@ -930,7 +1056,13 @@ impl Sequencer {
     /// the journal has the events in the order they were ordered.
     fn push_event(&self, member: &str, log: &mut Vec<StoredEvent>, event: StoredEvent) {
         if let Some(journal) = self.inner.journal.get() {
-            journal.write(&crate::persistence::event_line(member, &event));
+            if let Err(err) = journal.write(&crate::persistence::event_line(member, &event)) {
+                crate::diag::diag_eprintln!(
+                    "JOURNAL write failed for event of {member} at {}: {err}",
+                    event.timestamp
+                );
+                return;
+            }
         }
         log.push(event);
     }

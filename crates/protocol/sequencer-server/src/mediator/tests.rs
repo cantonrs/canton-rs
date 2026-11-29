@@ -983,3 +983,212 @@ fn r1_abstain_tipping_rejection_preserves_prior_local_reject_reason() {
         Some("prior-reason")
     );
 }
+
+#[test]
+fn rt030_mediator_finalized_auto_prunes_sliding_window_and_cap() {
+    let (mediator, _, _) = mediator_with_pending_request();
+    // Simulate 5,000 finalized timestamps without calling manual `prune_finalized`.
+    {
+        let mut state = mediator.state.lock().unwrap();
+        state.pending.clear();
+        state.clean = Some(10_000_000);
+        for i in 1..=5_000i64 {
+            Mediator::record_finalized(&mut state, i * 1_000);
+        }
+    }
+    assert!(
+        mediator.finalized_count() <= DEFAULT_MAX_FINALIZED_RESPONSES,
+        "finalized count {} must stay <= cap {}",
+        mediator.finalized_count(),
+        DEFAULT_MAX_FINALIZED_RESPONSES
+    );
+    // Advance clean time past retention window (5 min) and add 3 recent timestamps inside window.
+    let now = 500_000_000i64;
+    let recent = [now - 10_000, now - 5_000, now - 1_000];
+    {
+        let mut state = mediator.state.lock().unwrap();
+        state.clean = Some(now);
+        for ts in recent {
+            Mediator::record_finalized(&mut state, ts);
+        }
+    }
+    assert_eq!(
+        mediator.finalized_requests(),
+        recent.to_vec(),
+        "stale timestamps outside retention window must auto-prune while active-window entries survive"
+    );
+}
+
+#[test]
+fn rt025_mediator_handle_with_intake_false_drains_pending_without_new_intake() {
+    use canton_participant::confirmation_wire as cw;
+    use canton_participant::confirmation_wire::Outcome;
+    let h = hosting(&[("alice", 1, &["a::1220aa"])]);
+    let (m, keys) = custom_pending_mediator(&[("alice", 1)], 1, h, vec!["PAR::a::1220aa"]);
+    assert_eq!(m.pending_count(), 1);
+    let root_hash = m
+        .state
+        .lock()
+        .unwrap()
+        .pending
+        .get(&1_000)
+        .unwrap()
+        .root_hash
+        .clone();
+    // With accept_new_requests = false, an incoming response still drains the pending quorum to 0.
+    let (content, sigs) = cw::confirmation_responses(
+        1_000,
+        &root_hash,
+        &m.physical_synchronizer_id,
+        "PAR::a::1220aa",
+        &[cw::ViewResponse {
+            view_position: &[vec![]],
+            outcome: Outcome::Approve,
+            confirming_parties: &["alice".to_string()],
+        }],
+        &keys["PAR::a::1220aa"],
+    );
+    let out = m.handle_with_intake(
+        2_000,
+        "PAR::a::1220aa",
+        &[(vec![vec![cw::mediator_group(0)]], content, sigs)],
+        false,
+    );
+    assert_eq!(out.len(), 1);
+    assert!(out[0].approved);
+    assert_eq!(m.pending_count(), 0);
+}
+
+#[test]
+fn rt031_mediator_handle_rejects_start_group_bomb_without_stack_overflow() {
+    use canton_participant::confirmation_wire as cw;
+    let mut bomb = Vec::with_capacity(40_000);
+    let start_tag = (999u64 << 3) | 3;
+    let end_tag = (999u64 << 3) | 4;
+    for _ in 0..10_000 {
+        prost::encoding::encode_varint(start_tag, &mut bomb);
+    }
+    for _ in 0..10_000 {
+        prost::encoding::encode_varint(end_tag, &mut bomb);
+    }
+    let wrapped = tw::versioned(bomb, ENVELOPE_CONTENT_VERSION);
+    let (mediator, _, _) = mediator_with_pending_request();
+    let group = cw::mediator_group(0);
+    // Feed the 10k-deep StartGroup bomb as an envelope addressed to the mediator group alone
+    // (exercises both InformeeMessage/EnvelopeContent and ConfirmationResponses decode paths)
+    // and as a root-hash envelope candidate.
+    let out = mediator.handle(
+        2_000,
+        "PAR::a::1220aa",
+        &[
+            (vec![vec![group.clone()]], wrapped.clone(), Vec::new()),
+            (
+                vec![vec![group, "PAR::a::1220aa".to_string()]],
+                wrapped,
+                Vec::new(),
+            ),
+        ],
+    );
+    assert!(
+        out.is_empty(),
+        "10k-deep StartGroup bomb must be dropped cleanly without verdict or stack overflow"
+    );
+    assert_eq!(
+        mediator.pending_count(),
+        1,
+        "existing pending request must remain intact"
+    );
+}
+
+#[test]
+fn rt034_mediator_register_handles_u32_max_quorum_weights_without_overflow_or_wrap() {
+    let a = tw::Ed25519Key::from_seed([31; 32]);
+    let b = tw::Ed25519Key::from_seed([32; 32]);
+    let raw =
+        |k: &tw::Ed25519Key| canton_algo::member_signature::own_ed25519_key(&k.spki_der).unwrap();
+    let keys = KeysOnly(BTreeMap::from([
+        ("PAR::a::1220aa".to_string(), raw(&a)),
+        ("PAR::b::1220bb".to_string(), raw(&b)),
+    ]));
+    let mediator = Mediator::with_view(
+        0,
+        "sync::1220ff::37-0".into(),
+        Arc::new(tw::Ed25519Key::from_seed([33; 32])),
+        Arc::new(keys),
+    );
+    let root_hash = vec![0x12, 0x20, 1, 2, 3, 4];
+    let sig = a.sign_bytes(&root_hash);
+
+    // Two authorized confirmers each carrying u32::MAX with threshold = u32::MAX:
+    // unchecked u32 `.sum()` panics in debug and wraps to u32::MAX - 1 (< threshold) in release.
+    let saturating_req = Request {
+        root_hash: root_hash.clone(),
+        signature: Some(sig.clone()),
+        informees: BTreeSet::from(["a::1220aa".to_string(), "b::1220bb".to_string()]),
+        views: vec![ViewState {
+            position: vec![vec![]],
+            quorums: vec![QuorumState::new(
+                [
+                    ("a::1220aa".to_string(), u32::MAX),
+                    ("b::1220bb".to_string(), u32::MAX),
+                ],
+                u32::MAX,
+            )],
+            consortium_voting: BTreeMap::new(),
+            rejections: Vec::new(),
+        }],
+    };
+    let out = mediator.register(
+        5_000,
+        "PAR::a::1220aa",
+        (ViewType::Transaction, Ok(saturating_req)),
+        &[
+            ("PAR::a::1220aa".to_string(), root_hash.clone()),
+            ("PAR::b::1220bb".to_string(), root_hash.clone()),
+        ],
+        false,
+    );
+    assert!(
+        out.is_empty(),
+        "u32::MAX + u32::MAX must saturate >= u32::MAX and register cleanly, got {:?}",
+        out.len()
+    );
+    assert_eq!(mediator.pending_count(), 1);
+
+    // Negative control: authorized weight (u32::MAX - 1) strictly below threshold (u32::MAX)
+    // must still be rejected as MEDIATOR_SAYS_MALFORMED.
+    let unreachable_req = Request {
+        root_hash: root_hash.clone(),
+        signature: Some(sig),
+        informees: BTreeSet::from(["a::1220aa".to_string()]),
+        views: vec![ViewState {
+            position: vec![vec![]],
+            quorums: vec![QuorumState::new(
+                [("a::1220aa".to_string(), u32::MAX - 1)],
+                u32::MAX,
+            )],
+            consortium_voting: BTreeMap::new(),
+            rejections: Vec::new(),
+        }],
+    };
+    let out = mediator.register(
+        6_000,
+        "PAR::a::1220aa",
+        (ViewType::Transaction, Ok(unreachable_req)),
+        &[("PAR::a::1220aa".to_string(), root_hash)],
+        false,
+    );
+    assert_eq!(out.len(), 1);
+    let (verdict, _) = decode_verdict(&out[0].content).expect("verdict");
+    assert!(matches!(
+        verdict.kind,
+        VerdictKind::MediatorReject { malformed: true }
+    ));
+    assert!(
+        verdict
+            .reason
+            .contains("insufficient authorized confirming parties"),
+        "unexpected reason: {}",
+        verdict.reason
+    );
+}

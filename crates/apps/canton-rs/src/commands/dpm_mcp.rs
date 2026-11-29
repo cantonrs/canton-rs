@@ -18,7 +18,7 @@ use super::dpm_vision::{
 };
 
 /// Largest JSON-RPC request line the server reads.
-const MAX_REQUEST_LINE_BYTES: u64 = 1 << 20;
+pub(crate) const MAX_REQUEST_LINE_BYTES: u64 = 1 << 20;
 
 #[derive(Args, Debug)]
 pub struct McpDarArgs {
