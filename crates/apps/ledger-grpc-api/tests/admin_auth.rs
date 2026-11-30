@@ -26,6 +26,8 @@ const REPAIR: &str = "com.digitalasset.canton.admin.participant.v30.ParticipantR
 const TOPOLOGY_READ: &str = "com.digitalasset.canton.topology.admin.v30.TopologyManagerReadService";
 const PRUNING: &str = "com.digitalasset.canton.admin.participant.v30.PruningService";
 const PING: &str = "com.digitalasset.canton.admin.participant.v30.PingService";
+const VAULT: &str = "com.digitalasset.canton.crypto.admin.v30.VaultService";
+const TRAFFIC_CONTROL: &str = "com.digitalasset.canton.admin.participant.v30.TrafficControlService";
 
 fn token(sub: &str) -> String {
     let now = std::time::SystemTime::now()
@@ -385,4 +387,147 @@ fn the_admin_api_port_authenticates_as_its_auth_services_say() {
             s.abort();
         }
     });
+}
+
+/// Negative-control auth tests for `VaultService` (`ListMyKeys`, `GenerateSigningKey`) and
+/// `TrafficControlService` (`TrafficControlState`) (`RT-058` / `ADV-10`):
+/// - Unauthenticated -> `UNAUTHENTICATED`
+/// - Non-admin JWT -> `PERMISSION_DENIED` (Ledger API listener) / `UNAUTHENTICATED` (Admin API non-privileged service)
+/// - Admin JWT -> allowed (reaches handler; `OK` for Vault, non-auth status for TrafficControl)
+#[test]
+fn vault_and_traffic_control_enforce_admin_auth() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let service = authenticated_service();
+        let ledger_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ledger_addr = ledger_listener.local_addr().unwrap();
+        let ledger_server = tokio::spawn(async move {
+            let _ = serve_listener(service, ledger_listener).await;
+        });
+        let client = Client::connect(ledger_addr).await;
+
+        let calls = [
+            ("VaultService/ListMyKeys", VAULT, "ListMyKeys", json!({})),
+            (
+                "VaultService/GenerateSigningKey",
+                VAULT,
+                "GenerateSigningKey",
+                json!({
+                    "keySpec": "SIGNING_KEY_SPEC_EC_CURVE25519",
+                    "name": "camp012-auth-check",
+                    "usageV30": ["SIGNING_KEY_USAGE_PROTOCOL"]
+                }),
+            ),
+            (
+                "TrafficControlService/TrafficControlState",
+                TRAFFIC_CONTROL,
+                "TrafficControlState",
+                json!({ "synchronizerId": "sync::1220deadbeef" }),
+            ),
+        ];
+
+        for (label, svc, method, body) in &calls {
+            assert_eq!(
+                client.unary(svc, method, body.clone(), None).await,
+                Code::Unauthenticated,
+                "{label} without token must return UNAUTHENTICATED"
+            );
+            assert_eq!(
+                client
+                    .unary(svc, method, body.clone(), Some("malformed-jwt"))
+                    .await,
+                Code::Unauthenticated,
+                "{label} with malformed token must return UNAUTHENTICATED"
+            );
+            assert_eq!(
+                client
+                    .unary(svc, method, body.clone(), Some(&token("nobody")))
+                    .await,
+                Code::PermissionDenied,
+                "{label} with non-admin JWT must return PERMISSION_DENIED"
+            );
+            let admin_code = client
+                .unary(svc, method, body.clone(), Some(&token("participant_admin")))
+                .await;
+            assert!(
+                admin_code != Code::Unauthenticated && admin_code != Code::PermissionDenied,
+                "{label} with admin JWT must pass auth (got {admin_code:?})"
+            );
+            if *svc == VAULT {
+                assert_eq!(admin_code, Code::Ok, "{label} with admin JWT must succeed");
+            }
+        }
+        ledger_server.abort();
+
+        // Also verify Admin API listener with explicit `AdminApiAuth` configured.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let privileged = signed(
+            "adminsecret",
+            json!({ "sub": "operator", "aud": "https://admin.example", "exp": now + 120 }),
+        );
+        let non_privileged = signed(
+            "usersecret",
+            json!({ "sub": "nobody", "scope": "daml_ledger_api", "exp": now + 120 }),
+        );
+        let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin_addr = admin_listener.local_addr().unwrap();
+        let admin_server = tokio::spawn(serve_admin_listener_with(
+            Arc::new(ExecutionService::new()),
+            admin_listener,
+            Some(admin_api_auth(true)),
+        ));
+        let admin_client = Client::connect(admin_addr).await;
+
+        for (label, svc, method, body) in &calls {
+            assert_eq!(
+                admin_client.unary(svc, method, body.clone(), None).await,
+                Code::Unauthenticated,
+                "admin port {label} without token must return UNAUTHENTICATED"
+            );
+            assert_eq!(
+                admin_client
+                    .unary(svc, method, body.clone(), Some(&non_privileged))
+                    .await,
+                Code::Unauthenticated,
+                "admin port {label} with non-privileged user JWT must return UNAUTHENTICATED"
+            );
+            let priv_code = admin_client
+                .unary(svc, method, body.clone(), Some(&privileged))
+                .await;
+            assert!(
+                priv_code != Code::Unauthenticated && priv_code != Code::PermissionDenied,
+                "admin port {label} with privileged admin JWT must pass auth (got {priv_code:?})"
+            );
+            let fixed_code = admin_client
+                .unary(svc, method, body.clone(), Some("fixed-token"))
+                .await;
+            assert!(
+                fixed_code != Code::Unauthenticated && fixed_code != Code::PermissionDenied,
+                "admin port {label} with fixed admin token must pass auth (got {fixed_code:?})"
+            );
+        }
+        admin_server.abort();
+    });
+}
+
+#[test]
+fn serve_admin_in_background_fails_closed_on_non_loopback_without_auth() {
+    let sink = ledger_json_api::cli::BannerSink(Arc::new(|_| {}));
+    for host in ["0.0.0.0", "::", "192.0.2.10", "admin.example.com"] {
+        let err = ledger_grpc_api::cli::serve_admin_in_background(
+            Arc::new(ExecutionService::new()),
+            host,
+            0,
+            None,
+            sink.clone(),
+        )
+        .expect_err("non-loopback Admin API without auth must fail closed");
+        assert!(
+            err.contains("refusing to expose unauthenticated Admin API"),
+            "unexpected error for host {host}: {err}"
+        );
+    }
 }

@@ -628,29 +628,40 @@ pub fn allocate_external_party(service: &ExecutionService, req: &HttpRequest) ->
     HttpResponse::json(200, &json!({ "partyId": party_id }))
 }
 
+pub(super) enum HashingSchemeError {
+    Missing,
+    Invalid(String),
+}
+
 pub(super) fn parse_hashing_scheme(
     v: Option<&Json>,
     default_v2: bool,
-) -> Result<HashingSchemeVersion, String> {
+) -> Result<HashingSchemeVersion, HashingSchemeError> {
     let Some(val) = v.filter(|x| !x.is_null()) else {
         return if default_v2 {
             Ok(HashingSchemeVersion::V2)
         } else {
-            Err("missing hashingSchemeVersion".into())
+            Err(HashingSchemeError::Missing)
         };
     };
     if let Some(s) = val.as_str() {
         return match s {
             "HASHING_SCHEME_VERSION_UNSPECIFIED" | "" if default_v2 => Ok(HashingSchemeVersion::V2),
+            "HASHING_SCHEME_VERSION_UNSPECIFIED" | "" => Err(HashingSchemeError::Missing),
             "HASHING_SCHEME_VERSION_V2" | "V2" => Ok(HashingSchemeVersion::V2),
             "HASHING_SCHEME_VERSION_V3" | "V3" => Ok(HashingSchemeVersion::V3),
-            other => Err(format!("unsupported hashingSchemeVersion '{other}'")),
+            other => Err(HashingSchemeError::Invalid(format!(
+                "unsupported hashing_scheme_version '{other}'"
+            ))),
         };
     }
     match val.as_i64() {
         Some(0) if default_v2 => Ok(HashingSchemeVersion::V2),
+        Some(0) => Err(HashingSchemeError::Missing),
         Some(2) => Ok(HashingSchemeVersion::V2),
         Some(3) => Ok(HashingSchemeVersion::V3),
-        other => Err(format!("unsupported hashingSchemeVersion '{other:?}'")),
+        other => Err(HashingSchemeError::Invalid(format!(
+            "unsupported hashing_scheme_version '{other:?}'"
+        ))),
     }
 }

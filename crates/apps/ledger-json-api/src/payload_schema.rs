@@ -85,8 +85,13 @@ impl PayloadSchema {
     }
 
     pub fn from_json(&self, json: &Json) -> Result<Value, CodecError> {
+        let normalized = self
+            .typed
+            .as_ref()
+            .map(|(pkg, ty)| normalize_numeric_json(&Types::new(&pkg.world), ty, json));
+        let input = normalized.as_ref().unwrap_or(json);
         if let Some(surface) = &self.surface {
-            match surface.from_json(json) {
+            match surface.from_json(input) {
                 Err(CodecError::UnsupportedType { .. }) if self.typed.is_some() => {}
                 other => return other,
             }
@@ -95,7 +100,9 @@ impl PayloadSchema {
             .typed
             .as_ref()
             .ok_or_else(|| CodecError::Typed("no type information for the record".to_string()))?;
-        Types::new(&pkg.world).decode(ty, json).map_err(typed_error)
+        Types::new(&pkg.world)
+            .decode(ty, input)
+            .map_err(typed_error)
     }
 
     pub fn to_json(&self, value: &Value) -> Result<Json, CodecError> {
@@ -140,5 +147,92 @@ impl PayloadSchema {
     fn typed_json(&self, value: &Value) -> Option<Json> {
         let (pkg, ty) = self.typed.as_ref()?;
         Types::new(&pkg.world).encode_ledger_api(ty, value).ok()
+    }
+}
+
+/// Returns `true` for a plain base-10 decimal string (`-?digits(.digits)?`, no exponent/sign `+`).
+fn is_plain_decimal_str(s: &str) -> bool {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    if body.is_empty() {
+        return false;
+    }
+    match body.split_once('.') {
+        Some((int_part, frac_part)) => {
+            !int_part.is_empty()
+                && !frac_part.is_empty()
+                && int_part.bytes().all(|b| b.is_ascii_digit())
+                && frac_part.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => body.bytes().all(|b| b.is_ascii_digit()),
+    }
+}
+
+/// Converts JSON numbers (`42` and `42.25`) at `LfType::Numeric` positions into exact decimal
+/// strings using `serde_json::Number::to_string()` (zero `f32`/`f64`) so integers and decimals
+/// decode consistently while still rejecting invalid forms (`1e2`, `NaN`, >10dp overflow).
+fn normalize_numeric_json(types: &Types<'_>, ty: &LfType, val: &Json) -> Json {
+    match (ty, val) {
+        (LfType::Numeric(_), Json::Number(n)) => {
+            let s = n.to_string();
+            if is_plain_decimal_str(&s) {
+                Json::String(s)
+            } else {
+                val.clone()
+            }
+        }
+        (LfType::Optional(inner), Json::Null) => {
+            let _ = inner;
+            Json::Null
+        }
+        (LfType::Optional(inner), other) => normalize_numeric_json(types, inner, other),
+        (LfType::List(inner), Json::Array(items)) => Json::Array(
+            items
+                .iter()
+                .map(|x| normalize_numeric_json(types, inner, x))
+                .collect(),
+        ),
+        (LfType::TextMap(inner), Json::Object(map)) => Json::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), normalize_numeric_json(types, inner, v)))
+                .collect(),
+        ),
+        (LfType::GenMap(kty, vty), Json::Array(pairs)) => Json::Array(
+            pairs
+                .iter()
+                .map(|pair| match pair.as_array() {
+                    Some(arr) if arr.len() == 2 => Json::Array(vec![
+                        normalize_numeric_json(types, kty, &arr[0]),
+                        normalize_numeric_json(types, vty, &arr[1]),
+                    ]),
+                    _ => pair.clone(),
+                })
+                .collect(),
+        ),
+        (LfType::Con { .. }, Json::Object(map)) => {
+            if let Ok(fields) = types.record_fields(ty) {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    if let Some((_, fty)) = fields.iter().find(|(name, _)| name == k) {
+                        out.insert(k.clone(), normalize_numeric_json(types, fty, v));
+                    } else {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+                return Json::Object(out);
+            }
+            if let Ok(cons) = types.constructors(ty) {
+                if let (Some(tag), Some(v)) =
+                    (map.get("tag").and_then(Json::as_str), map.get("value"))
+                {
+                    if let Some((_, cty)) = cons.iter().find(|(name, _)| name == tag) {
+                        let mut out = map.clone();
+                        out.insert("value".into(), normalize_numeric_json(types, cty, v));
+                        return Json::Object(out);
+                    }
+                }
+            }
+            val.clone()
+        }
+        _ => val.clone(),
     }
 }

@@ -281,6 +281,53 @@ pub(super) fn exercised_event(
             template_value(&TemplateId::new(pkg, mod_n, ent_n))
         }
     });
+    let (choice_arg_json, exercise_res_json) = if let Some(verbose) = proto_values() {
+        let local_tpl = format!(
+            "{}:{}",
+            c.template_id.module_name, c.template_id.entity_name
+        );
+        let typed_pair = service
+            .with_world(&c.package_id, |w| {
+                let types = lf_eval::typed_json::Types::new(w);
+                let ct = if let Some(iface_raw) = x.interface_id.as_deref() {
+                    let mut parts = iface_raw.splitn(3, ':');
+                    let (ipkg, imod, ient) = (
+                        parts.next().unwrap_or(""),
+                        parts.next().unwrap_or(""),
+                        parts.next().unwrap_or(""),
+                    );
+                    if !ipkg.is_empty() && !imod.is_empty() && !ient.is_empty() {
+                        types
+                            .interface_choice(ipkg, &format!("{imod}:{ient}"), &x.choice)
+                            .ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    types.choice(&c.package_id, &local_tpl, &x.choice).ok()
+                }?;
+                let arg = x.argument_value.as_ref().map(|v| {
+                    super::proto_values::value_proto_typed(&types, &ct.argument, v, verbose)
+                });
+                let res = x.result_value.as_ref().map(|v| {
+                    super::proto_values::value_proto_typed(&types, &ct.result, v, verbose)
+                });
+                Some((arg, res))
+            })
+            .flatten();
+        let arg = typed_pair
+            .as_ref()
+            .and_then(|(a, _)| a.clone())
+            .or_else(|| x.argument_value.as_ref().map(|v| value_proto(v, verbose)))
+            .unwrap_or_else(|| x.argument.clone());
+        let res = typed_pair
+            .and_then(|(_, r)| r)
+            .or_else(|| x.result_value.as_ref().map(|v| value_proto(v, verbose)))
+            .unwrap_or_else(|| x.result.clone());
+        (arg, res)
+    } else {
+        (x.argument.clone(), x.result.clone())
+    };
     json!({
         "offset": offset,
         "nodeId": e.node,
@@ -288,18 +335,12 @@ pub(super) fn exercised_event(
         "templateId": template_value(&c.template_id),
         "interfaceId": iface_json,
         "choice": x.choice,
-        "choiceArgument": match (proto_values(), &x.argument_value) {
-            (Some(verbose), Some(v)) => value_proto(v, verbose),
-            _ => x.argument.clone(),
-        },
+        "choiceArgument": choice_arg_json,
         "actingParties": x.acting,
         "consuming": x.consuming,
         "witnessParties": witness,
         "lastDescendantNodeId": x.last_descendant,
-        "exerciseResult": match (proto_values(), &x.result_value) {
-            (Some(verbose), Some(v)) => value_proto(v, verbose),
-            _ => x.result.clone(),
-        },
+        "exerciseResult": exercise_res_json,
         "packageName": service.v2_package_name(&c.template_id.package_id).unwrap_or_default(),
         "implementedInterfaces": if x.consuming {
             implemented_interfaces_for_event(service, c)

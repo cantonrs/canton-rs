@@ -20,8 +20,8 @@ mod execute;
 mod proto_values;
 
 pub(crate) use acs::{
-    acs_entries_filtered, all_update_parties, expand_event_format_filters, transaction_format,
-    transaction_tree_json,
+    acs_entries_filtered, all_update_parties, expand_event_format_filters, parse_filter_id,
+    transaction_format, transaction_tree_json,
 };
 pub use acs::{active_contracts, submit_tree};
 pub use blobs::value_json;
@@ -29,8 +29,8 @@ pub(crate) use blobs::{blob_for, created_event, enter_want_blob, enter_want_blob
 #[cfg(feature = "protocol")]
 pub(crate) use errors::shorten_id;
 pub(crate) use errors::{
-    bad_body, canton_error, map_error, now_rfc3339, refusal_status_details, rfc3339_from_micros,
-    update_id, Kind,
+    bad_body, canton_error, ctx_error, map_error, now_rfc3339, refusal_status_details,
+    rfc3339_from_micros, update_id, Kind,
 };
 #[cfg(feature = "protocol")]
 pub(crate) use events::OfficialMeta;

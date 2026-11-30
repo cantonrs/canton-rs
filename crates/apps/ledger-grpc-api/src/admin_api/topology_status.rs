@@ -8,6 +8,9 @@ use canton_proto::com::digitalasset::canton::admin::participant::v30 as p30;
 use canton_proto::com::digitalasset::canton::crypto::v30 as c30;
 use canton_proto::com::digitalasset::canton::protocol::v30 as proto30;
 use canton_proto::com::digitalasset::canton::topology::admin::v30 as t30;
+use canton_proto::com::digitalasset::canton::version::v1::{
+    untyped_versioned_message::Wrapper as VersionedWrapper, UntypedVersionedMessage,
+};
 use ledger_json_api::{
     admin_state::{
         add_topology_txs_in_store, authorize_party_to_participant_spec, authorize_vetted_packages,
@@ -21,7 +24,7 @@ use prost::Message as _;
 use prost_reflect::{DynamicMessage, MethodDescriptor};
 use tonic::Status;
 
-use super::{decode_typed, encode_typed, map_admin_err};
+use super::{boot_proto_timestamp, decode_typed, encode_typed, map_admin_err};
 
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
@@ -170,6 +173,27 @@ pub fn handle_identity_method(
     )
 }
 
+/// Protocol versions advertised by `ParticipantStatusService/ParticipantStatus`.
+///
+/// [CANTON-NOTE: SEMANTICS] `ReleaseVersionToProtocolVersions.scala:49` (`ReleaseVersions.v3_7_0 -> List(v36, v37)`)
+/// and `ParticipantNode.scala:1443-1466`: Canton 3.7.x (including DevNet 3.7.4 / Splice 0.10.3) supports both PV 36
+/// and PV 37 in ascending order.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[i32] = &[36, 37];
+
+/// Ensures a synchronizer ID carries the Canton 3.7.2 physical suffix (`<alias>::<fp>::<pv>-<serial>`).
+///
+/// [CANTON-NOTE: SEMANTICS] Canton 3.7.2 Console `PhysicalSynchronizerId.fromString` parses
+/// `ParticipantStatusResponse.connected_synchronizers[].physical_synchronizer_id` and rejects
+/// 2-segment logical IDs (`alias::fingerprint`). Preserve already-physical IDs verbatim;
+/// append `::34-0` to 2-segment logical IDs.
+fn ensure_physical_synchronizer_id(id: &str) -> String {
+    if id.split("::").count() >= 3 {
+        id.to_string()
+    } else {
+        format!("{id}::34-0")
+    }
+}
+
 /// Handles `ParticipantStatusService/ParticipantStatus`.
 pub fn handle_participant_status_method(
     ledger: &ExecutionService,
@@ -191,12 +215,13 @@ pub fn handle_participant_status_method(
             .connected_synchronizers()
             .into_iter()
             .filter(|(_, sid)| {
+                let physical = ensure_physical_synchronizer_id(sid);
                 sync_filter
                     .as_deref()
-                    .is_none_or(|f| sid == f || sid.starts_with(f))
+                    .is_none_or(|f| sid == f || sid.starts_with(f) || physical == f)
             })
             .map(|(_, id)| p30::ConnectedSynchronizer {
-                physical_synchronizer_id: id,
+                physical_synchronizer_id: ensure_physical_synchronizer_id(&id),
                 health: p30::connected_synchronizer::Health::Healthy as i32,
             })
             .collect();
@@ -207,7 +232,7 @@ pub fn handle_participant_status_method(
                     common_status: Some(status),
                     connected_synchronizers: synchronizers,
                     active: true,
-                    supported_protocol_versions: vec![37],
+                    supported_protocol_versions: SUPPORTED_PROTOCOL_VERSIONS.to_vec(),
                 },
             )),
         };
@@ -281,14 +306,15 @@ fn store_id_to_label(store: Option<&t30::StoreId>) -> String {
 }
 
 fn base_result(serial: i32, signed_by: &str) -> t30::BaseResult {
+    let ts = boot_proto_timestamp();
     t30::BaseResult {
         store: Some(t30::StoreId {
             store: Some(t30::store_id::Store::Authorized(
                 t30::store_id::Authorized {},
             )),
         }),
-        sequenced: None,
-        valid_from: None,
+        sequenced: Some(ts),
+        valid_from: Some(ts),
         valid_until: None,
         operation: proto30::enums::TopologyChangeOp::AddReplace as i32,
         transaction_hash: Vec::new(),
@@ -301,6 +327,108 @@ fn base_result(serial: i32, signed_by: &str) -> t30::BaseResult {
     }
 }
 
+/// Wraps protobuf payload bytes in `UntypedVersionedMessage { version, wrapper: Data(data) }`.
+fn wrap_versioned_v30(data: Vec<u8>) -> Vec<u8> {
+    UntypedVersionedMessage {
+        wrapper: Some(VersionedWrapper::Data(data)),
+        version: 30,
+    }
+    .encode_to_vec()
+}
+
+/// Unwraps `UntypedVersionedMessage` when `version > 0`, returning inner data bytes.
+fn unwrap_versioned(bytes: &[u8]) -> Option<Vec<u8>> {
+    let m: UntypedVersionedMessage = canton_proto::depth::decode(bytes).ok()?;
+    if m.version <= 0 {
+        return None;
+    }
+    match m.wrapper? {
+        VersionedWrapper::Data(d) => Some(d),
+    }
+}
+
+fn placeholder_signature(signed_by: &str) -> c30::Signature {
+    c30::Signature {
+        format: c30::SignatureFormat::Concat as i32,
+        signature: vec![0u8; 64],
+        signed_by: signed_by.to_string(),
+        signing_algorithm_spec: c30::SigningAlgorithmSpec::Ed25519 as i32,
+        signature_delegation: None,
+    }
+}
+
+/// Encodes a v30 `TopologyTransaction` into Canton 3.7.2 wire framing:
+/// `UntypedVersionedMessage(v30, SignedTopologyTransaction { transaction: UntypedVersionedMessage(v30, tx), signatures })`.
+///
+/// [CANTON-NOTE: SEMANTICS] Canton 3.7.2 `SignedTopologyTransaction.fromByteString` requires
+/// double `UntypedVersionedMessage` framing (outer `SignedTopologyTransaction` v30, inner
+/// `TopologyTransaction` v30) and at least one signature (`signatures` or `multi_transaction_signatures`).
+fn encode_versioned_signed_tx(tx: &proto30::TopologyTransaction, signed_by: &str) -> Vec<u8> {
+    let signed = proto30::SignedTopologyTransaction {
+        transaction: wrap_versioned_v30(tx.encode_to_vec()),
+        signatures: vec![placeholder_signature(signed_by)],
+        proposal: false,
+        multi_transaction_signatures: Vec::new(),
+    };
+    wrap_versioned_v30(signed.encode_to_vec())
+}
+
+/// Ensures raw topology transaction bytes carry Canton 3.7.2 v30 `UntypedVersionedMessage` framing.
+fn ensure_versioned_signed_tx(raw: &[u8], fallback_fp: &str) -> Vec<u8> {
+    if unwrap_versioned(raw).is_some() {
+        return raw.to_vec();
+    }
+    if let Ok(mut signed) = canton_proto::depth::decode::<proto30::SignedTopologyTransaction>(raw) {
+        if unwrap_versioned(signed.transaction.as_slice()).is_none() {
+            signed.transaction = wrap_versioned_v30(signed.transaction);
+        }
+        if signed.signatures.is_empty()
+            && signed.multi_transaction_signatures.is_empty()
+            && !fallback_fp.is_empty()
+        {
+            signed.signatures.push(placeholder_signature(fallback_fp));
+        }
+        return wrap_versioned_v30(signed.encode_to_vec());
+    }
+    raw.to_vec()
+}
+
+fn decode_topology_tx_from_raw(raw: &[u8]) -> Option<proto30::TopologyTransaction> {
+    let signed_bytes = unwrap_versioned(raw);
+    let signed_slice = signed_bytes.as_deref().unwrap_or(raw);
+    let signed: proto30::SignedTopologyTransaction =
+        canton_proto::depth::decode(signed_slice).ok()?;
+    let tx_bytes = unwrap_versioned(signed.transaction.as_slice());
+    let tx_slice = tx_bytes.as_deref().unwrap_or(signed.transaction.as_slice());
+    canton_proto::depth::decode(tx_slice).ok()
+}
+
+#[allow(
+    deprecated,
+    reason = "matches legacy/deprecated Canton protobuf mapping variants for wire compatibility"
+)]
+fn mapping_code_of_raw(raw: &[u8]) -> Option<&'static str> {
+    let tx = decode_topology_tx_from_raw(raw)?;
+    let mapping = tx.mapping?.mapping?;
+    Some(match mapping {
+        proto30::topology_mapping::Mapping::NamespaceDelegation(_) => "NSD",
+        proto30::topology_mapping::Mapping::DecentralizedNamespaceDefinition(_) => "DND",
+        proto30::topology_mapping::Mapping::OwnerToKeyMapping(_) => "OTK",
+        proto30::topology_mapping::Mapping::SynchronizerTrustCertificate(_) => "DTC",
+        proto30::topology_mapping::Mapping::ParticipantPermission(_) => "PDP",
+        proto30::topology_mapping::Mapping::PartyHostingLimits(_) => "PHL",
+        proto30::topology_mapping::Mapping::VettedPackages(_) => "VTP",
+        proto30::topology_mapping::Mapping::PartyToParticipant(_) => "PTP",
+        proto30::topology_mapping::Mapping::SynchronizerParametersState(_) => "DOP",
+        proto30::topology_mapping::Mapping::MediatorSynchronizerState(_) => "MDS",
+        proto30::topology_mapping::Mapping::SequencerSynchronizerState(_) => "SDS",
+        proto30::topology_mapping::Mapping::SequencingDynamicParametersState(_) => "DSP",
+        proto30::topology_mapping::Mapping::PartyToKeyMapping(_) => "PTK",
+        proto30::topology_mapping::Mapping::SynchronizerUpgradeAnnouncement(_) => "LSU",
+        proto30::topology_mapping::Mapping::SequencerConnectionSuccessor(_) => "LSC",
+    })
+}
+
 #[allow(
     deprecated,
     reason = "populates legacy/deprecated Canton protobuf fields for wire compatibility"
@@ -308,30 +436,36 @@ fn base_result(serial: i32, signed_by: &str) -> t30::BaseResult {
 fn collect_topology_items(
     ledger: &ExecutionService,
     include: &[String],
+    exclude: &[String],
     filter_ns: &str,
 ) -> Vec<t30::topology_transactions::Item> {
     let uid = ledger.participant_id();
     let fp = uid.split("::").nth(1).unwrap_or("").to_string();
     let matches_ns = filter_ns.is_empty() || filter_ns == fp;
-    let want = |code: &str| include.is_empty() || include.iter().any(|c| c == code);
+    // [CANTON-NOTE: SEMANTICS] `ListAllV2Request.include_mappings` (empty = all) and legacy
+    // `ListAllRequest.exclude_mappings` (empty = none excluded) both filter by 3-letter Canton
+    // `TopologyMapping.Code` (e.g. `PTP`, `VTP`).
+    let want = |code: &str| {
+        (include.is_empty() || include.iter().any(|c| c == code))
+            && !exclude.iter().any(|c| c == code)
+    };
+    let ts = boot_proto_timestamp();
     let mut items = Vec::new();
 
     if matches_ns && want("PTP") {
         let extra = extra_topology_txs(ledger, None);
         for (party, part_uid, perm) in topology_party_mappings(ledger) {
-            let (_, bytes) = authorize_party_noop_bytes(&party, &part_uid, perm as i32);
+            let (_, bytes) = authorize_party_noop_bytes(&party, &part_uid, perm as i32, &fp);
             if extra.iter().any(|raw| {
-                proto30::SignedTopologyTransaction::decode(raw.as_slice())
-                    .ok()
-                    .and_then(|s| proto30::TopologyTransaction::decode(s.transaction.as_slice()).ok())
+                decode_topology_tx_from_raw(raw.as_slice())
                     .and_then(|t| t.mapping.and_then(|m| m.mapping))
                     .is_some_and(|m| matches!(m, proto30::topology_mapping::Mapping::PartyToParticipant(p) if p.party == party))
             }) {
                 continue;
             }
             items.push(t30::topology_transactions::Item {
-                sequenced: None,
-                valid_from: None,
+                sequenced: Some(ts),
+                valid_from: Some(ts),
                 valid_until: None,
                 transaction: bytes,
                 rejection_reason: None,
@@ -354,44 +488,47 @@ fn collect_topology_items(
         };
         let tx = proto30::TopologyTransaction {
             operation: proto30::enums::TopologyChangeOp::AddReplace as i32,
-            serial: serial as u32,
+            serial: (serial as u32).max(1),
             mapping: Some(proto30::TopologyMapping {
                 mapping: Some(proto30::topology_mapping::Mapping::VettedPackages(mapping)),
             }),
         };
-        let signed = proto30::SignedTopologyTransaction {
-            transaction: tx.encode_to_vec(),
-            signatures: Vec::new(),
-            proposal: false,
-            multi_transaction_signatures: Vec::new(),
-        };
         items.push(t30::topology_transactions::Item {
-            sequenced: None,
-            valid_from: None,
+            sequenced: Some(ts),
+            valid_from: Some(ts),
             valid_until: None,
-            transaction: signed.encode_to_vec(),
+            transaction: encode_versioned_signed_tx(&tx, &fp),
             rejection_reason: None,
         });
     }
-    for raw in extra_topology_txs(ledger, None) {
-        items.push(t30::topology_transactions::Item {
-            sequenced: None,
-            valid_from: None,
-            valid_until: None,
-            transaction: raw,
-            rejection_reason: None,
-        });
+    if matches_ns {
+        for raw in extra_topology_txs(ledger, None) {
+            let allowed = match mapping_code_of_raw(&raw) {
+                Some(code) => want(code),
+                None => include.is_empty(),
+            };
+            if !allowed {
+                continue;
+            }
+            items.push(t30::topology_transactions::Item {
+                sequenced: Some(ts),
+                valid_from: Some(ts),
+                valid_until: None,
+                transaction: ensure_versioned_signed_tx(&raw, &fp),
+                rejection_reason: None,
+            });
+        }
     }
     items
 }
 
-fn authorize_party_noop_bytes(party: &str, uid: &str, perm: i32) -> ((), Vec<u8>) {
+fn authorize_party_noop_bytes(party: &str, uid: &str, perm: i32, fp: &str) -> ((), Vec<u8>) {
     let mapping = proto30::PartyToParticipant {
         party: party.to_string(),
         threshold: 1,
         participants: vec![proto30::party_to_participant::HostingParticipant {
             participant_uid: uid.to_string(),
-            permission: perm,
+            permission: perm.max(1),
             onboarding: None,
         }],
         party_signing_keys: None,
@@ -405,13 +542,7 @@ fn authorize_party_noop_bytes(party: &str, uid: &str, perm: i32) -> ((), Vec<u8>
             )),
         }),
     };
-    let signed = proto30::SignedTopologyTransaction {
-        transaction: tx.encode_to_vec(),
-        signatures: Vec::new(),
-        proposal: false,
-        multi_transaction_signatures: Vec::new(),
-    };
-    ((), signed.encode_to_vec())
+    ((), encode_versioned_signed_tx(&tx, fp))
 }
 
 /// Handles unary Participant `TopologyManagerReadService` RPCs.
@@ -596,10 +727,23 @@ pub fn handle_topology_read_method(
                 &t30::ListSynchronizerTrustCertificateResponse { results },
             )?])
         })()),
+        // [CANTON-NOTE: SEMANTICS] Canton 3.7.2 Console `p1.topology.transactions.list()` still
+        // invokes deprecated `TopologyManagerReadService/ListAll` with `exclude_mappings`.
+        "ListAll" => Some((|| {
+            let req: t30::ListAllRequest = decode_typed(request)?;
+            let items =
+                collect_topology_items(ledger, &[], &req.exclude_mappings, &req.filter_namespace);
+            Ok(vec![encode_typed(
+                method,
+                &t30::ListAllResponse {
+                    result: Some(t30::TopologyTransactions { items }),
+                },
+            )?])
+        })()),
         "ListAllV2" => Some((|| {
             let req: t30::ListAllV2Request = decode_typed(request)?;
             let items =
-                collect_topology_items(ledger, &req.include_mappings, &req.filter_namespace);
+                collect_topology_items(ledger, &req.include_mappings, &[], &req.filter_namespace);
             Ok(vec![encode_typed(
                 method,
                 &t30::ListAllV2Response {
@@ -611,7 +755,7 @@ pub fn handle_topology_read_method(
     }
 }
 
-/// Handles server-streaming `TopologyManagerReadService/ExportTopologySnapshotV2`.
+/// Handles server-streaming `TopologyManagerReadService/ExportTopologySnapshot{,V2}`.
 pub fn handle_topology_read_server_streaming(
     ledger: &ExecutionService,
     method: &MethodDescriptor,
@@ -621,14 +765,14 @@ pub fn handle_topology_read_server_streaming(
         return None;
     }
     Some((|| {
-        let (filter_ns, is_v2) = if method.name() == "ExportTopologySnapshotV2" {
+        let (exclude_mappings, filter_ns, is_v2) = if method.name() == "ExportTopologySnapshotV2" {
             let req: t30::ExportTopologySnapshotV2Request = decode_typed(request)?;
-            (req.filter_namespace, true)
+            (req.exclude_mappings, req.filter_namespace, true)
         } else {
             let req: t30::ExportTopologySnapshotRequest = decode_typed(request)?;
-            (req.filter_namespace, false)
+            (req.exclude_mappings, req.filter_namespace, false)
         };
-        let items = collect_topology_items(ledger, &[], &filter_ns);
+        let items = collect_topology_items(ledger, &[], &exclude_mappings, &filter_ns);
         let bytes = t30::TopologyTransactions { items }.encode_to_vec();
         let mut out = Vec::new();
         for chunk in bytes.chunks(65_536) {
@@ -791,8 +935,9 @@ pub fn handle_topology_write_method(
                     ))
                 }
             };
-            let signed_tx = proto30::SignedTopologyTransaction::decode(signed_bytes.as_slice())
-                .map_err(|e| Status::internal(format!("decode signed tx: {e}")))?;
+            let signed_tx: proto30::SignedTopologyTransaction =
+                canton_proto::depth::decode(signed_bytes.as_slice())
+                    .map_err(|e| Status::internal(format!("decode signed tx: {e}")))?;
             Ok(vec![encode_typed(
                 method,
                 &t30::AuthorizeResponse {
@@ -837,9 +982,10 @@ pub fn handle_topology_write_client_streaming(
                 let r: t30::ImportTopologySnapshotV2Request = decode_typed(&msg)?;
                 buf.extend_from_slice(&r.topology_snapshot);
             }
-            let txs = t30::TopologyTransactions::decode(buf.as_slice()).map_err(|e| {
-                Status::invalid_argument(format!("invalid TopologyTransactions: {e}"))
-            })?;
+            let txs: t30::TopologyTransactions = canton_proto::depth::decode(buf.as_slice())
+                .map_err(|e| {
+                    Status::invalid_argument(format!("invalid TopologyTransactions: {e}"))
+                })?;
             let raw: Vec<Vec<u8>> = txs.items.into_iter().map(|i| i.transaction).collect();
             import_topology_txs(ledger, &label, raw).map_err(map_admin_err)?;
             encode_typed(method, &t30::ImportTopologySnapshotV2Response {})
@@ -855,9 +1001,10 @@ pub fn handle_topology_write_client_streaming(
                 let r: t30::ImportTopologySnapshotRequest = decode_typed(&msg)?;
                 buf.extend_from_slice(&r.topology_snapshot);
             }
-            let txs = t30::TopologyTransactions::decode(buf.as_slice()).map_err(|e| {
-                Status::invalid_argument(format!("invalid TopologyTransactions: {e}"))
-            })?;
+            let txs: t30::TopologyTransactions = canton_proto::depth::decode(buf.as_slice())
+                .map_err(|e| {
+                    Status::invalid_argument(format!("invalid TopologyTransactions: {e}"))
+                })?;
             let raw: Vec<Vec<u8>> = txs.items.into_iter().map(|i| i.transaction).collect();
             import_topology_txs(ledger, &label, raw).map_err(map_admin_err)?;
             encode_typed(method, &t30::ImportTopologySnapshotResponse {})

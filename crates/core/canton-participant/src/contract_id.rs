@@ -26,31 +26,65 @@ const PURPOSE_UNICUM: i32 = 29;
 /// The version prefix of `AuthenticatedContractIdVersionV12`.
 pub const VERSION_PREFIX_V12: [u8; 2] = [0xca, 0x12];
 
+/// Streaming RFC 2104 HMAC-SHA256 for keys up to one block (64 bytes), avoiding intermediate message buffers.
+struct HmacSha256 {
+    block: [u8; 64],
+    inner: Sha256,
+}
+
+impl HmacSha256 {
+    fn new(key: &[u8]) -> Self {
+        assert!(key.len() <= 64, "an HMAC secret is at most one block");
+        let mut block = [0u8; 64];
+        block[..key.len()].copy_from_slice(key);
+        let mut inner = Sha256::new();
+        inner.update(block.map(|b| b ^ 0x36));
+        Self { block, inner }
+    }
+
+    #[inline]
+    fn update(&mut self, bytes: &[u8]) {
+        self.inner.update(bytes);
+    }
+
+    #[inline]
+    fn int(&mut self, value: i32) {
+        self.inner.update(value.to_be_bytes());
+    }
+
+    #[inline]
+    fn long(&mut self, value: i64) {
+        self.inner.update(value.to_be_bytes());
+    }
+
+    #[inline]
+    fn string(&mut self, value: &str) {
+        self.int(value.len() as i32);
+        self.inner.update(value.as_bytes());
+    }
+
+    fn finish(self) -> [u8; 32] {
+        let inner = self.inner.finalize();
+        let mut outer = Sha256::new();
+        outer.update(self.block.map(|b| b ^ 0x5c));
+        outer.update(inner);
+        outer.finalize().into()
+    }
+}
+
+#[inline]
+fn cmp_utf16(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a.cmp(b);
+    }
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
 /// HMAC-SHA256 (RFC 2104); `key` is at most one block (64 bytes), as the node insists.
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    assert!(key.len() <= 64, "an HMAC secret is at most one block");
-    let mut block = [0u8; 64];
-    block[..key.len()].copy_from_slice(key);
-    let mut inner = Sha256::new();
-    inner.update(block.map(|b| b ^ 0x36));
-    inner.update(message);
-    let inner = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(block.map(|b| b ^ 0x5c));
-    outer.update(inner);
-    outer.finalize().into()
-}
-
-/// `DeterministicEncoding.encodeInt`.
-fn encode_int(value: i32) -> Vec<u8> {
-    value.to_be_bytes().to_vec()
-}
-
-/// `DeterministicEncoding.encodeString`: the length as an int, then the UTF-8 bytes.
-fn encode_string(value: &str) -> Vec<u8> {
-    let mut out = encode_int(value.len() as i32);
-    out.extend_from_slice(value.as_bytes());
-    out
+    let mut mac = HmacSha256::new(key);
+    mac.update(message);
+    mac.finish()
 }
 
 /// A path element of a view position: the directions from the leaf to the root of the Merkle sequence (`true` = right).
@@ -58,9 +92,11 @@ pub type MerkleSeqIndex = Vec<bool>;
 
 /// `ViewPosition.encodeDeterministically`: the elements as a sequence, each a sequence of one byte per direction.
 pub fn encode_view_position(position: &[MerkleSeqIndex]) -> Vec<u8> {
-    let mut out = encode_int(position.len() as i32);
+    let cap = 4 + position.iter().map(|i| 4 + i.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(&(position.len() as i32).to_be_bytes());
     for index in position {
-        out.extend(encode_int(index.len() as i32));
+        out.extend_from_slice(&(index.len() as i32).to_be_bytes());
         out.extend(index.iter().map(|right| u8::from(*right)));
     }
     out
@@ -80,12 +116,19 @@ pub struct SaltInputs<'a> {
 
 /// `ContractSalt.createV1`.
 pub fn contract_salt(inputs: &SaltInputs) -> [u8; 32] {
-    let mut message = encode_int(inputs.create_index);
-    message.extend(encode_view_position(inputs.view_position));
-    message.extend(encode_string(inputs.transaction_uuid));
-    message.extend(encode_string(inputs.synchronizer_id));
-    message.extend(encode_string(inputs.mediator));
-    hmac_sha256(inputs.view_participant_data_salt, &message)
+    let mut mac = HmacSha256::new(inputs.view_participant_data_salt);
+    mac.int(inputs.create_index);
+    mac.int(inputs.view_position.len() as i32);
+    for index in inputs.view_position {
+        mac.int(index.len() as i32);
+        for &right in index {
+            mac.update(&[u8::from(right)]);
+        }
+    }
+    mac.string(inputs.transaction_uuid);
+    mac.string(inputs.synchronizer_id);
+    mac.string(inputs.mediator);
+    mac.finish()
 }
 
 /// LF `Hash.deriveTransactionSeed`: `HMAC(key = submission seed, participant id ++ preparation time)`.
@@ -97,9 +140,10 @@ pub fn derive_transaction_seed(
     participant_id: &str,
     preparation_time_micros: i64,
 ) -> [u8; 32] {
-    let mut message = encode_string(participant_id);
-    message.extend(preparation_time_micros.to_be_bytes());
-    hmac_sha256(submission_seed, &message)
+    let mut mac = HmacSha256::new(submission_seed);
+    mac.string(participant_id);
+    mac.long(preparation_time_micros);
+    mac.finish()
 }
 
 /// LF `Hash.deriveNodeSeed`: `HMAC(key = parent seed, child index)`. A root node's parent is the transaction seed.
@@ -114,15 +158,41 @@ pub fn derive_contract_discriminator(
     submission_time_micros: i64,
     parties: &[String],
 ) -> [u8; 32] {
-    let mut sorted: Vec<&String> = parties.iter().collect();
-    sorted.sort_by_key(|p| p.encode_utf16().collect::<Vec<u16>>());
-    sorted.dedup();
-    let mut message = submission_time_micros.to_be_bytes().to_vec();
-    message.extend(encode_int(sorted.len() as i32));
-    for party in sorted {
-        message.extend(encode_string(party));
+    let mut mac = HmacSha256::new(node_seed);
+    mac.long(submission_time_micros);
+    match parties {
+        [] => mac.int(0),
+        [only] => {
+            mac.int(1);
+            mac.string(only);
+        }
+        [a, b] => match cmp_utf16(a, b) {
+            std::cmp::Ordering::Equal => {
+                mac.int(1);
+                mac.string(a);
+            }
+            std::cmp::Ordering::Less => {
+                mac.int(2);
+                mac.string(a);
+                mac.string(b);
+            }
+            std::cmp::Ordering::Greater => {
+                mac.int(2);
+                mac.string(b);
+                mac.string(a);
+            }
+        },
+        _ => {
+            let mut sorted: Vec<&str> = parties.iter().map(String::as_str).collect();
+            sorted.sort_by(|a, b| cmp_utf16(a, b));
+            sorted.dedup();
+            mac.int(sorted.len() as i32);
+            for party in sorted {
+                mac.string(party);
+            }
+        }
     }
-    hmac_sha256(node_seed, &message)
+    mac.finish()
 }
 
 /// A Daml-LF value in the form the typed normal form hashes (`SValue`).
@@ -168,9 +238,9 @@ pub enum HashValue {
     },
 }
 
-/// `BigInteger.toByteArray`: the minimal big-endian two's-complement bytes of `v`.
-fn big_integer_bytes(v: i128) -> Vec<u8> {
-    let all = v.to_be_bytes();
+/// `BigInteger.toByteArray`: the minimal big-endian two's-complement bytes of `v`, returning the start offset into `all`.
+#[inline]
+fn big_integer_start(all: &[u8; 16]) -> usize {
     let mut start = 0;
     // drop leading bytes that only repeat the sign of the next byte
     while start < all.len() - 1 {
@@ -181,7 +251,13 @@ fn big_integer_bytes(v: i128) -> Vec<u8> {
             break;
         }
     }
-    all[start..].to_vec()
+    start
+}
+
+#[cfg(test)]
+fn big_integer_bytes(v: i128) -> Vec<u8> {
+    let all = v.to_be_bytes();
+    all[big_integer_start(&all)..].to_vec()
 }
 
 /// A hash builder with the LF `Builder` primitives (`addInt`/`addLong`/`addString` and the like; ints big endian).
@@ -224,9 +300,10 @@ impl LfBuilder {
             // `addNumeric`: the bytes of the unscaled `BigInteger` (minimal two's complement), with a length prefix
             HashValue::Numeric(v) => {
                 self.byte(1);
-                let bytes = big_integer_bytes(*v);
+                let all = v.to_be_bytes();
+                let bytes = &all[big_integer_start(&all)..];
                 self.int(bytes.len() as i32);
-                self.0.update(&bytes);
+                self.0.update(bytes);
                 self
             }
             HashValue::Party(s) => self.byte(4).string(s),
@@ -361,16 +438,57 @@ pub struct UnicumInputs<'a> {
     pub contract_hash: &'a [u8; 32],
 }
 
-/// `DeterministicEncoding.encodeSeqWith(sorted parties)(encodeParty)`.
-fn encode_parties(parties: &[&String]) -> Vec<u8> {
-    let mut sorted: Vec<&&String> = parties.iter().collect();
-    // Scala sorts strings by UTF-16 code units
-    sorted.sort_by_key(|s| s.encode_utf16().collect::<Vec<u16>>());
-    let mut out = encode_int(sorted.len() as i32);
-    for party in sorted {
-        out.extend(encode_string(party));
+/// Streams `DeterministicEncoding.encodeSeqWith(sorted parties)(encodeParty)` as a length-prefixed
+/// byte string directly into `PurposeHash` (optionally preceded by a 1-byte `Some` tag `0x01`).
+fn hash_encoded_parties(h: &mut PurposeHash, parties: &[&str], some_prefix: bool) {
+    let infallible = "an open hash builder takes data";
+    let prefix_len = usize::from(some_prefix);
+    match parties {
+        [] => {
+            h.add_int((prefix_len + 4) as i32).expect(infallible);
+            if some_prefix {
+                h.add_byte(1).expect(infallible);
+            }
+            h.add_int(0).expect(infallible);
+        }
+        [only] => {
+            let total = prefix_len + 4 + 4 + only.len();
+            h.add_int(total as i32).expect(infallible);
+            if some_prefix {
+                h.add_byte(1).expect(infallible);
+            }
+            h.add_int(1).expect(infallible);
+            h.add_string(only).expect(infallible);
+        }
+        [a, b] => {
+            let (first, second) = if cmp_utf16(a, b) != std::cmp::Ordering::Greater {
+                (*a, *b)
+            } else {
+                (*b, *a)
+            };
+            let total = prefix_len + 4 + 4 + first.len() + 4 + second.len();
+            h.add_int(total as i32).expect(infallible);
+            if some_prefix {
+                h.add_byte(1).expect(infallible);
+            }
+            h.add_int(2).expect(infallible);
+            h.add_string(first).expect(infallible);
+            h.add_string(second).expect(infallible);
+        }
+        _ => {
+            let mut sorted: Vec<&str> = parties.to_vec();
+            sorted.sort_by(|a, b| cmp_utf16(a, b));
+            let total: usize = prefix_len + 4 + sorted.iter().map(|p| 4 + p.len()).sum::<usize>();
+            h.add_int(total as i32).expect(infallible);
+            if some_prefix {
+                h.add_byte(1).expect(infallible);
+            }
+            h.add_int(sorted.len() as i32).expect(infallible);
+            for party in sorted {
+                h.add_string(party).expect(infallible);
+            }
+        }
     }
-    out
 }
 
 /// `UnicumGenerator.computeUnicumHash`.
@@ -378,12 +496,6 @@ fn encode_parties(parties: &[&String]) -> Vec<u8> {
 /// [CANTON-NOTE: SEMANTICS] The key part is `encodeOptionWith(key hash)` added without a length prefix, then `encodeOptionWith(maintainers)`
 /// added as a byte string; `Some` is the byte 1 followed by the payload, `None` the byte 0 alone.
 pub fn unicum(salt: &[u8; 32], inputs: &UnicumInputs) -> [u8; 32] {
-    let non_signatory_stakeholders: Vec<&String> = inputs
-        .stakeholders
-        .iter()
-        .filter(|s| !inputs.signatories.contains(s))
-        .collect();
-    let signatories: Vec<&String> = inputs.signatories.iter().collect();
     let micros = inputs.created_at_micros;
     let mut h = PurposeHash::new(PURPOSE_UNICUM);
     let infallible = "an open hash builder takes data";
@@ -393,23 +505,48 @@ pub fn unicum(salt: &[u8; 32], inputs: &UnicumInputs) -> [u8; 32] {
         .expect(infallible);
     h.add_without_length_prefix(&(micros.rem_euclid(1_000_000) as i32 * 1000).to_be_bytes())
         .expect(infallible);
-    h.add_byte_string(&encode_parties(&signatories))
-        .expect(infallible);
-    h.add_byte_string(&encode_parties(&non_signatory_stakeholders))
-        .expect(infallible);
+    match inputs.signatories {
+        [] => hash_encoded_parties(&mut h, &[], false),
+        [a] => hash_encoded_parties(&mut h, &[a.as_str()], false),
+        [a, b] => hash_encoded_parties(&mut h, &[a.as_str(), b.as_str()], false),
+        more => {
+            let sigs: Vec<&str> = more.iter().map(String::as_str).collect();
+            hash_encoded_parties(&mut h, &sigs, false);
+        }
+    }
+    let mut non_sig_stack = [""; 4];
+    let mut non_sig_count = 0usize;
+    let mut non_sig_heap: Option<Vec<&str>> = None;
+    for s in inputs.stakeholders {
+        if !inputs.signatories.contains(s) {
+            if let Some(ref mut v) = non_sig_heap {
+                v.push(s.as_str());
+            } else if non_sig_count < non_sig_stack.len() {
+                non_sig_stack[non_sig_count] = s.as_str();
+                non_sig_count += 1;
+            } else {
+                let mut v = Vec::with_capacity(inputs.stakeholders.len());
+                v.extend_from_slice(&non_sig_stack);
+                v.push(s.as_str());
+                non_sig_heap = Some(v);
+            }
+        }
+    }
+    if let Some(v) = non_sig_heap {
+        hash_encoded_parties(&mut h, &v, false);
+    } else {
+        hash_encoded_parties(&mut h, &non_sig_stack[..non_sig_count], false);
+    }
     match &inputs.key {
         None => {
             h.add_without_length_prefix(&[0]).expect(infallible);
             h.add_byte_string(&[0]).expect(infallible);
         }
         Some(key) => {
-            let mut hash = vec![1u8];
-            hash.extend_from_slice(key.hash);
-            h.add_without_length_prefix(&hash).expect(infallible);
-            let maintainers: Vec<&String> = key.maintainers.iter().collect();
-            let mut encoded = vec![1u8];
-            encoded.extend(encode_parties(&maintainers));
-            h.add_byte_string(&encoded).expect(infallible);
+            h.add_byte(1).expect(infallible);
+            h.add_without_length_prefix(key.hash).expect(infallible);
+            let maintainers: Vec<&str> = key.maintainers.iter().map(String::as_str).collect();
+            hash_encoded_parties(&mut h, &maintainers, true);
         }
     }
     h.add_without_length_prefix(inputs.contract_hash)
@@ -419,7 +556,8 @@ pub fn unicum(salt: &[u8; 32], inputs: &UnicumInputs) -> [u8; 32] {
 
 /// The suffix of a V1 contract id: the version prefix and the multihash of the Unicum.
 pub fn contract_id_suffix(unicum: &[u8; 32]) -> Vec<u8> {
-    let mut out = VERSION_PREFIX_V12.to_vec();
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&VERSION_PREFIX_V12);
     out.extend_from_slice(&[0x12, 0x20]);
     out.extend_from_slice(unicum);
     out
@@ -427,11 +565,13 @@ pub fn contract_id_suffix(unicum: &[u8; 32]) -> Vec<u8> {
 
 /// A V1 contract id as the string of the ledger: `00`, the discriminator and the suffix, in hex.
 pub fn contract_id(discriminator: &[u8; 32], unicum: &[u8; 32]) -> String {
-    format!(
-        "00{}{}",
-        hex::encode(discriminator),
-        hex::encode(contract_id_suffix(unicum))
-    )
+    let mut raw = [0u8; 69];
+    raw[0] = 0x00;
+    raw[1..33].copy_from_slice(discriminator);
+    raw[33..35].copy_from_slice(&VERSION_PREFIX_V12);
+    raw[35..37].copy_from_slice(&[0x12, 0x20]);
+    raw[37..69].copy_from_slice(unicum);
+    hex::encode(raw)
 }
 
 #[cfg(test)]

@@ -1574,37 +1574,70 @@ pub fn parse_numeric(text: &str) -> Result<(i128, u8), EvalError> {
     let negative = text.starts_with('-');
     let text = text.trim_start_matches(['+', '-']);
     let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
-    if frac.len() > u8::MAX as usize || whole.is_empty() && frac.is_empty() {
+    if frac.len() > u8::MAX as usize || (whole.is_empty() && frac.is_empty()) {
         return Err(EvalError::Arithmetic(format!("bad numeric {text}")));
     }
-    let digits = format!("{whole}{frac}");
-    let trimmed = digits.trim_start_matches('0');
-    let coeff = if trimmed.is_empty() {
-        0
-    } else {
-        trimmed
-            .parse::<i128>()
-            .map_err(|_| EvalError::Arithmetic(format!("bad numeric {text}")))?
-    };
+    let mut coeff: i128 = 0;
+    for &b in whole.as_bytes().iter().chain(frac.as_bytes()) {
+        if !b.is_ascii_digit() {
+            return Err(EvalError::Arithmetic(format!("bad numeric {text}")));
+        }
+        coeff = coeff
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(i128::from(b - b'0')))
+            .ok_or_else(|| EvalError::Arithmetic(format!("bad numeric {text}")))?;
+    }
     Ok((if negative { -coeff } else { coeff }, frac.len() as u8))
 }
 
 pub fn render_numeric(coeff: i128, scale: u8) -> String {
     let negative = coeff < 0;
-    let digits = coeff.unsigned_abs().to_string();
-    let scale = scale as usize;
-    let body = if scale == 0 {
-        digits
-    } else if digits.len() > scale {
-        let split = digits.len() - scale;
-        format!("{}.{}", &digits[..split], &digits[split..])
+    let mut digits = [0u8; 40];
+    let mut pos = digits.len();
+    let mut n = coeff.unsigned_abs();
+    if n == 0 {
+        pos -= 1;
+        digits[pos] = b'0';
     } else {
-        let zeros = "0".repeat(scale - digits.len());
-        format!("0.{zeros}{digits}")
-    };
-    if negative {
-        format!("-{body}")
-    } else {
-        body
+        while n > 0 {
+            pos -= 1;
+            digits[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
     }
+    let dslice = &digits[pos..];
+    let scale = usize::from(scale);
+    let extra_zeros = if scale == 0 || dslice.len() > scale {
+        0
+    } else {
+        scale - dslice.len()
+    };
+    let cap = usize::from(negative)
+        + if scale == 0 {
+            dslice.len()
+        } else if dslice.len() > scale {
+            dslice.len() + 1
+        } else {
+            2 + extra_zeros + dslice.len()
+        };
+    let mut out = String::with_capacity(cap);
+    if negative {
+        out.push('-');
+    }
+    if scale == 0 {
+        // SAFETY: `dslice` contains only ASCII digits `b'0'..=b'9'`.
+        out.push_str(std::str::from_utf8(dslice).unwrap_or(""));
+    } else if dslice.len() > scale {
+        let split = dslice.len() - scale;
+        out.push_str(std::str::from_utf8(&dslice[..split]).unwrap_or(""));
+        out.push('.');
+        out.push_str(std::str::from_utf8(&dslice[split..]).unwrap_or(""));
+    } else {
+        out.push_str("0.");
+        for _ in 0..extra_zeros {
+            out.push('0');
+        }
+        out.push_str(std::str::from_utf8(dslice).unwrap_or(""));
+    }
+    out
 }

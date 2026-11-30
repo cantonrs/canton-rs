@@ -1322,3 +1322,419 @@ fn rt031_start_group_bomb_rejected_safely_in_bft_orderer() {
         "ConsensusNode::on_message must drop 10k-deep StartGroup bomb cleanly"
     );
 }
+
+#[test]
+fn complete_view_change_epoch_rollover_shrunk_segments_no_panic_or_leak() {
+    // Epoch 0, length 4, 4 nodes -> 4 segments (1 slot each: blocks 0, 1, 2, 3).
+    let mut c = Cluster::new(
+        &["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"],
+        EpochInfo {
+            number: 0,
+            start_block_number: 0,
+            length: 4,
+        },
+    );
+    let make_cert =
+        |c: &Cluster, block: i64, view: i64, leader_idx: usize| -> bft::CommitCertificate {
+            let leader = c.names[leader_idx].as_str();
+            let pp = signed_by(
+                c,
+                leader_idx,
+                &crate::consensus::pre_prepare_message(
+                    0,
+                    block,
+                    view,
+                    leader,
+                    bft::OrderingBlock { proofs: Vec::new() },
+                    bft::CanonicalCommitSet {
+                        canonical_commits: Vec::new(),
+                    },
+                ),
+            );
+            let hash = crate::consensus::block_hash_of_evidence(&pp.message).unwrap();
+            let commits = (0..3)
+                .map(|i| {
+                    signed_by(
+                        c,
+                        i,
+                        &crate::consensus::commit_message(
+                            0,
+                            block,
+                            view,
+                            &c.names[i],
+                            hash.clone(),
+                            1_000_000 + block * 1_000,
+                        ),
+                    )
+                })
+                .collect();
+            bft::CommitCertificate {
+                pre_prepare: Some(pp),
+                commits,
+            }
+        };
+
+    // Order blocks 0, 1, 2 on SEQ::d (node 3) in view 0.
+    for (b, leader_idx) in [(0, 0), (1, 1), (2, 2)] {
+        let cert = make_cert(&c, b, 0, leader_idx);
+        c.nodes[3]
+            .on_commit_certificate(cert, 1_000, 1_000_000)
+            .unwrap();
+    }
+    // Block 3 (segment 3, original leader SEQ::d) has a CommitCertificate from view 1 (leader SEQ::a),
+    // which punishes SEQ::d so epoch 1 shrinks to 3 segments.
+    let cert_b3_v1 = make_cert(&c, 3, 1, 0);
+    let vc_with_cert = |sender_idx: usize, certs: Vec<bft::ConsensusCertificate>| {
+        signed_by(
+            &c,
+            sender_idx,
+            &bft::ConsensusMessage {
+                block_metadata: Some(bft::BlockMetadata {
+                    epoch_number: 0,
+                    block_number: 3,
+                }),
+                view_number: 2,
+                from: c.names[sender_idx].clone(),
+                message: Some(bft::consensus_message::Message::ViewChange(
+                    bft::ViewChange {
+                        consensus_certs: certs,
+                    },
+                )),
+            },
+        )
+    };
+    let nv = signed_by(
+        &c,
+        1, // leader of segment 3 in view 2 is (3 + 2) % 4 = 1 (SEQ::b)
+        &bft::ConsensusMessage {
+            block_metadata: Some(bft::BlockMetadata {
+                epoch_number: 0,
+                block_number: 3,
+            }),
+            view_number: 2,
+            from: c.names[1].clone(),
+            message: Some(bft::consensus_message::Message::NewView(bft::NewView {
+                view_changes: vec![
+                    vc_with_cert(
+                        0,
+                        vec![bft::ConsensusCertificate {
+                            certificate: Some(
+                                bft::consensus_certificate::Certificate::CommitCertificate(
+                                    cert_b3_v1.clone(),
+                                ),
+                            ),
+                        }],
+                    ),
+                    vc_with_cert(1, vec![]),
+                    vc_with_cert(2, vec![]),
+                ],
+                pre_prepares: vec![cert_b3_v1.pre_prepare.unwrap()],
+            })),
+        },
+    );
+
+    let out = c.nodes[3].on_message(nv, 2_000, 2_000_000);
+    let events = c.nodes[3].take_events();
+    assert_eq!(c.nodes[3].epoch_number(), 1);
+    assert_eq!(c.nodes[3].segments.len(), 3);
+    assert!(
+        c.nodes[3].blocks.is_empty(),
+        "epoch 1 blocks map must stay clean after epoch rollover in complete_view_change"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::ViewChangeCompleted { epoch: 1, .. })),
+        "must not emit ViewChangeCompleted for epoch 1: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::ViewChangeCompleted {
+                epoch: 0,
+                first_block: 3,
+                view: 2,
+            }
+        )),
+        "must emit ViewChangeCompleted for epoch 0: {events:?}"
+    );
+    assert!(
+        !out.iter().any(|m| {
+            ConsensusNode::decode_consensus(m).is_some_and(|cm| {
+                cm.block_metadata
+                    .is_some_and(|meta| meta.epoch_number == 1 && meta.block_number < 4)
+            })
+        }),
+        "must not emit any epoch-1 message referencing epoch-0 blocks"
+    );
+}
+
+#[test]
+fn complete_view_change_epoch_rollover_segment_zero_clean_state() {
+    let mut c = Cluster::new(
+        &["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"],
+        EpochInfo {
+            number: 0,
+            start_block_number: 0,
+            length: 4,
+        },
+    );
+    let make_cert =
+        |c: &Cluster, block: i64, view: i64, leader_idx: usize| -> bft::CommitCertificate {
+            let leader = c.names[leader_idx].as_str();
+            let pp = signed_by(
+                c,
+                leader_idx,
+                &crate::consensus::pre_prepare_message(
+                    0,
+                    block,
+                    view,
+                    leader,
+                    bft::OrderingBlock { proofs: Vec::new() },
+                    bft::CanonicalCommitSet {
+                        canonical_commits: Vec::new(),
+                    },
+                ),
+            );
+            let hash = crate::consensus::block_hash_of_evidence(&pp.message).unwrap();
+            let commits = (0..3)
+                .map(|i| {
+                    signed_by(
+                        c,
+                        i,
+                        &crate::consensus::commit_message(
+                            0,
+                            block,
+                            view,
+                            &c.names[i],
+                            hash.clone(),
+                            1_000_000 + block * 1_000,
+                        ),
+                    )
+                })
+                .collect();
+            bft::CommitCertificate {
+                pre_prepare: Some(pp),
+                commits,
+            }
+        };
+
+    // Order blocks 1, 2, 3 on SEQ::d (node 3), leaving block 0 (segment 0) as the final block.
+    for (b, leader_idx) in [(1, 1), (2, 2), (3, 3)] {
+        let cert = make_cert(&c, b, 0, leader_idx);
+        c.nodes[3]
+            .on_commit_certificate(cert, 1_000, 1_000_000)
+            .unwrap();
+    }
+    let cert_b0_v0 = make_cert(&c, 0, 0, 0);
+    let vc = |sender_idx: usize, certs: Vec<bft::ConsensusCertificate>| {
+        signed_by(
+            &c,
+            sender_idx,
+            &bft::ConsensusMessage {
+                block_metadata: Some(bft::BlockMetadata {
+                    epoch_number: 0,
+                    block_number: 0,
+                }),
+                view_number: 1,
+                from: c.names[sender_idx].clone(),
+                message: Some(bft::consensus_message::Message::ViewChange(
+                    bft::ViewChange {
+                        consensus_certs: certs,
+                    },
+                )),
+            },
+        )
+    };
+    let nv = signed_by(
+        &c,
+        1, // leader of segment 0 in view 1 is SEQ::b
+        &bft::ConsensusMessage {
+            block_metadata: Some(bft::BlockMetadata {
+                epoch_number: 0,
+                block_number: 0,
+            }),
+            view_number: 1,
+            from: c.names[1].clone(),
+            message: Some(bft::consensus_message::Message::NewView(bft::NewView {
+                view_changes: vec![
+                    vc(
+                        0,
+                        vec![bft::ConsensusCertificate {
+                            certificate: Some(
+                                bft::consensus_certificate::Certificate::CommitCertificate(
+                                    cert_b0_v0.clone(),
+                                ),
+                            ),
+                        }],
+                    ),
+                    vc(1, vec![]),
+                    vc(2, vec![]),
+                ],
+                pre_prepares: vec![cert_b0_v0.pre_prepare.unwrap()],
+            })),
+        },
+    );
+
+    let out = c.nodes[3].on_message(nv, 2_000, 2_000_000);
+    let events = c.nodes[3].take_events();
+    assert_eq!(c.nodes[3].epoch_number(), 1);
+    assert!(
+        c.nodes[3].blocks.is_empty(),
+        "epoch 1 blocks map must not be polluted by epoch 0 block 0 pre-prepare"
+    );
+    let vc_pos = events.iter().position(|e| {
+        matches!(
+            e,
+            Event::ViewChangeCompleted {
+                epoch: 0,
+                first_block: 0,
+                view: 1,
+            }
+        )
+    });
+    let ep_pos = events.iter().position(|e| {
+        matches!(
+            e,
+            Event::EpochStarted {
+                epoch: 1,
+                start_block: 4,
+            }
+        )
+    });
+    assert!(
+        matches!((vc_pos, ep_pos), (Some(v), Some(e)) if v < e),
+        "ViewChangeCompleted(epoch=0) must precede EpochStarted(epoch=1): {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::ViewChangeCompleted { epoch: 1, .. })),
+        "must not emit ViewChangeCompleted for epoch 1: {events:?}"
+    );
+    assert!(
+        !out.iter().any(|m| {
+            ConsensusNode::decode_consensus(m).is_some_and(|cm| {
+                cm.block_metadata
+                    .is_some_and(|meta| meta.epoch_number == 1 && meta.block_number == 0)
+            })
+        }),
+        "must not emit Prepare(epoch=1, block=0) after epoch rollover"
+    );
+}
+
+#[test]
+fn tick_stops_segment_loop_when_view_change_advances_epoch_with_shrunk_segments() {
+    // Segment 0 times out in tick() while SEQ::b (node 1) already holds 2 peer ViewChanges
+    // carrying a CommitCertificate for block 0 from view 1 (so SEQ::a is punished -> epoch 1 has 3 segments).
+    // When tick() triggers start_view_change(0, 2) on SEQ::b, SEQ::b becomes the 3rd ViewChange,
+    // immediately creates NewView, completes view change, and advances to epoch 1 (3 segments).
+    // tick()'s loop `for si in 0..4` must break cleanly instead of indexing stale segments[3]!
+    let mut c = Cluster::new(
+        &["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"],
+        EpochInfo {
+            number: 0,
+            start_block_number: 0,
+            length: 4,
+        },
+    );
+    let make_cert =
+        |c: &Cluster, block: i64, view: i64, leader_idx: usize| -> bft::CommitCertificate {
+            let leader = c.names[leader_idx].as_str();
+            let pp = signed_by(
+                c,
+                leader_idx,
+                &crate::consensus::pre_prepare_message(
+                    0,
+                    block,
+                    view,
+                    leader,
+                    bft::OrderingBlock { proofs: Vec::new() },
+                    bft::CanonicalCommitSet {
+                        canonical_commits: Vec::new(),
+                    },
+                ),
+            );
+            let hash = crate::consensus::block_hash_of_evidence(&pp.message).unwrap();
+            let commits = (0..3)
+                .map(|i| {
+                    signed_by(
+                        c,
+                        i,
+                        &crate::consensus::commit_message(
+                            0,
+                            block,
+                            view,
+                            &c.names[i],
+                            hash.clone(),
+                            1_000_000 + block * 1_000,
+                        ),
+                    )
+                })
+                .collect();
+            bft::CommitCertificate {
+                pre_prepare: Some(pp),
+                commits,
+            }
+        };
+
+    // Order blocks 1, 2, 3 on SEQ::b (node 1), leaving block 0 (segment 0).
+    for (b, leader_idx) in [(1, 1), (2, 2), (3, 3)] {
+        let cert = make_cert(&c, b, 0, leader_idx);
+        c.nodes[1]
+            .on_commit_certificate(cert, 1_000, 1_000_000)
+            .unwrap();
+    }
+    // Block 0 has a CommitCertificate from view 1 (leader SEQ::b), punishing SEQ::a -> 3 segments in epoch 1.
+    let cert_b0_v1 = make_cert(&c, 0, 1, 1);
+    // White-box setup: seed 2 peer ViewChanges for view 1 into segment 0 so that tick() firing
+    // start_view_change(0, 1) adds SEQ::b's own ViewChange (reaching strong quorum = 3),
+    // creates NewView, completes view change, and advances to epoch 1 (3 segments).
+    // tick()'s segment loop (`0..4`) must break cleanly on epoch change instead of indexing segments[3].
+    let vc_c = signed_by(
+        &c,
+        2,
+        &bft::ConsensusMessage {
+            block_metadata: Some(bft::BlockMetadata {
+                epoch_number: 0,
+                block_number: 0,
+            }),
+            view_number: 1,
+            from: c.names[2].clone(),
+            message: Some(bft::consensus_message::Message::ViewChange(
+                bft::ViewChange {
+                    consensus_certs: vec![bft::ConsensusCertificate {
+                        certificate: Some(
+                            bft::consensus_certificate::Certificate::CommitCertificate(cert_b0_v1),
+                        ),
+                    }],
+                },
+            )),
+        },
+    );
+    let vc_d = signed_by(
+        &c,
+        3,
+        &bft::ConsensusMessage {
+            block_metadata: Some(bft::BlockMetadata {
+                epoch_number: 0,
+                block_number: 0,
+            }),
+            view_number: 1,
+            from: c.names[3].clone(),
+            message: Some(bft::consensus_message::Message::ViewChange(
+                bft::ViewChange {
+                    consensus_certs: vec![],
+                },
+            )),
+        },
+    );
+    let vc_entry = c.nodes[1].segments[0].view_changes.entry(1).or_default();
+    vc_entry.view_changes.insert(c.names[2].clone(), vc_c);
+    vc_entry.view_changes.insert(c.names[3].clone(), vc_d);
+    c.nodes[1].segments[0].timer_deadline_ms = Some(5_000);
+
+    let _ = c.nodes[1].tick(5_000, 5_000_000);
+    assert_eq!(c.nodes[1].epoch_number(), 1);
+    assert_eq!(c.nodes[1].segments.len(), 3);
+}

@@ -72,69 +72,61 @@ pub(crate) enum TxTemplateFilter {
     Specific(std::collections::BTreeSet<(String, String)>),
 }
 
-fn parse_template_spec(raw: &str) -> Option<(String, String)> {
-    let stripped = raw.strip_prefix('#');
-    let body = stripped.unwrap_or(raw);
-    let (pkg, rest) = body.split_once(':')?;
-    if pkg.is_empty() || !rest.contains(':') {
-        return None;
-    }
-    if stripped.is_some() {
-        Some((pkg.to_string(), rest.to_string()))
-    } else {
-        Some((format!("id:{pkg}"), rest.to_string()))
-    }
-}
-
-fn parse_cumulative_templates(ef: &Json) -> TxTemplateFilter {
+fn parse_cumulative_templates(ef: &Json) -> Result<TxTemplateFilter, HttpResponse> {
     let mut allowed = std::collections::BTreeSet::new();
-    let collect_party_filters =
-        |party_filter: &Json, out: &mut std::collections::BTreeSet<(String, String)>| -> bool {
-            let Some(cum) = party_filter.get("cumulative").and_then(Json::as_array) else {
-                return false;
-            };
-            if cum.is_empty() {
-                return false;
-            }
-            for item in cum {
-                let idf = &item["identifierFilter"];
-                if let Some(tpl) = idf.get("TemplateFilter") {
-                    let raw = tpl
-                        .get("value")
-                        .and_then(|v| v.get("templateId"))
-                        .and_then(Json::as_str)
-                        .unwrap_or("");
-                    if let Some(spec) = parse_template_spec(raw) {
-                        out.insert(spec);
-                    } else {
-                        return false;
-                    }
-                } else {
-                    // WildcardFilter, InterfaceFilter, or empty object => do not restrict updates by template.
-                    return false;
-                }
-            }
-            true
+    let mut unrestricted = false;
+    let collect_party_filters = |party_filter: &Json,
+                                 out: &mut std::collections::BTreeSet<(String, String)>,
+                                 unrestricted: &mut bool|
+     -> Result<(), HttpResponse> {
+        let Some(cum) = party_filter.get("cumulative").and_then(Json::as_array) else {
+            *unrestricted = true;
+            return Ok(());
         };
-    if let Some(any) = ef.get("filtersForAnyParty").filter(|v| v.is_object()) {
-        if !collect_party_filters(any, &mut allowed) {
-            return TxTemplateFilter::Any;
+        if cum.is_empty() {
+            *unrestricted = true;
+            return Ok(());
         }
+        for item in cum {
+            let idf = &item["identifierFilter"];
+            if let Some(tpl) = idf.get("TemplateFilter") {
+                // [CANTON-NOTE: SEMANTICS] Validate `TemplateFilter.templateId` identically
+                // to `/v2/state/active-contracts`: require `#<package-name>:Module:Entity`
+                // and reject raw package IDs with 400 `INVALID_FIELD`.
+                let raw = tpl
+                    .get("value")
+                    .and_then(|v| v.get("templateId"))
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let (name, local) = crate::v2_commands::parse_filter_id(raw)?;
+                if !local.contains(':') {
+                    return Err(crate::v2_commands::parse_filter_id("")
+                        .err()
+                        .unwrap_or_else(|| bad_body("Invalid templateId".into())));
+                }
+                out.insert((name, local));
+            } else {
+                // WildcardFilter, InterfaceFilter, or empty object => do not restrict updates by template.
+                *unrestricted = true;
+            }
+        }
+        Ok(())
+    };
+    if let Some(any) = ef.get("filtersForAnyParty").filter(|v| v.is_object()) {
+        collect_party_filters(any, &mut allowed, &mut unrestricted)?;
     }
     if let Some(by_party) = ef.get("filtersByParty").and_then(Json::as_object) {
         if by_party.is_empty() && allowed.is_empty() {
-            return TxTemplateFilter::Any;
+            return Ok(TxTemplateFilter::Any);
         }
         for pf in by_party.values() {
-            if !collect_party_filters(pf, &mut allowed) {
-                return TxTemplateFilter::Any;
-            }
+            collect_party_filters(pf, &mut allowed, &mut unrestricted)?;
         }
     }
-    if allowed.is_empty() {
-        TxTemplateFilter::Any
+    if unrestricted || allowed.is_empty() {
+        Ok(TxTemplateFilter::Any)
     } else {
-        TxTemplateFilter::Specific(allowed)
+        Ok(TxTemplateFilter::Specific(allowed))
     }
 }
 
@@ -197,7 +189,7 @@ pub(crate) fn update_selection(
                     .unwrap_or(Shape::AcsDelta);
                 let ef = tx.get("eventFormat").unwrap_or(&Json::Null);
                 let parties = format_parties(service, ef);
-                let templates = parse_cumulative_templates(ef);
+                let templates = parse_cumulative_templates(ef)?;
                 (Some(parties), shape, templates)
             }
             Some(other) => {

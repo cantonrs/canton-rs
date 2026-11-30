@@ -113,6 +113,10 @@ fn serve_on_in_background(
 
 /// Like [`serve_in_background`], for the participant Admin API endpoint: eagerly loads and vets the built-in ping DAR and
 /// starts the Admin Ping Nanobot responder at startup.
+///
+/// [CANTON-NOTE: DEFENSIVE] Enforces fail-closed Admin API bind policy (`RT-058` / `ADV-10`):
+/// refuses non-loopback binds (`0.0.0.0`, `::`, LAN IPs, non-loopback hostnames) unless `auth` is
+/// configured.
 pub fn serve_admin_in_background(
     service: Arc<ExecutionService>,
     host: &str,
@@ -120,6 +124,7 @@ pub fn serve_admin_in_background(
     auth: Option<AdminApiAuth>,
     on_error: BannerSink,
 ) -> Result<(), String> {
+    ledger_json_api::cli::validate_admin_bind_policy(host, auth.is_some())?;
     if let Err(status) = crate::admin_api::ensure_ping_workflow(&service) {
         return Err(status.to_string());
     }

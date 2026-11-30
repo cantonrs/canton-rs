@@ -232,15 +232,7 @@ fn validate_path_segment(value: &str, label: &str) -> Result<(), String> {
 
 /// Percent-encodes a query parameter or single path segment per RFC 3986 unreserved characters.
 pub(crate) fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    crate::commands::util::percent_encode_rfc3986(input)
 }
 
 /// Percent-decodes `%XX` sequences (used for `canton://acs/{party}` resource URIs).

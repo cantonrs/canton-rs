@@ -8,7 +8,7 @@ use serde_json::{json, Value as Json};
 use crate::http::{HttpRequest, HttpResponse};
 use crate::service::ExecutionService;
 use crate::v2::percent_decode;
-use crate::v2_commands::{bad_body, canton_error, Kind};
+use crate::v2_commands::{bad_body, ctx_error as v2_ctx_error};
 
 fn ctx_error(
     status: u16,
@@ -18,20 +18,7 @@ fn ctx_error(
     grpc: u64,
     resources: Json,
 ) -> HttpResponse {
-    canton_error(
-        Kind::Ctx {
-            submission: false,
-            definite: true,
-            field: None,
-            retry: None,
-        },
-        status,
-        code,
-        cause,
-        category,
-        grpc,
-        resources,
-    )
+    v2_ctx_error(status, code, cause, category, grpc, None, resources)
 }
 
 /// `GET /v2/jose/jwks/synchronizer/{synchronizer}/party/{party}`: returns JWK keys for onboarded external parties.
@@ -105,30 +92,49 @@ pub fn interactive(
     req: &HttpRequest,
     endpoint: &str,
 ) -> Option<HttpResponse> {
-    let required: &[&str] = match endpoint {
-        "prepare" => &[
-            "commandId",
-            "commands",
-            "actAs",
-            "synchronizerId",
-            "packageIdSelectionPreference",
-        ],
-        "execute" | "executeAndWait" | "executeAndWaitForTransaction" => &[
-            "preparedTransaction",
-            "partySignatures",
-            "deduplicationPeriod",
-            "submissionId",
-            "hashingSchemeVersion",
-        ],
+    // [CANTON-NOTE: SEMANTICS] Core required fields vs Tapir full-list reporting:
+    // - On `prepare`, `synchronizerId` and `packageIdSelectionPreference` are optional per Canton
+    //   3.7.2 OpenAPI (`JsPrepareSubmissionRequest`) when `commandId`/`commands`/`actAs` are present.
+    // - On `execute*`, `hashingSchemeVersion` is validated inside `v2_interactive::execute` so
+    //   missing/unspecified values return structured Canton `MISSING_FIELD` / `INVALID_FIELD`
+    //   (`hashing_scheme_version`).
+    // - When any core field is missing (e.g. `{}` in oracle cases `o22`–`o25`), report the full
+    //   Tapir missing-field list to preserve 1:1 oracle parity with Canton's HTTP layer.
+    let (core_required, all_fields): (&[&str], &[&str]) = match endpoint {
+        "prepare" => (
+            &["commandId", "commands", "actAs"],
+            &[
+                "commandId",
+                "commands",
+                "actAs",
+                "synchronizerId",
+                "packageIdSelectionPreference",
+            ],
+        ),
+        "execute" | "executeAndWait" | "executeAndWaitForTransaction" => (
+            &[
+                "preparedTransaction",
+                "partySignatures",
+                "deduplicationPeriod",
+                "submissionId",
+            ],
+            &[
+                "preparedTransaction",
+                "partySignatures",
+                "deduplicationPeriod",
+                "submissionId",
+                "hashingSchemeVersion",
+            ],
+        ),
         _ => return None,
     };
     let body: Json = serde_json::from_slice(&req.body).unwrap_or(Json::Null);
-    let missing: Vec<String> = required
-        .iter()
-        .filter(|k| body.get(**k).is_none())
-        .map(|k| format!("Missing required field at '{k}'"))
-        .collect();
-    if !missing.is_empty() {
+    if core_required.iter().any(|k| body.get(*k).is_none()) {
+        let missing: Vec<String> = all_fields
+            .iter()
+            .filter(|k| body.get(**k).is_none())
+            .map(|k| format!("Missing required field at '{k}'"))
+            .collect();
         return Some(bad_body(format!(
             "Invalid value for: body ({})",
             missing.join(", ")

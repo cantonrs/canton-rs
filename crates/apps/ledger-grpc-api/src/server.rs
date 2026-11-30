@@ -107,6 +107,369 @@ pub fn health_descriptor() -> prost_reflect::prost_types::FileDescriptorProto {
     }
 }
 
+/// Builds the server's `DescriptorPool` from `canton_proto::FILE_DESCRIPTOR_SET`, augmented with:
+/// - `grpc.health.v1.Health` (`health_descriptor()`), and
+/// - legacy Canton 3.4/3.5 `InteractiveSubmissionService/GetPreferredPackageVersion` injected directly
+///   into `interactive_submission_service.proto` so both dynamic dispatch AND gRPC Server Reflection
+///   (`grpcurl`) expose `GetPreferredPackageVersion` on `InteractiveSubmissionService`.
+pub fn build_descriptor_pool() -> DescriptorPool {
+    use prost::Message as _;
+    use prost_reflect::prost_types::{
+        field_descriptor_proto::{Label, Type},
+        DescriptorProto, FieldDescriptorProto, FileDescriptorSet, MethodDescriptorProto,
+        OneofDescriptorProto,
+    };
+
+    let mut fds = FileDescriptorSet::decode(canton_proto::FILE_DESCRIPTOR_SET)
+        .expect("canton_proto FILE_DESCRIPTOR_SET");
+
+    let field = |name: &str,
+                 json_name: &str,
+                 number: i32,
+                 label: Label,
+                 kind: Type,
+                 type_name: Option<&str>,
+                 proto3_optional: bool| {
+        FieldDescriptorProto {
+            name: Some(name.into()),
+            number: Some(number),
+            label: Some(label as i32),
+            r#type: Some(kind as i32),
+            type_name: type_name.map(String::from),
+            json_name: Some(json_name.into()),
+            oneof_index: proto3_optional.then_some(0),
+            proto3_optional: proto3_optional.then_some(true),
+            ..Default::default()
+        }
+    };
+
+    if let Some(file) = fds.file.iter_mut().find(|f| {
+        f.name.as_deref()
+            == Some("com/daml/ledger/api/v2/interactive/interactive_submission_service.proto")
+    }) {
+        let has_method = file.service.iter().any(|s| {
+            s.name.as_deref() == Some("InteractiveSubmissionService")
+                && s.method
+                    .iter()
+                    .any(|m| m.name.as_deref() == Some("GetPreferredPackageVersion"))
+        });
+        if !has_method {
+            file.message_type.push(DescriptorProto {
+                name: Some("GetPreferredPackageVersionRequest".into()),
+                field: vec![
+                    field(
+                        "parties",
+                        "parties",
+                        1,
+                        Label::Repeated,
+                        Type::String,
+                        None,
+                        false,
+                    ),
+                    field(
+                        "package_name",
+                        "packageName",
+                        2,
+                        Label::Optional,
+                        Type::String,
+                        None,
+                        false,
+                    ),
+                    field(
+                        "synchronizer_id",
+                        "synchronizerId",
+                        3,
+                        Label::Optional,
+                        Type::String,
+                        None,
+                        false,
+                    ),
+                    field(
+                        "vetting_valid_at",
+                        "vettingValidAt",
+                        4,
+                        Label::Optional,
+                        Type::Message,
+                        Some(".google.protobuf.Timestamp"),
+                        false,
+                    ),
+                ],
+                ..Default::default()
+            });
+            file.message_type.push(DescriptorProto {
+                name: Some("PackagePreference".into()),
+                field: vec![
+                    field(
+                        "package_reference",
+                        "packageReference",
+                        1,
+                        Label::Optional,
+                        Type::Message,
+                        Some(".com.daml.ledger.api.v2.PackageReference"),
+                        false,
+                    ),
+                    field(
+                        "synchronizer_id",
+                        "synchronizerId",
+                        2,
+                        Label::Optional,
+                        Type::String,
+                        None,
+                        false,
+                    ),
+                ],
+                ..Default::default()
+            });
+            file.message_type.push(DescriptorProto {
+                name: Some("GetPreferredPackageVersionResponse".into()),
+                field: vec![field(
+                    "package_preference",
+                    "packagePreference",
+                    1,
+                    Label::Optional,
+                    Type::Message,
+                    Some(".com.daml.ledger.api.v2.interactive.PackagePreference"),
+                    true,
+                )],
+                oneof_decl: vec![OneofDescriptorProto {
+                    name: Some("_package_preference".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            if let Some(svc) = file
+                .service
+                .iter_mut()
+                .find(|s| s.name.as_deref() == Some("InteractiveSubmissionService"))
+            {
+                svc.method.push(MethodDescriptorProto {
+                    name: Some("GetPreferredPackageVersion".into()),
+                    input_type: Some(
+                        ".com.daml.ledger.api.v2.interactive.GetPreferredPackageVersionRequest"
+                            .into(),
+                    ),
+                    output_type: Some(
+                        ".com.daml.ledger.api.v2.interactive.GetPreferredPackageVersionResponse"
+                            .into(),
+                    ),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    fds.file.push(health_descriptor());
+    DescriptorPool::from_file_descriptor_set(fds).expect("augmented descriptor set")
+}
+
+/// Compatibility descriptor for legacy Canton 3.4/3.5 `InteractiveSubmissionService/GetPreferredPackageVersion`.
+pub fn compat_preferred_package_version_method(pool: &DescriptorPool) -> Option<MethodDescriptor> {
+    if let Some(m) = pool
+        .get_service_by_name("com.daml.ledger.api.v2.interactive.InteractiveSubmissionService")
+        .and_then(|s| {
+            s.methods()
+                .find(|m| m.name() == "GetPreferredPackageVersion")
+        })
+    {
+        return Some(m);
+    }
+    static METHOD: std::sync::OnceLock<Option<MethodDescriptor>> = std::sync::OnceLock::new();
+    METHOD
+        .get_or_init(|| {
+            build_descriptor_pool()
+                .get_service_by_name(
+                    "com.daml.ledger.api.v2.interactive.InteractiveSubmissionService",
+                )?
+                .methods()
+                .find(|m| m.name() == "GetPreferredPackageVersion")
+        })
+        .clone()
+}
+
+/// Callback returning the live sequencer `TrafficState` for a connected `synchronizer_id`.
+pub type TrafficStateProvider = Arc<
+    dyn Fn(
+            &str,
+        ) -> Result<
+            Option<canton_proto::com::digitalasset::canton::admin::participant::v30::TrafficState>,
+            Status,
+        > + Send
+        + Sync,
+>;
+
+/// Pluggable and cached live sequencer `TrafficState` store backing `TrafficControlService`.
+///
+/// [CANTON-NOTE: DEFENSIVE] Never fabricates synthetic traffic balances (`200_000`/`0`/`None`):
+/// when neither the live provider nor the cache holds a sequencer-reported snapshot for a
+/// synchronizer, `TrafficControlState` fails closed with `Status::failed_precondition`.
+#[derive(Default)]
+pub struct TrafficControlState {
+    cached: std::sync::RwLock<
+        std::collections::BTreeMap<
+            String,
+            canton_proto::com::digitalasset::canton::admin::participant::v30::TrafficState,
+        >,
+    >,
+    provider: std::sync::RwLock<Option<TrafficStateProvider>>,
+}
+
+impl std::fmt::Debug for TrafficControlState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cached_len = self.cached.read().map(|g| g.len()).unwrap_or(0);
+        let has_provider = self.provider.read().map(|g| g.is_some()).unwrap_or(false);
+        f.debug_struct("TrafficControlState")
+            .field("cached_synchronizers", &cached_len)
+            .field("has_provider", &has_provider)
+            .finish()
+    }
+}
+
+impl TrafficControlState {
+    /// Creates an empty traffic state store (fails closed until populated from live sequencer data).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a pluggable live sequencer `TrafficState` provider callback.
+    pub fn set_provider(&self, provider: TrafficStateProvider) -> Result<(), Status> {
+        let mut guard = self
+            .provider
+            .write()
+            .map_err(|_| Status::internal("traffic control provider lock poisoned"))?;
+        *guard = Some(provider);
+        Ok(())
+    }
+
+    /// Clears the registered live sequencer `TrafficState` provider callback.
+    pub fn clear_provider(&self) -> Result<(), Status> {
+        let mut guard = self
+            .provider
+            .write()
+            .map_err(|_| Status::internal("traffic control provider lock poisoned"))?;
+        *guard = None;
+        Ok(())
+    }
+
+    /// Records a live sequencer-reported `TrafficState` snapshot for `synchronizer_id`.
+    pub fn update_cached(
+        &self,
+        synchronizer_id: impl Into<String>,
+        state: canton_proto::com::digitalasset::canton::admin::participant::v30::TrafficState,
+    ) -> Result<(), Status> {
+        let mut guard = self
+            .cached
+            .write()
+            .map_err(|_| Status::internal("traffic control cache lock poisoned"))?;
+        guard.insert(synchronizer_id.into(), state);
+        Ok(())
+    }
+
+    /// Removes any cached `TrafficState` snapshot for `synchronizer_id`.
+    pub fn clear_cached(&self, synchronizer_id: &str) -> Result<(), Status> {
+        let mut guard = self
+            .cached
+            .write()
+            .map_err(|_| Status::internal("traffic control cache lock poisoned"))?;
+        guard.remove(synchronizer_id);
+        Ok(())
+    }
+
+    /// Queries the live provider (if configured) and falls back to the cached sequencer snapshot.
+    pub fn lookup(
+        &self,
+        synchronizer_id: &str,
+    ) -> Result<
+        Option<canton_proto::com::digitalasset::canton::admin::participant::v30::TrafficState>,
+        Status,
+    > {
+        let provider = self
+            .provider
+            .read()
+            .map_err(|_| Status::internal("traffic control provider lock poisoned"))?
+            .clone();
+        if let Some(provider_fn) = provider {
+            if let Some(live) = provider_fn(synchronizer_id)? {
+                if let Ok(mut cache) = self.cached.write() {
+                    cache.insert(synchronizer_id.to_string(), live);
+                }
+                return Ok(Some(live));
+            }
+        }
+        let guard = self
+            .cached
+            .read()
+            .map_err(|_| Status::internal("traffic control cache lock poisoned"))?;
+        Ok(guard.get(synchronizer_id).copied())
+    }
+}
+
+/// Validates and handles `TrafficControlService/TrafficControlState` using an optional live
+/// [`TrafficControlState`] store, failing closed when no live sequencer traffic state is available.
+pub(crate) fn handle_traffic_control_with_state(
+    ledger: &ExecutionService,
+    traffic: Option<&TrafficControlState>,
+    method: &MethodDescriptor,
+    request: &DynamicMessage,
+) -> Option<Result<Vec<DynamicMessage>, Status>> {
+    use canton_proto::com::digitalasset::canton::admin::participant::v30 as p30;
+    use prost::Message as _;
+
+    if method.name() != "TrafficControlState" {
+        return None;
+    }
+    Some((|| {
+        let req = p30::TrafficControlStateRequest::decode(request.encode_to_vec().as_slice())
+            .map_err(|e| Status::invalid_argument(format!("invalid request: {e}")))?;
+        let trimmed = req.synchronizer_id.trim();
+        if trimmed.is_empty() {
+            return Err(Status::invalid_argument(
+                "PROTO_DESERIALIZATION_ERROR: FieldNotSet(synchronizer_id)",
+            ));
+        }
+        let Some((prefix, namespace)) = trimmed.split_once("::") else {
+            return Err(Status::invalid_argument(format!(
+                "PROTO_DESERIALIZATION_ERROR: invalid synchronizer_id `{trimmed}`: expected `<id>::<namespace>`"
+            )));
+        };
+        if prefix.is_empty() || namespace.is_empty() {
+            return Err(Status::invalid_argument(format!(
+                "PROTO_DESERIALIZATION_ERROR: invalid synchronizer_id `{trimmed}`: empty identifier or namespace"
+            )));
+        }
+
+        let connected_via_admin = ledger_json_api::admin_state::list_connected_syncs(ledger)
+            .into_iter()
+            .any(|s| s.synchronizer_id == trimmed || s.physical_synchronizer_id == trimmed);
+        let connected_via_ledger = ledger
+            .connected_synchronizers()
+            .into_iter()
+            .any(|(_, sid)| sid == trimmed);
+
+        if !connected_via_admin && !connected_via_ledger {
+            return Err(Status::not_found(format!(
+                "SYNC_SERVICE_NOT_CONNECTED_TO_SYNCHRONIZER: not connected to synchronizer `{trimmed}`"
+            )));
+        }
+
+        let live_state = match traffic {
+            Some(store) => store.lookup(trimmed)?,
+            None => None,
+        };
+        let Some(traffic_state) = live_state else {
+            return Err(Status::failed_precondition(format!(
+                "TRAFFIC_STATE_UNAVAILABLE: no live sequencer traffic state available for synchronizer `{trimmed}`"
+            )));
+        };
+
+        let resp = p30::TrafficControlStateResponse {
+            traffic_state: Some(traffic_state),
+        };
+        let dyn_resp = DynamicMessage::decode(method.output(), resp.encode_to_vec().as_slice())
+            .map_err(|e| Status::internal(format!("response conversion: {e}")))?;
+        Ok(vec![dyn_resp])
+    })())
+}
+
 /// The shared state of the gRPC service.
 pub struct State {
     pub ledger: Arc<ExecutionService>,
@@ -115,6 +478,12 @@ pub struct State {
     pub listener: Listener,
     /// The participant's offset checkpoint cache (`crate::live::CheckpointCache`).
     pub(crate) checkpoints: crate::live::CheckpointCache,
+    /// Per-server key vault backing `VaultService`.
+    pub(crate) vault: Arc<crate::admin_api::VaultState>,
+    /// Live sequencer traffic state provider/cache backing `TrafficControlService`.
+    pub traffic_control: Arc<TrafficControlState>,
+    /// Bounded global concurrency gate for Admin API calls across all connections.
+    pub(crate) admin_concurrency: Arc<tokio::sync::Semaphore>,
     /// The transport limits of the listener.
     pub limits: GrpcLimits,
     /// The Admin API port's authentication (`admin-api.auth-services`); `None` takes every call, as Canton does without auth services.
@@ -152,6 +521,56 @@ impl GrpcService {
         Self::on_with(ledger, Listener::AdminApi, auth)
     }
 
+    /// Constructs a service on `listener` with custom transport [`GrpcLimits`].
+    pub fn with_limits(
+        ledger: Arc<ExecutionService>,
+        listener: Listener,
+        admin_auth: Option<AdminApiAuth>,
+        limits: GrpcLimits,
+    ) -> Self {
+        Self::with_traffic_control(
+            ledger,
+            listener,
+            admin_auth,
+            limits,
+            Arc::new(TrafficControlState::new()),
+        )
+    }
+
+    /// Constructs a service on `listener` with custom [`GrpcLimits`] and a live
+    /// [`TrafficControlState`] store.
+    pub fn with_traffic_control(
+        ledger: Arc<ExecutionService>,
+        listener: Listener,
+        admin_auth: Option<AdminApiAuth>,
+        limits: GrpcLimits,
+        traffic_control: Arc<TrafficControlState>,
+    ) -> Self {
+        let pool = build_descriptor_pool();
+        started_at();
+        let admin_permits = limits.max_admin_in_flight_calls.max(1);
+        Self {
+            state: Arc::new(State {
+                checkpoints: crate::live::CheckpointCache::new(ledger.v2_ledger_end()),
+                vault: Arc::new(crate::admin_api::VaultState::for_participant(
+                    &ledger.participant_id(),
+                )),
+                traffic_control,
+                admin_concurrency: Arc::new(tokio::sync::Semaphore::new(admin_permits)),
+                ledger,
+                pool,
+                listener,
+                limits,
+                admin_auth,
+            }),
+        }
+    }
+
+    /// Returns a handle to the service's [`TrafficControlState`] store.
+    pub fn traffic_control(&self) -> Arc<TrafficControlState> {
+        Arc::clone(&self.state.traffic_control)
+    }
+
     fn on(ledger: Arc<ExecutionService>, listener: Listener) -> Self {
         Self::on_with(ledger, listener, None)
     }
@@ -161,39 +580,117 @@ impl GrpcService {
         listener: Listener,
         admin_auth: Option<AdminApiAuth>,
     ) -> Self {
-        let mut pool =
-            DescriptorPool::decode(canton_proto::FILE_DESCRIPTOR_SET).expect("descriptor set");
-        pool.add_file_descriptor_proto(health_descriptor())
-            .expect("the health service descriptor");
-        started_at();
-        Self {
-            state: Arc::new(State {
-                checkpoints: crate::live::CheckpointCache::new(ledger.v2_ledger_end()),
-                ledger,
-                pool,
-                listener,
-                limits: GrpcLimits::of(listener),
-                admin_auth,
-            }),
-        }
+        Self::with_limits(ledger, listener, admin_auth, GrpcLimits::of(listener))
     }
 }
 
 /// The gRPC status for a failed command submission. The JSON API reports an unknown template from its own lookup
 /// (`TEMPLATES_OR_INTERFACES_NOT_FOUND`, 404); the gRPC command preprocessor reports `COMMAND_PREPROCESSING_FAILED`
-/// (INVALID_ARGUMENT) with `unknown template <id>` (measured).
+/// (INVALID_ARGUMENT) with `unknown template <id>` and `grpc-status-details-bin` (`ErrorInfo` + `RequestInfo`).
 fn submit_status(http_status: u16, body: &[u8], submission_id: Option<&str>) -> Status {
     if let Ok(j) = serde_json::from_slice::<Json>(body) {
         if j["code"] == "TEMPLATES_OR_INTERFACES_NOT_FOUND" {
             if let Some(id) = j.pointer("/resources/0/1").and_then(Json::as_str) {
-                return Status::new(
-                    Code::InvalidArgument,
-                    format!("COMMAND_PREPROCESSING_FAILED(8,00000000): unknown template {id}"),
+                let tid = j
+                    .get("traceId")
+                    .and_then(Json::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("0000000000000000");
+                let corr: String = submission_id
+                    .or_else(|| j.get("correlationId").and_then(Json::as_str))
+                    .unwrap_or("00000000")
+                    .chars()
+                    .take(8)
+                    .collect();
+                let message =
+                    format!("COMMAND_PREPROCESSING_FAILED(8,{corr}): unknown template {id}");
+                let synth = serde_json::json!({
+                    "code": "COMMAND_PREPROCESSING_FAILED",
+                    "cause": format!("unknown template {id}"),
+                    "correlationId": submission_id.or_else(|| j.get("correlationId").and_then(Json::as_str)),
+                    "traceId": tid,
+                    "context": {
+                        "category": "8",
+                        "definite_answer": "false",
+                        "tid": tid,
+                    },
+                    "resources": j.get("resources").cloned().unwrap_or_else(|| serde_json::json!([])),
+                    "errorCategory": 8,
+                    "grpcCodeValue": i32::from(Code::InvalidArgument),
+                });
+                let details = crate::status_details::encode(
+                    i32::from(Code::InvalidArgument),
+                    &message,
+                    &synth,
+                    submission_id,
                 );
+                return Status::with_details(Code::InvalidArgument, message, details.into());
             }
         }
     }
     status_correlated(http_status, body, submission_id)
+}
+
+/// Validates that `ExecuteSubmission*` requests specify a non-`UNSPECIFIED` `hashing_scheme_version`,
+/// returning a structured Canton gRPC `INVALID_ARGUMENT` (`INVALID_FIELD`) with `grpc-status-details-bin`
+/// instead of letting the JSON API's Tapir body validator leak raw HTTP error text.
+fn validate_execute_hashing_scheme(
+    short: &str,
+    proto_req: &Json,
+    submission_id: Option<&str>,
+) -> Result<(), Status> {
+    if !matches!(
+        short,
+        "interactive.InteractiveSubmissionService/ExecuteSubmission"
+            | "interactive.InteractiveSubmissionService/ExecuteSubmissionAndWait"
+            | "interactive.InteractiveSubmissionService/ExecuteSubmissionAndWaitForTransaction"
+    ) {
+        return Ok(());
+    }
+    let missing_or_unspecified = match proto_req.get("hashingSchemeVersion") {
+        None | Some(Json::Null) => true,
+        Some(Json::Number(n)) => n.as_i64() == Some(0),
+        Some(Json::String(s)) => {
+            s.is_empty() || s == "0" || s == "HASHING_SCHEME_VERSION_UNSPECIFIED"
+        }
+        _ => false,
+    };
+    if !missing_or_unspecified {
+        return Ok(());
+    }
+    let corr: String = submission_id
+        .unwrap_or("00000000")
+        .chars()
+        .take(8)
+        .collect();
+    let cause = "The submitted command has a field with invalid value: Invalid field hashing_scheme_version: Hashing scheme version must be specified";
+    let message = format!("INVALID_FIELD(8,{corr}): {cause}");
+    let body = serde_json::json!({
+        "code": "INVALID_FIELD",
+        "cause": cause,
+        "correlationId": submission_id,
+        "traceId": "0000000000000000",
+        "context": {
+            "category": "8",
+            "definite_answer": "false",
+            "field_name": "hashing_scheme_version",
+            "tid": "0000000000000000",
+        },
+        "resources": [],
+        "errorCategory": 8,
+        "grpcCodeValue": i32::from(Code::InvalidArgument),
+    });
+    let details = crate::status_details::encode(
+        i32::from(Code::InvalidArgument),
+        &message,
+        &body,
+        submission_id,
+    );
+    Err(Status::with_details(
+        Code::InvalidArgument,
+        message,
+        details.into(),
+    ))
 }
 
 /// The submission id a command, reassignment or execute request names: the correlation id of its errors in Canton
@@ -286,16 +783,26 @@ const ADMIN_PACKAGE: &str = "com.digitalasset.canton.";
 ///
 /// [CANTON-NOTE: INVARIANT] Every entry of the server that reaches `crate::admin_api` calls this first: `invoke` (unary and
 /// server streaming), the `Ping` branch of [`Unary`] and [`ClientStreaming`]. The Admin handlers themselves take no token.
+fn is_known_health_service(state: &State, service: &str) -> bool {
+    service.is_empty()
+        || service == crate::reflection::V1_SERVICE
+        || service == crate::reflection::V1ALPHA_SERVICE
+        || state.pool.get_service_by_name(service).is_some()
+}
+
 fn authorize_admin(
     state: &State,
     method: &MethodDescriptor,
     authorization: Option<&str>,
 ) -> Result<(), Status> {
-    if !method
-        .parent_service()
-        .full_name()
-        .starts_with(ADMIN_PACKAGE)
-    {
+    let svc = method.parent_service().full_name();
+    // [CANTON-NOTE: SEMANTICS] `ApiInfoService/GetApiInfo` is an unauthenticated preflight RPC
+    // on both Ledger API and Admin API ports (used by Canton 3.7.2 Console `remote-participants`
+    // to detect port misconfigurations before authenticating).
+    if svc == "com.digitalasset.canton.connection.v30.ApiInfoService" {
+        return Ok(());
+    }
+    if !svc.starts_with(ADMIN_PACKAGE) {
         return Ok(());
     }
     if state.listener == Listener::AdminApi {
@@ -322,6 +829,20 @@ fn invoke(
     otel_parent: Option<String>,
 ) -> Result<Vec<DynamicMessage>, Status> {
     authorize_admin(state, method, authorization.as_deref())?;
+    // [CANTON-NOTE: SEMANTICS] `com.digitalasset.canton.connection.v30.ApiInfoService/GetApiInfo`
+    // returns `CantonGrpcUtil.ApiName` (`"ledger-api"` on Ledger API, `"admin-api"` on Admin API)
+    // for official Canton 3.7.2 Console `remote-participants` preflight.
+    if method.parent_service().full_name()
+        == "com.digitalasset.canton.connection.v30.ApiInfoService"
+        && method.name() == "GetApiInfo"
+    {
+        let api_name = match state.listener {
+            Listener::LedgerApi => "ledger-api",
+            Listener::AdminApi => "admin-api",
+        };
+        let out = serde_json::json!({ "name": api_name });
+        return Ok(vec![from_json(&method.output(), out)?]);
+    }
     let short = method
         .parent_service()
         .full_name()
@@ -338,8 +859,20 @@ fn invoke(
         ) {
             return res;
         }
+    } else if method.parent_service().full_name()
+        == "com.digitalasset.canton.admin.participant.v30.TrafficControlService"
+    {
+        if let Some(res) = handle_traffic_control_with_state(
+            &state.ledger,
+            Some(&state.traffic_control),
+            method,
+            request,
+        ) {
+            return res;
+        }
     } else if let Some(res) = crate::admin_api::handle_admin_unary(
         &state.ledger,
+        &state.vault,
         method,
         request,
         started_at(),
@@ -347,24 +880,30 @@ fn invoke(
     ) {
         return res;
     }
-    // [CANTON-NOTE: SEMANTICS] `grpc.health.v1.Health/Check`: this node is up and serving (what the health probes of a container ask the Admin API of a Canton node).
+    // [CANTON-NOTE: SEMANTICS] `grpc.health.v1.Health/Check`: return `SERVING` for `""` and
+    // registered services, and `NOT_FOUND` for unknown service names per the gRPC Health spec.
     if method.parent_service().full_name() == "grpc.health.v1.Health" && method.name() == "Check" {
+        let svc = request
+            .get_field_by_name("service")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        if !is_known_health_service(state, &svc) {
+            return Err(Status::not_found(format!("unknown service: {svc}")));
+        }
         let out = serde_json::json!({ "status": "SERVING" });
         return Ok(vec![from_json(&method.output(), out)?]);
     }
     let proto_req = to_json(request);
     let canton_req = proto_to_canton(&method.input(), &proto_req);
+    validate_execute_hashing_scheme(&short, &proto_req, submission_id(&canton_req))?;
     if short == "admin.PartyManagementService/GetParties" {
         return get_parties(state, method, &canton_req, &authorization);
     }
     let plan = table::plan(&short, &canton_req, &proto_req).ok_or_else(|| {
         Status::unimplemented(format!("{short} is not implemented by this server"))
     })?;
-    let mut query_params = HashMap::new();
-    for (k, v) in &plan.query {
-        query_params.insert(k.clone(), v.clone());
-    }
-    let mut headers = HashMap::new();
+    let query_params: HashMap<String, String> = plan.query.into_iter().collect();
+    let mut headers = HashMap::with_capacity(5);
     headers.insert(
         ledger_json_api::observability::VIA_GRPC_HEADER.to_string(),
         "1".to_string(),
@@ -407,8 +946,9 @@ fn invoke(
     };
     // values come back as `Value`/`Record` messages; labels and record ids only when the request asks for `verbose`
     let verbose = wants_verbose(&canton_req)
-        || (short
-            == "interactive.InteractiveSubmissionService/ExecuteSubmissionAndWaitForTransaction"
+        || ((short == "CommandService/SubmitAndWaitForTransaction"
+            || short
+                == "interactive.InteractiveSubmissionService/ExecuteSubmissionAndWaitForTransaction")
             && canton_req.get("transactionFormat").is_none());
     let resp = ledger_json_api::v2_updates::with_unbounded_stream_list(|| {
         ledger_json_api::v2_commands::with_proto_values(verbose, || {
@@ -531,6 +1071,59 @@ pub(crate) async fn invoke_blocking_with_otel(
     .map_err(|e| Status::internal(format!("gRPC blocking worker failed: {e}")))?
 }
 
+/// Per-call request metadata, tracing context, and start timestamp shared by Unary, ServerStreaming, and ClientStreaming.
+struct CallMeta {
+    name: String,
+    peer: String,
+    authorization: Option<String>,
+    grpc_trace: crate::otel_layer::GrpcTraceContext,
+    trace: Option<String>,
+    started: std::time::Instant,
+}
+
+impl CallMeta {
+    fn begin<T>(state: &State, method: &MethodDescriptor, request: &Request<T>) -> Self {
+        let started = std::time::Instant::now();
+        let authorization = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let otel_enabled = state.ledger.observability.is_otel_enabled();
+        let grpc_trace = crate::otel_layer::extract_grpc_trace(request.metadata(), otel_enabled);
+        let name = format!("{}/{}", method.parent_service().full_name(), method.name());
+        let peer = format!(
+            "grpc:/{}",
+            request
+                .remote_addr()
+                .map_or_else(|| "unknown".to_string(), |a| a.to_string())
+        );
+        let trace =
+            ledger_json_api::http::call_traceparent(grpc_trace.client_traceparent.as_deref());
+        ledger_json_api::http::log_call(&name, &peer, trace.as_deref(), None);
+        Self {
+            name,
+            peer,
+            authorization,
+            grpc_trace,
+            trace,
+            started,
+        }
+    }
+
+    fn finish<T>(&self, state: &State, result: &Result<T, Status>) {
+        finish_call(
+            state,
+            &self.name,
+            &self.peer,
+            self.trace.as_deref(),
+            Some(&self.grpc_trace),
+            result,
+            self.started,
+        );
+    }
+}
+
 struct Unary {
     state: Arc<State>,
     method: MethodDescriptor,
@@ -541,26 +1134,14 @@ impl UnaryService<DynamicMessage> for Unary {
     type Future = BoxFuture<Result<Response<DynamicMessage>, Status>>;
 
     fn call(&mut self, request: Request<DynamicMessage>) -> Self::Future {
-        let (state, method) = (std::sync::Arc::clone(&self.state), self.method.clone());
-        let started = std::time::Instant::now();
+        let (state, method) = (Arc::clone(&self.state), self.method.clone());
         Box::pin(async move {
-            let authorization = request
-                .metadata()
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .map(String::from);
-            let otel_enabled = state.ledger.observability.is_otel_enabled();
-            let grpc_trace =
-                crate::otel_layer::extract_grpc_trace(request.metadata(), otel_enabled);
-            let (name, peer) = call_identity(&method, &request);
-            let trace =
-                ledger_json_api::http::call_traceparent(grpc_trace.client_traceparent.as_deref());
-            ledger_json_api::http::log_call(&name, &peer, trace.as_deref(), None);
+            let meta = CallMeta::begin(&state, &method, &request);
             let items = if method.parent_service().full_name()
                 == "com.digitalasset.canton.admin.participant.v30.PingService"
                 && method.name() == "Ping"
             {
-                match authorize_admin(&state, &method, authorization.as_deref()) {
+                match authorize_admin(&state, &method, meta.authorization.as_deref()) {
                     Ok(()) => {
                         crate::admin_api::handle_ping(&state.ledger, &method, request.get_ref())
                             .await
@@ -573,21 +1154,13 @@ impl UnaryService<DynamicMessage> for Unary {
                     Arc::clone(&state),
                     method,
                     request.into_inner(),
-                    authorization,
-                    grpc_trace.client_traceparent.clone(),
-                    grpc_trace.otel_parent_header(),
+                    meta.authorization.clone(),
+                    meta.grpc_trace.client_traceparent.clone(),
+                    meta.grpc_trace.otel_parent_header(),
                 )
                 .await
             };
-            finish_call(
-                &state,
-                &name,
-                &peer,
-                trace.as_deref(),
-                Some(&grpc_trace),
-                &items,
-                started,
-            );
+            meta.finish(&state, &items);
             let items = items?;
             items
                 .into_iter()
@@ -596,19 +1169,6 @@ impl UnaryService<DynamicMessage> for Unary {
                 .ok_or_else(|| Status::internal("no response"))
         })
     }
-}
-
-/// The call's name (`com.daml.ledger.api.v2.UpdateService/GetUpdates`) and who made it (`grpc:/172.24.0.4:59484`), for the request log.
-fn call_identity(method: &MethodDescriptor, request: &Request<DynamicMessage>) -> (String, String) {
-    (
-        format!("{}/{}", method.parent_service().full_name(), method.name()),
-        format!(
-            "grpc:/{}",
-            request
-                .remote_addr()
-                .map_or_else(|| "unknown".to_string(), |a| a.to_string())
-        ),
-    )
 }
 
 /// How the answer of a call ends in the request log: Canton's `sending response ` for an answer, the status code of a refusal.
@@ -657,21 +1217,41 @@ impl ServerStreamingService<DynamicMessage> for Streaming {
     type Future = BoxFuture<Result<Response<BoxStream>, Status>>;
 
     fn call(&mut self, request: Request<DynamicMessage>) -> Self::Future {
-        let (state, method) = (std::sync::Arc::clone(&self.state), self.method.clone());
-        let started = std::time::Instant::now();
+        let (state, method) = (Arc::clone(&self.state), self.method.clone());
         Box::pin(async move {
-            let authorization = request
-                .metadata()
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .map(String::from);
-            let otel_enabled = state.ledger.observability.is_otel_enabled();
-            let grpc_trace =
-                crate::otel_layer::extract_grpc_trace(request.metadata(), otel_enabled);
-            let (name, peer) = call_identity(&method, &request);
-            let trace =
-                ledger_json_api::http::call_traceparent(grpc_trace.client_traceparent.as_deref());
-            ledger_json_api::http::log_call(&name, &peer, trace.as_deref(), None);
+            let meta = CallMeta::begin(&state, &method, &request);
+
+            // [CANTON-NOTE: SEMANTICS] `grpc.health.v1.Health/Watch`: send initial status
+            // (`SERVING` for `""` or registered services, `SERVICE_UNKNOWN` for unknown services)
+            // and keep the stream open until the client disconnects.
+            if method.parent_service().full_name() == "grpc.health.v1.Health"
+                && method.name() == "Watch"
+            {
+                let svc = request
+                    .get_ref()
+                    .get_field_by_name("service")
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                let status_str = if is_known_health_service(&state, &svc) {
+                    "SERVING"
+                } else {
+                    "SERVICE_UNKNOWN"
+                };
+                let initial = from_json(
+                    &method.output(),
+                    serde_json::json!({ "status": status_str }),
+                );
+                meta.finish(&state, &initial);
+                let initial = initial?;
+                let (tx, rx) = tokio::sync::mpsc::channel::<Result<DynamicMessage, Status>>(4);
+                tokio::spawn(async move {
+                    if tx.send(Ok(initial)).await.is_ok() {
+                        tx.closed().await;
+                    }
+                });
+                let stream: BoxStream = Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx));
+                return Ok(Response::new(stream));
+            }
 
             let is_get_updates = method.parent_service().full_name()
                 == "com.daml.ledger.api.v2.UpdateService"
@@ -702,22 +1282,21 @@ impl ServerStreamingService<DynamicMessage> for Streaming {
                     Arc::clone(&state),
                     method.clone(),
                     request.clone(),
-                    authorization.clone(),
-                    grpc_trace.client_traceparent.clone(),
-                    grpc_trace.otel_parent_header(),
+                    meta.authorization.clone(),
+                    meta.grpc_trace.client_traceparent.clone(),
+                    meta.grpc_trace.otel_parent_header(),
                 )
                 .await;
-                finish_call(
-                    &state,
-                    &name,
-                    &peer,
-                    trace.as_deref(),
-                    Some(&grpc_trace),
-                    &initial,
-                    started,
-                );
+                meta.finish(&state, &initial);
                 let (tx, rx) = tokio::sync::mpsc::channel::<Result<DynamicMessage, Status>>(64);
-                crate::live::tail_completions(state, method, request, authorization, initial?, tx);
+                crate::live::tail_completions(
+                    state,
+                    method,
+                    request,
+                    meta.authorization,
+                    initial?,
+                    tx,
+                );
                 let stream: BoxStream = Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx));
                 return Ok(Response::new(stream));
             }
@@ -732,20 +1311,12 @@ impl ServerStreamingService<DynamicMessage> for Streaming {
                     Arc::clone(&state),
                     method.clone(),
                     request.into_inner(),
-                    authorization,
-                    grpc_trace.client_traceparent.clone(),
-                    grpc_trace.otel_parent_header(),
+                    meta.authorization.clone(),
+                    meta.grpc_trace.client_traceparent.clone(),
+                    meta.grpc_trace.otel_parent_header(),
                 )
                 .await;
-                finish_call(
-                    &state,
-                    &name,
-                    &peer,
-                    trace.as_deref(),
-                    Some(&grpc_trace),
-                    &items,
-                    started,
-                );
+                meta.finish(&state, &items);
                 let items = items?;
                 let stream: BoxStream = Box::pin(tokio_stream::iter(items.into_iter().map(Ok)));
                 return Ok(Response::new(stream));
@@ -757,23 +1328,16 @@ impl ServerStreamingService<DynamicMessage> for Streaming {
                 Arc::clone(&state),
                 method.clone(),
                 init_req,
-                authorization.clone(),
-                grpc_trace.client_traceparent.clone(),
-                grpc_trace.otel_parent_header(),
+                meta.authorization.clone(),
+                meta.grpc_trace.client_traceparent.clone(),
+                meta.grpc_trace.otel_parent_header(),
             )
             .await;
-            finish_call(
-                &state,
-                &name,
-                &peer,
-                trace.as_deref(),
-                Some(&grpc_trace),
-                &initial_items,
-                started,
-            );
+            meta.finish(&state, &initial_items);
             let initial_items = initial_items?;
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<DynamicMessage, Status>>(64);
             let base_req = request.into_inner();
+            let authorization = meta.authorization;
             let mut auth = ledger_json_api::auth_stream::StreamAuthorization::capture(
                 &state.ledger,
                 authorization.as_deref(),
@@ -852,69 +1416,63 @@ impl ClientStreamingService<DynamicMessage> for ClientStreaming {
     type Future = BoxFuture<Result<Response<DynamicMessage>, Status>>;
 
     fn call(&mut self, request: Request<tonic::Streaming<DynamicMessage>>) -> Self::Future {
-        let (state, method) = (std::sync::Arc::clone(&self.state), self.method.clone());
-        let started = std::time::Instant::now();
+        let (state, method) = (Arc::clone(&self.state), self.method.clone());
         Box::pin(async move {
-            let service_name = format!("{}/{}", method.parent_service().full_name(), method.name());
-            let peer = format!(
-                "grpc:/{}",
-                request
-                    .remote_addr()
-                    .map_or_else(|| "unknown".to_string(), |a| a.to_string())
-            );
-            let otel_enabled = state.ledger.observability.is_otel_enabled();
-            let grpc_trace =
-                crate::otel_layer::extract_grpc_trace(request.metadata(), otel_enabled);
-            let trace =
-                ledger_json_api::http::call_traceparent(grpc_trace.client_traceparent.as_deref());
-            ledger_json_api::http::log_call(&service_name, &peer, trace.as_deref(), None);
+            let meta = CallMeta::begin(&state, &method, &request);
 
             // before a frame of the stream is read: an unauthenticated caller does not get to upload
-            let authorization = request
-                .metadata()
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .map(String::from);
-            if let Err(denied) = authorize_admin(&state, &method, authorization.as_deref()) {
-                let result: Result<DynamicMessage, Status> = Err(denied);
-                finish_call(
-                    &state,
-                    &service_name,
-                    &peer,
-                    trace.as_deref(),
-                    Some(&grpc_trace),
-                    &result,
-                    started,
-                );
-                return result.map(Response::new);
-            }
-
-            let mut stream = request.into_inner();
-            let mut frames = Vec::new();
-            while let Some(msg) = stream.message().await? {
-                frames.push(msg);
-            }
-            let ledger = std::sync::Arc::clone(&state.ledger);
-            let worker_method = method.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                crate::admin_api::handle_admin_client_streaming(&ledger, &worker_method, frames)
-            })
-            .await
-            .map_err(|e| Status::internal(format!("gRPC client-streaming worker failed: {e}")))?
-            .unwrap_or_else(|| {
-                Err(Status::unimplemented(format!(
-                    "{service_name} is not implemented by this server"
-                )))
-            });
-            finish_call(
-                &state,
-                &service_name,
-                &peer,
-                trace.as_deref(),
-                Some(&grpc_trace),
-                &result,
-                started,
-            );
+            let result: Result<DynamicMessage, Status> = if let Err(denied) =
+                authorize_admin(&state, &method, meta.authorization.as_deref())
+            {
+                Err(denied)
+            } else {
+                let max_stream_bytes = state.limits.max_client_stream_bytes;
+                let max_stream_frames = state.limits.max_client_stream_frames;
+                let mut stream = request.into_inner();
+                let mut frames = Vec::new();
+                let mut total_bytes: usize = 0;
+                let mut limit_err = None;
+                while let Some(msg) = stream.message().await? {
+                    if frames.len() >= max_stream_frames {
+                        limit_err = Some(Status::resource_exhausted(format!(
+                            "client stream exceeded maximum frame count ({max_stream_frames})"
+                        )));
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(prost::Message::encoded_len(&msg));
+                    if total_bytes > max_stream_bytes {
+                        limit_err = Some(Status::resource_exhausted(format!(
+                            "client stream exceeded maximum total size ({max_stream_bytes} bytes)"
+                        )));
+                        break;
+                    }
+                    frames.push(msg);
+                }
+                if let Some(err) = limit_err {
+                    Err(err)
+                } else {
+                    let ledger = Arc::clone(&state.ledger);
+                    let worker_method = method.clone();
+                    let service_name = meta.name.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::admin_api::handle_admin_client_streaming(
+                            &ledger,
+                            &worker_method,
+                            frames,
+                        )
+                    })
+                    .await
+                    .map_err(|e| {
+                        Status::internal(format!("gRPC client-streaming worker failed: {e}"))
+                    })?
+                    .unwrap_or_else(|| {
+                        Err(Status::unimplemented(format!(
+                            "{service_name} is not implemented by this server"
+                        )))
+                    })
+                }
+            };
+            meta.finish(&state, &result);
             result.map(Response::new)
         })
     }
@@ -933,6 +1491,16 @@ impl tower::Service<http::Request<tonic::body::Body>> for GrpcService {
         let state = std::sync::Arc::clone(&self.state);
         Box::pin(async move {
             let path = req.uri().path().to_string();
+            if crate::reflection::is_reflection_path(&path) {
+                let response = crate::reflection::handle_reflection(
+                    state.pool.clone(),
+                    req,
+                    state.limits.max_inbound_message_size,
+                    state.limits.max_outbound_message_size,
+                )
+                .await;
+                return Ok(response);
+            }
             let method = path
                 .strip_prefix('/')
                 .and_then(|p| p.split_once('/'))
@@ -941,13 +1509,41 @@ impl tower::Service<http::Request<tonic::body::Body>> for GrpcService {
                         .pool
                         .get_service_by_name(svc)
                         .and_then(|s| s.methods().find(|x| x.name() == m))
+                })
+                .or_else(|| {
+                    (path
+                        == "/com.daml.ledger.api.v2.interactive.InteractiveSubmissionService/GetPreferredPackageVersion")
+                        .then(|| compat_preferred_package_version_method(&state.pool))
+                        .flatten()
                 });
             let Some(method) = method else {
                 return Ok(Status::unimplemented(format!("unknown method {path}")).into_http());
             };
-            let limit = state.limits.max_inbound_message_size;
-            let mut grpc =
-                Grpc::new(DynCodec::new(method.input())).max_decoding_message_size(limit);
+            // [CANTON-NOTE: DEFENSIVE] Gate Admin API calls behind a bounded global semaphore
+            // before decoding request bodies to prevent 64 MiB concurrent memory amplification.
+            let _admin_permit = if method
+                .parent_service()
+                .full_name()
+                .starts_with(ADMIN_PACKAGE)
+            {
+                match Arc::clone(&state.admin_concurrency).try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        return Ok(Status::resource_exhausted(format!(
+                            "Admin API in-flight concurrency limit ({}) exceeded",
+                            state.limits.max_admin_in_flight_calls
+                        ))
+                        .into_http());
+                    }
+                }
+            } else {
+                None
+            };
+            let inbound_limit = state.limits.max_inbound_message_size;
+            let outbound_limit = state.limits.max_outbound_message_size;
+            let mut grpc = Grpc::new(DynCodec::new(method.input()))
+                .max_decoding_message_size(inbound_limit)
+                .max_encoding_message_size(outbound_limit);
             let response = if method.is_server_streaming() {
                 grpc.server_streaming(Streaming { state, method }, req)
                     .await
@@ -957,7 +1553,10 @@ impl tower::Service<http::Request<tonic::body::Body>> for GrpcService {
             } else {
                 grpc.unary(Unary { state, method }, req).await
             };
-            Ok(crate::limits::as_resource_exhausted(response, limit))
+            Ok(crate::limits::as_resource_exhausted(
+                response,
+                inbound_limit,
+            ))
         })
     }
 }
@@ -1021,15 +1620,27 @@ pub async fn serve_listener(
     ledger: Arc<ExecutionService>,
     listener: tokio::net::TcpListener,
 ) -> Result<(), tonic::transport::Error> {
+    serve_listener_with_limits(ledger, listener, GrpcLimits::LEDGER_API).await
+}
+
+/// Serves gRPC on an already bound listener with custom [`GrpcLimits`].
+pub async fn serve_listener_with_limits(
+    ledger: Arc<ExecutionService>,
+    listener: tokio::net::TcpListener,
+    limits: GrpcLimits,
+) -> Result<(), tonic::transport::Error> {
     if !ledger.admin_ports().contains_key("ledger") && !ledger.admin_ports().contains_key("admin") {
         if let Ok(a) = listener.local_addr() {
             ledger.set_admin_port("ledger", a.port());
         }
     }
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-    GrpcLimits::LEDGER_API
+    limits
         .server()
-        .serve_with_incoming(GrpcService::new(ledger), incoming)
+        .serve_with_incoming(
+            GrpcService::with_limits(ledger, Listener::LedgerApi, None, limits),
+            incoming,
+        )
         .await
 }
 
@@ -1048,6 +1659,34 @@ pub async fn serve_admin_listener_with(
     listener: tokio::net::TcpListener,
     auth: Option<AdminApiAuth>,
 ) -> Result<(), Status> {
+    serve_admin_listener_with_limits(ledger, listener, auth, GrpcLimits::ADMIN_API).await
+}
+
+/// [`serve_admin_listener_with`] with custom [`GrpcLimits`].
+pub async fn serve_admin_listener_with_limits(
+    ledger: Arc<ExecutionService>,
+    listener: tokio::net::TcpListener,
+    auth: Option<AdminApiAuth>,
+    limits: GrpcLimits,
+) -> Result<(), Status> {
+    serve_admin_listener_with_traffic_control(
+        ledger,
+        listener,
+        auth,
+        limits,
+        Arc::new(TrafficControlState::new()),
+    )
+    .await
+}
+
+/// [`serve_admin_listener_with_limits`] with a shared live [`TrafficControlState`] store.
+pub async fn serve_admin_listener_with_traffic_control(
+    ledger: Arc<ExecutionService>,
+    listener: tokio::net::TcpListener,
+    auth: Option<AdminApiAuth>,
+    limits: GrpcLimits,
+    traffic_control: Arc<TrafficControlState>,
+) -> Result<(), Status> {
     if let Ok(a) = listener.local_addr() {
         ledger.set_admin_port("admin", a.port());
     }
@@ -1056,9 +1695,18 @@ pub async fn serve_admin_listener_with(
         .await
         .map_err(|e| Status::internal(format!("admin setup task panicked: {e}")))??;
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-    GrpcLimits::ADMIN_API
+    limits
         .server()
-        .serve_with_incoming(GrpcService::for_admin_api_with(ledger, auth), incoming)
+        .serve_with_incoming(
+            GrpcService::with_traffic_control(
+                ledger,
+                Listener::AdminApi,
+                auth,
+                limits,
+                traffic_control,
+            ),
+            incoming,
+        )
         .await
         .map_err(|e| Status::internal(e.to_string()))
 }

@@ -66,8 +66,12 @@ pub fn versioned(data: Vec<u8>, version: i32) -> Vec<u8> {
 }
 
 /// The data of a serialized `UntypedVersionedMessage` and its version.
+///
+/// [CANTON-NOTE: DEFENSIVE] Uses `canton_proto::depth::decode` so deeply nested unknown
+/// `StartGroup` tags in untrusted wire bytes cannot cause stack overflow under
+/// `prost/no-recursion-limit` (`RT-049`).
 pub fn unversioned(bytes: &[u8]) -> Option<(Vec<u8>, i32)> {
-    let m = UntypedVersionedMessage::decode(bytes).ok()?;
+    let m = canton_proto::depth::decode::<UntypedVersionedMessage>(bytes).ok()?;
     match m.wrapper? {
         Wrapper::Data(d) => Some((d, m.version)),
     }
@@ -351,6 +355,11 @@ impl Ed25519Key {
         ed25519_dalek::SigningKey::from_pkcs8_der(der)
             .ok()
             .map(Self::from_signing_key)
+    }
+
+    /// The Ed25519 verifying (public) key corresponding to this signing key.
+    pub fn verifying_key(&self) -> ed25519_dalek::VerifyingKey {
+        self.key.verifying_key()
     }
 
     pub fn public_key(&self, usages: &[SigningKeyUsage]) -> SigningPublicKey {

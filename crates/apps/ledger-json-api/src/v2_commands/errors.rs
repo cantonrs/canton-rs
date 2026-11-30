@@ -33,6 +33,32 @@ pub(crate) enum Kind {
     },
 }
 
+/// Shorthand for a `Kind::Ctx` error with `submission = false, definite = true, field = None`.
+pub(crate) fn ctx_error(
+    status: u16,
+    code: &str,
+    cause: String,
+    category: u64,
+    grpc: u64,
+    retry: Option<&'static str>,
+    resources: Json,
+) -> HttpResponse {
+    canton_error(
+        Kind::Ctx {
+            submission: false,
+            definite: true,
+            field: None,
+            retry,
+        },
+        status,
+        code,
+        cause,
+        category,
+        grpc,
+        resources,
+    )
+}
+
 /// Canton's JSON error body (`JsCantonError`).
 pub(crate) fn canton_error(
     kind: Kind,

@@ -27,12 +27,15 @@ pub use io::{
 };
 pub use jsonl::{parse_jsonl_history_events, parse_jsonl_history_reader};
 #[cfg(feature = "postgres")]
-pub use pg::{collect_pg_storage_stats, export_pg_range_to_segment, read_pg_archive_identity, PgArchiveIdentity};
+pub use pg::{
+    collect_pg_storage_stats, export_pg_range_to_segment, read_pg_archive_identity,
+    PgArchiveIdentity,
+};
 pub use replay::{staged_replay, staged_replay_dir_streaming};
 pub use verify::{
     build_cold_segment, compute_acs_state_root, ensure_prunable_coverage,
-    ensure_prunable_coverage_from, hash_payload_json, verify_archive_chain,
-    verify_archive_signer, verify_single_segment,
+    ensure_prunable_coverage_from, hash_payload_json, verify_archive_chain, verify_archive_signer,
+    verify_single_segment,
 };
 
 /// Domain error enum for cold archive export, verification, and staged replay.

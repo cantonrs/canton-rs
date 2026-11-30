@@ -47,17 +47,27 @@ pub(crate) fn format_bind_addr(bind: &str, port: u16) -> String {
     }
 }
 
+/// Validates bind/port against `E2`/`E3` and binds a [`TcpListener`] with a diagnostic label.
+pub(crate) async fn bind_labeled_http_listener(
+    bind: &str,
+    port: u16,
+    allow_non_loopback: bool,
+    label: &str,
+) -> Result<TcpListener, String> {
+    validate_bind_and_port(bind, port, allow_non_loopback)?;
+    let addr = format_bind_addr(bind, port);
+    TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("failed to bind {label} HTTP listener on {addr}: {e}"))
+}
+
 /// Validates bind/port against `E2`/`E3` and binds a [`TcpListener`] for Streamable HTTP MCP.
 pub(crate) async fn bind_http_listener(
     bind: &str,
     port: u16,
     allow_non_loopback: bool,
 ) -> Result<TcpListener, String> {
-    validate_bind_and_port(bind, port, allow_non_loopback)?;
-    let addr = format_bind_addr(bind, port);
-    TcpListener::bind(&addr)
-        .await
-        .map_err(|e| format!("failed to bind MCP HTTP listener on {addr}: {e}"))
+    bind_labeled_http_listener(bind, port, allow_non_loopback, "MCP").await
 }
 
 /// Runs the Stateless Streamable HTTP MCP server until `shutdown` is notified, then drains
@@ -126,23 +136,46 @@ pub(crate) async fn serve_http(
     Ok(())
 }
 
-struct ParsedHttpHead {
-    method: String,
-    path: String,
-    headers: BTreeMap<String, String>,
-    content_length: Option<usize>,
-    chunked: bool,
-    leftover: Vec<u8>,
+/// Parsed HTTP/1.x request head shared by local loopback servers (`canton-rs mcp` and `canton-rs ui`).
+pub(crate) struct ParsedHttpHead {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) content_length: Option<usize>,
+    pub(crate) chunked: bool,
+    pub(crate) leftover: Vec<u8>,
 }
 
-enum HeadReadError {
+/// Error returned while reading and validating an HTTP/1.x request head.
+pub(crate) enum HeadReadError {
     EmptyEof,
     BadRequest(String),
     Forbidden(String),
     HeadersTooLarge,
+    NotImplemented(String),
 }
 
-async fn read_http_head(stream: &mut TcpStream) -> Result<ParsedHttpHead, HeadReadError> {
+/// Per-server policy differences for [`read_http_head_with_policy`].
+#[derive(Clone, Copy)]
+pub(crate) struct HeadParsePolicy {
+    pub(crate) allow_chunked: bool,
+    pub(crate) allow_pseudo_authority: bool,
+    pub(crate) duplicate_host_is_forbidden: bool,
+    pub(crate) reject_te_message: &'static str,
+}
+
+const MCP_HEAD_POLICY: HeadParsePolicy = HeadParsePolicy {
+    allow_chunked: true,
+    allow_pseudo_authority: false,
+    duplicate_host_is_forbidden: false,
+    reject_te_message: "unsupported Transfer-Encoding value (only 'chunked' is accepted)",
+};
+
+/// Reads and strictly validates an HTTP/1.x request head under the given [`HeadParsePolicy`].
+pub(crate) async fn read_http_head_with_policy(
+    stream: &mut TcpStream,
+    policy: HeadParsePolicy,
+) -> Result<ParsedHttpHead, HeadReadError> {
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
     let header_end = loop {
@@ -158,7 +191,7 @@ async fn read_http_head(stream: &mut TcpStream) -> Result<ParsedHttpHead, HeadRe
             Err(_) => {
                 return Err(HeadReadError::BadRequest(
                     "request header timeout".to_string(),
-                ))
+                ));
             }
         };
         if n == 0 {
@@ -208,16 +241,43 @@ async fn read_http_head(stream: &mut TcpStream) -> Result<ParsedHttpHead, HeadRe
         if line.is_empty() {
             continue;
         }
-        let Some((k, v)) = line.split_once(':') else {
+        let Some((raw_key, raw_val)) = (if policy.allow_pseudo_authority {
+            if let Some(rest) = line.strip_prefix(':') {
+                rest.split_once(':').map(|(k, v)| (format!(":{k}"), v))
+            } else {
+                line.split_once(':').map(|(k, v)| (k.to_string(), v))
+            }
+        } else {
+            line.split_once(':').map(|(k, v)| (k.to_string(), v))
+        }) else {
             return Err(HeadReadError::BadRequest(
                 "malformed HTTP header line".to_string(),
             ));
         };
-        let key = k.trim().to_ascii_lowercase();
-        let val = v.trim().to_string();
-        if key == "host" && headers.contains_key("host") {
+        let key = raw_key.trim().to_ascii_lowercase();
+        if policy.allow_pseudo_authority && (key.is_empty() || key == ":") {
             return Err(HeadReadError::BadRequest(
-                "duplicate Host header".to_string(),
+                "malformed empty HTTP header name".to_string(),
+            ));
+        }
+        let val = raw_val.trim().to_string();
+        if key == "host" && headers.contains_key("host") {
+            return if policy.duplicate_host_is_forbidden {
+                Err(HeadReadError::Forbidden(
+                    "duplicate Host header (DNS rebinding protection)".to_string(),
+                ))
+            } else {
+                Err(HeadReadError::BadRequest(
+                    "duplicate Host header".to_string(),
+                ))
+            };
+        }
+        if policy.allow_pseudo_authority
+            && key == ":authority"
+            && headers.contains_key(":authority")
+        {
+            return Err(HeadReadError::Forbidden(
+                "duplicate :authority header (DNS rebinding protection)".to_string(),
             ));
         }
         if key == "origin" && headers.contains_key("origin") {
@@ -244,18 +304,22 @@ async fn read_http_head(stream: &mut TcpStream) -> Result<ParsedHttpHead, HeadRe
             content_length = Some(parsed);
         }
         if key == "transfer-encoding" {
-            if has_transfer_encoding {
-                return Err(HeadReadError::BadRequest(
-                    "duplicate Transfer-Encoding header".to_string(),
-                ));
-            }
-            has_transfer_encoding = true;
-            if val.eq_ignore_ascii_case("chunked") {
-                chunked = true;
+            if policy.allow_chunked {
+                if has_transfer_encoding {
+                    return Err(HeadReadError::BadRequest(
+                        "duplicate Transfer-Encoding header".to_string(),
+                    ));
+                }
+                has_transfer_encoding = true;
+                if val.eq_ignore_ascii_case("chunked") {
+                    chunked = true;
+                } else {
+                    return Err(HeadReadError::BadRequest(
+                        policy.reject_te_message.to_string(),
+                    ));
+                }
             } else {
-                return Err(HeadReadError::BadRequest(
-                    "unsupported Transfer-Encoding value (only 'chunked' is accepted)".to_string(),
-                ));
+                has_transfer_encoding = true;
             }
         }
         headers.insert(key, val);
@@ -263,10 +327,18 @@ async fn read_http_head(stream: &mut TcpStream) -> Result<ParsedHttpHead, HeadRe
 
     // [CANTON-NOTE: DEFENSIVE] RFC 9112 §6.3 / RT-015: reject any request carrying both
     // Transfer-Encoding and Content-Length to prevent request smuggling.
-    if has_transfer_encoding && content_length.is_some() {
-        return Err(HeadReadError::BadRequest(
-            "conflicting Transfer-Encoding and Content-Length headers (RFC 9112 §6.3)".to_string(),
-        ));
+    if has_transfer_encoding {
+        if content_length.is_some() {
+            return Err(HeadReadError::BadRequest(
+                "conflicting Transfer-Encoding and Content-Length headers (RFC 9112 §6.3)"
+                    .to_string(),
+            ));
+        }
+        if !policy.allow_chunked {
+            return Err(HeadReadError::NotImplemented(
+                policy.reject_te_message.to_string(),
+            ));
+        }
     }
 
     let leftover = buf.split_off(header_end + 4);
@@ -280,17 +352,23 @@ async fn read_http_head(stream: &mut TcpStream) -> Result<ParsedHttpHead, HeadRe
     })
 }
 
-enum BodyReadError {
+async fn read_http_head(stream: &mut TcpStream) -> Result<ParsedHttpHead, HeadReadError> {
+    read_http_head_with_policy(stream, MCP_HEAD_POLICY).await
+}
+
+pub(crate) enum BodyReadError {
     TooLarge,
     BadRequest(String),
 }
 
-async fn read_body_fixed(
+/// Reads an exact `expected_len` HTTP body bounded by `max_bytes` and [`HTTP_READ_TIMEOUT`].
+pub(crate) async fn read_body_fixed_bounded(
     stream: &mut TcpStream,
     mut buf: Vec<u8>,
     expected_len: usize,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, BodyReadError> {
-    if expected_len as u64 > MAX_REQUEST_LINE_BYTES {
+    if expected_len > max_bytes {
         return Err(BodyReadError::TooLarge);
     }
     if buf.len() > expected_len {
@@ -307,7 +385,7 @@ async fn read_body_fixed(
             Err(_) => {
                 return Err(BodyReadError::BadRequest(
                     "request body timeout".to_string(),
-                ))
+                ));
             }
         };
         if n == 0 {
@@ -318,6 +396,14 @@ async fn read_body_fixed(
         buf.extend_from_slice(&tmp[..n]);
     }
     Ok(buf)
+}
+
+async fn read_body_fixed(
+    stream: &mut TcpStream,
+    buf: Vec<u8>,
+    expected_len: usize,
+) -> Result<Vec<u8>, BodyReadError> {
+    read_body_fixed_bounded(stream, buf, expected_len, MAX_REQUEST_LINE_BYTES as usize).await
 }
 
 /// Decodes a `Transfer-Encoding: chunked` HTTP request body with bounded memory and time (`RT-013`).
@@ -429,6 +515,29 @@ async fn read_body_chunked(
     Ok(out)
 }
 
+/// Writes a raw HTTP head + optional body with [`HTTP_WRITE_TIMEOUT`].
+pub(crate) async fn write_http_bytes(
+    stream: &mut TcpStream,
+    head: &[u8],
+    body: &[u8],
+    timeout_msg: &'static str,
+) -> Result<(), std::io::Error> {
+    let write_fut = async {
+        stream.write_all(head).await?;
+        if !body.is_empty() {
+            stream.write_all(body).await?;
+        }
+        stream.flush().await
+    };
+    match tokio::time::timeout(HTTP_WRITE_TIMEOUT, write_fut).await {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            timeout_msg,
+        )),
+    }
+}
+
 async fn write_http_response(
     stream: &mut TcpStream,
     status: u16,
@@ -449,21 +558,7 @@ async fn write_http_response(
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-
-    let write_fut = async {
-        stream.write_all(head.as_bytes()).await?;
-        if !body.is_empty() {
-            stream.write_all(body).await?;
-        }
-        stream.flush().await
-    };
-    match tokio::time::timeout(HTTP_WRITE_TIMEOUT, write_fut).await {
-        Ok(res) => res,
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "HTTP response write timeout",
-        )),
-    }
+    write_http_bytes(stream, head.as_bytes(), body, "HTTP response write timeout").await
 }
 
 async fn write_json_response(
@@ -493,6 +588,17 @@ async fn handle_connection(
                 "Request Header Fields Too Large",
                 &[],
                 &json!({ "error": "request headers exceed maximum size" }),
+            )
+            .await;
+            return;
+        }
+        Err(HeadReadError::NotImplemented(msg)) => {
+            write_json_response(
+                &mut stream,
+                501,
+                "Not Implemented",
+                &[],
+                &json!({ "error": msg }),
             )
             .await;
             return;

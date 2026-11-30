@@ -8,10 +8,7 @@
 //!   expiry comparison (`expires_at_micros > now_micros`, `NC-DG3-01`).
 
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
@@ -21,7 +18,6 @@ use sha2::{Digest, Sha256};
 
 use crate::commands::exit_code::{exit_with_message, EXIT_PREFLIGHT};
 use crate::commands::json_http::{call_with_token, error_cause};
-use crate::commands::supervisor::registry::is_protected_state_dir;
 
 use super::amulet::{
     find_active_open_round, find_optional_active, to_disclosed, FLT_AMULET_RULES,
@@ -173,48 +169,12 @@ pub fn save_local_preapproval_store(
     state_dir: &Path,
     store: &LocalPreapprovalStore,
 ) -> Result<(), String> {
-    if is_protected_state_dir(state_dir) {
-        return Err(exit_with_message(
-            EXIT_PREFLIGHT,
-            format!(
-                "refusing to write preapproval store inside protected directory {}",
-                state_dir.display()
-            ),
-        ));
-    }
-    if !state_dir.exists() {
-        let mut builder = DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder
-            .create(state_dir)
-            .map_err(|e| format!("cannot create '{}': {e}", state_dir.display()))?;
-    }
-    let payload = serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?;
-    let target = local_preapprovals_path(state_dir);
-    let tmp = state_dir.join(format!(
-        ".{LOCAL_PREAPPROVALS_FILE}.tmp.{}",
-        std::process::id()
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("cannot open '{}': {e}", tmp.display()))?;
-    file.write_all(&payload)
-        .and_then(|_| file.sync_all())
-        .map_err(|e| format!("cannot write '{}': {e}", tmp.display()))?;
-    fs::rename(&tmp, &target).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!(
-            "cannot rename '{}' -> '{}': {e}",
-            tmp.display(),
-            target.display()
-        )
-    })
+    super::client::write_protected_json_atomic(
+        state_dir,
+        LOCAL_PREAPPROVALS_FILE,
+        "preapproval store",
+        store,
+    )
 }
 
 /// Pure lookup against a [`LocalPreapprovalStore`] at an explicit `now_micros` timestamp.

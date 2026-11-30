@@ -1004,7 +1004,7 @@ impl ExecutionService {
                     pkg_ids.push(dalf.package_id.clone());
                 }
             }
-            if let Some(guard) = rollback {
+            if let Some(guard) = rollback.as_mut() {
                 guard.record_uploaded_packages(
                     pkg_ids.iter().cloned().chain(extra_pkg_ids.iter().cloned()),
                 );
@@ -1026,7 +1026,63 @@ impl ExecutionService {
                     .dar_blobs
                     .write()
                     .map_err(|_| ApiError::Internal("dar_blobs lock poisoned".into()))?;
-                blobs.push(dar_bytes);
+                blobs.push(Arc::clone(&dar_bytes));
+            }
+        }
+        // [CANTON-NOTE: SEMANTICS] DARs loaded directly via startup `--dar` / `load_dar`
+        // (`rollback.is_none()`) must register and vet their constituent DALF packages in
+        // `v2.packages` identically to DARs uploaded via `POST /v2/packages`, so `/v2/package-vetting`,
+        // `/v2/interactive-submission/preferred-package*`, and `#<package-name>` resolution work
+        // consistently for boot DARs. (`POST /v2/packages` uses `rollback.is_some()` and manages
+        // `v2.packages` with its explicit `vet_all_packages` flag.)
+        if rollback.is_none() {
+            if let Ok(payloads) = lf_archive::dalf_payloads(&dar_bytes) {
+                let mut added_vetted = false;
+                let mut known = self
+                    .v2
+                    .packages
+                    .lock()
+                    .map_err(|_| ApiError::Internal("packages lock poisoned".into()))?;
+                for (id, payload) in payloads {
+                    if known.contains_key(&id) {
+                        continue;
+                    }
+                    let meta = info.dalfs.iter().find(|d| d.package_id == id);
+                    let (fallback_name, fallback_ver) =
+                        self.package_name_and_version(&id).unwrap_or_default();
+                    let name = meta
+                        .and_then(|d| d.package_name.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(fallback_name);
+                    let version = meta
+                        .and_then(|d| d.package_version.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(fallback_ver);
+                    known.insert(
+                        id,
+                        crate::v2_packages::PackageRec {
+                            payload,
+                            name,
+                            version,
+                            known_since: crate::v2_commands::now_rfc3339(),
+                            vetted: true,
+                            valid_from: None,
+                            valid_until: None,
+                        },
+                    );
+                    added_vetted = true;
+                }
+                drop(known);
+                if added_vetted {
+                    let mut serial = self
+                        .v2
+                        .vetting_serial
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *serial == 0 {
+                        *serial = 1;
+                    }
+                }
             }
         }
         self.v2.dar_ever_loaded.store(true, Ordering::SeqCst);

@@ -100,9 +100,7 @@ pub fn format_template_id(val: Option<&Json>) -> String {
     "-".to_string()
 }
 
-fn parse_u64_json(v: Option<&Json>) -> Option<u64> {
-    v.and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse::<u64>().ok()))
-}
+use crate::commands::util::parse_u64_json;
 
 fn parse_path_json(v: Option<&Json>) -> Vec<usize> {
     let Some(arr) = v.and_then(Json::as_array) else {

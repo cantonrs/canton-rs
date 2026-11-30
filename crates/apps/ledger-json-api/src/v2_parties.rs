@@ -195,3 +195,397 @@ pub fn update(service: &ExecutionService, req: &HttpRequest, party: &str) -> Htt
         &json!({ "partyDetails": party_json(state, party, own) }),
     )
 }
+
+/// `POST` / `PATCH /v2/parties/{party}/identity-provider-id`: reassigns a party from one IDP to another.
+///
+/// [CANTON-NOTE: SEMANTICS] Mirrors Canton 3.7.2 `ApiPartyManagementService.updatePartyIdentityProviderId`
+/// (`ApiPartyManagementService.scala:605-655`) and `InMemoryPartyRecordStore.updatePartyRecordIdp`
+/// (`InMemoryPartyRecordStore.scala:123-159`): validates `party`, verifies `sourceIdentityProviderId`
+/// exists and matches the party's current IDP, verifies `targetIdentityProviderId` exists and is active,
+/// updates `party_idp`, bumps `local_metadata.resource_version`, and returns `{}`.
+pub fn update_identity_provider_id(
+    service: &ExecutionService,
+    req: &HttpRequest,
+    party: &str,
+) -> HttpResponse {
+    let Ok(body) = serde_json::from_slice::<Json>(&req.body) else {
+        return bad_body("Invalid value for: body".to_string());
+    };
+    if party.is_empty() {
+        return err(
+            true,
+            Some("party"),
+            400,
+            "MISSING_FIELD",
+            "The submitted command is missing a mandatory field: party".into(),
+            8,
+            3,
+            json!([]),
+            None,
+        );
+    }
+    if let Some(body_party) = body
+        .get("party")
+        .and_then(Json::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if body_party != party {
+            return err(
+                false,
+                None,
+                400,
+                "INVALID_ARGUMENT",
+                format!(
+                    "The submitted request has invalid arguments: {party} does not match party in body {body_party}"
+                ),
+                8,
+                3,
+                json!([]),
+                None,
+            );
+        }
+    }
+    if let Some(c) = party
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | ' ')))
+    {
+        return err(
+            false,
+            Some("party"),
+            400,
+            "INVALID_ARGUMENT",
+            format!(
+                "The submitted request has invalid arguments: non expected character 0x{:x} in Daml-LF Party \"{party}\"",
+                c as u32
+            ),
+            8,
+            3,
+            json!([]),
+            None,
+        );
+    }
+    let field = |camel: &str, snake: &str| {
+        body.get(camel)
+            .or_else(|| body.get(snake))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let source = field("sourceIdentityProviderId", "source_identity_provider_id");
+    let target = field("targetIdentityProviderId", "target_identity_provider_id");
+    if crate::v2_idps::status(service, &source).is_none() {
+        return err(
+            false,
+            None,
+            400,
+            "INVALID_ARGUMENT",
+            format!("Provided identity_provider_id Id({source}) has not been found."),
+            8,
+            3,
+            json!([]),
+            None,
+        );
+    }
+    match crate::v2_idps::status(service, &target) {
+        None => {
+            return err(
+                false,
+                None,
+                400,
+                "INVALID_ARGUMENT",
+                format!("Provided identity_provider_id Id({target}) has not been found."),
+                8,
+                3,
+                json!([]),
+                None,
+            );
+        }
+        Some(false) => {
+            return err(
+                false,
+                None,
+                400,
+                "INVALID_ARGUMENT",
+                format!("Identity provider Id({target}) is deactivated."),
+                8,
+                3,
+                json!([]),
+                None,
+            );
+        }
+        Some(true) => {}
+    }
+    let state = service.v2_state();
+    let not_found = || {
+        err(
+            true,
+            None,
+            404,
+            "PARTY_NOT_FOUND",
+            format!("Party: '{party}' was not found when updating party's identity provider"),
+            11,
+            5,
+            json!([["PARTY", party]]),
+            None,
+        )
+    };
+    let Ok(parties) = state.parties.lock() else {
+        return err(
+            false,
+            None,
+            500,
+            "INTERNAL_ERROR",
+            "parties lock poisoned".into(),
+            4,
+            13,
+            json!([]),
+            None,
+        );
+    };
+    let known = parties.iter().any(|x| x == party);
+    drop(parties);
+    let is_remote = state
+        .remote_parties
+        .lock()
+        .map(|r| r.contains(party))
+        .unwrap_or(false);
+    if !known || is_remote {
+        return not_found();
+    }
+    let Ok(mut idp_map) = state.party_idp.lock() else {
+        return err(
+            false,
+            None,
+            500,
+            "INTERNAL_ERROR",
+            "party_idp lock poisoned".into(),
+            4,
+            13,
+            json!([]),
+            None,
+        );
+    };
+    let current_idp = idp_map.get(party).map(String::as_str).unwrap_or("");
+    if current_idp != source {
+        return not_found();
+    }
+    let Ok(mut metas) = state.party_meta.lock() else {
+        return err(
+            false,
+            None,
+            500,
+            "INTERNAL_ERROR",
+            "party_meta lock poisoned".into(),
+            4,
+            13,
+            json!([]),
+            None,
+        );
+    };
+    if target.is_empty() {
+        idp_map.remove(party);
+    } else {
+        idp_map.insert(party.to_string(), target);
+    }
+    let (version, _) = metas
+        .entry(party.to_string())
+        .or_insert_with(|| (0, Default::default()));
+    *version += 1;
+    drop(metas);
+    drop(idp_map);
+    if let Ok(mut api) = state.api_parties.lock() {
+        api.insert(party.to_string());
+    }
+    HttpResponse::json(200, &json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(method: &str, path: &str, body: Json) -> HttpRequest {
+        HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query_params: Default::default(),
+            headers: Default::default(),
+            body: serde_json::to_vec(&body).expect("serialize body"),
+        }
+    }
+
+    #[test]
+    fn update_party_identity_provider_id_validates_and_persists() {
+        let svc = ExecutionService::new();
+        let alloc = crate::v2::route(
+            &svc,
+            &req("POST", "/v2/parties", json!({ "partyIdHint": "alice" })),
+        )
+        .expect("allocate");
+        assert_eq!(alloc.status, 200);
+        let alloc_body: Json = serde_json::from_slice(&alloc.body).expect("json");
+        let party = alloc_body["partyDetails"]["party"]
+            .as_str()
+            .expect("party")
+            .to_string();
+
+        // Create active IDP and deactivated IDP.
+        let active_idp = crate::v2::route(
+            &svc,
+            &req(
+                "POST",
+                "/v2/idps",
+                json!({
+                    "identityProviderConfig": {
+                        "identityProviderId": "idp-active",
+                        "issuer": "https://active.example",
+                        "jwksUrl": "https://active.example/jwks",
+                        "isDeactivated": false
+                    }
+                }),
+            ),
+        )
+        .expect("create active idp");
+        assert_eq!(active_idp.status, 200);
+
+        let inactive_idp = crate::v2::route(
+            &svc,
+            &req(
+                "POST",
+                "/v2/idps",
+                json!({
+                    "identityProviderConfig": {
+                        "identityProviderId": "idp-off",
+                        "issuer": "https://off.example",
+                        "jwksUrl": "https://off.example/jwks",
+                        "isDeactivated": true
+                    }
+                }),
+            ),
+        )
+        .expect("create inactive idp");
+        assert_eq!(inactive_idp.status, 200);
+
+        let path = format!("/v2/parties/{party}/identity-provider-id");
+
+        // Negative: unknown target IDP.
+        let r = crate::v2::route(
+            &svc,
+            &req(
+                "POST",
+                &path,
+                json!({ "sourceIdentityProviderId": "", "targetIdentityProviderId": "nope" }),
+            ),
+        )
+        .expect("route");
+        assert_eq!(r.status, 400);
+
+        // Negative: deactivated target IDP.
+        let r = crate::v2::route(
+            &svc,
+            &req(
+                "POST",
+                &path,
+                json!({ "sourceIdentityProviderId": "", "targetIdentityProviderId": "idp-off" }),
+            ),
+        )
+        .expect("route");
+        assert_eq!(r.status, 400);
+
+        // Negative: mismatched source IDP.
+        let r = crate::v2::route(
+            &svc,
+            &req(
+                "POST",
+                &path,
+                json!({ "sourceIdentityProviderId": "idp-active", "targetIdentityProviderId": "" }),
+            ),
+        )
+        .expect("route");
+        assert_eq!(r.status, 404);
+
+        // Negative: unknown party.
+        let r = crate::v2::route(
+            &svc,
+            &req(
+                "POST",
+                "/v2/parties/ghost::1220deadbeef/identity-provider-id",
+                json!({ "sourceIdentityProviderId": "", "targetIdentityProviderId": "idp-active" }),
+            ),
+        )
+        .expect("route");
+        assert_eq!(r.status, 404);
+
+        // Positive: move default -> idp-active.
+        let r = crate::v2::route(
+            &svc,
+            &req(
+                "POST",
+                &path,
+                json!({
+                    "party": party,
+                    "sourceIdentityProviderId": "",
+                    "targetIdentityProviderId": "idp-active"
+                }),
+            ),
+        )
+        .expect("route");
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Json>(&r.body).expect("json"),
+            json!({})
+        );
+
+        let get_resp = crate::v2::route(
+            &svc,
+            &HttpRequest {
+                method: "GET".into(),
+                path: format!("/v2/parties/{party}"),
+                query_params: Default::default(),
+                headers: Default::default(),
+                body: Vec::new(),
+            },
+        )
+        .expect("get party");
+        let get_body: Json = serde_json::from_slice(&get_resp.body).expect("json");
+        assert_eq!(
+            get_body["partyDetails"][0]["identityProviderId"],
+            "idp-active"
+        );
+        assert_eq!(
+            get_body["partyDetails"][0]["localMetadata"]["resourceVersion"],
+            "1"
+        );
+
+        // Positive: move idp-active -> default via PATCH.
+        let r = crate::v2::route(
+            &svc,
+            &req(
+                "PATCH",
+                &path,
+                json!({
+                    "sourceIdentityProviderId": "idp-active",
+                    "targetIdentityProviderId": ""
+                }),
+            ),
+        )
+        .expect("route");
+        assert_eq!(r.status, 200);
+        let get_resp2 = crate::v2::route(
+            &svc,
+            &HttpRequest {
+                method: "GET".into(),
+                path: format!("/v2/parties/{party}"),
+                query_params: Default::default(),
+                headers: Default::default(),
+                body: Vec::new(),
+            },
+        )
+        .expect("get party");
+        let get_body2: Json = serde_json::from_slice(&get_resp2.body).expect("json");
+        assert_eq!(get_body2["partyDetails"][0]["identityProviderId"], "");
+        assert_eq!(
+            get_body2["partyDetails"][0]["localMetadata"]["resourceVersion"],
+            "2"
+        );
+    }
+}

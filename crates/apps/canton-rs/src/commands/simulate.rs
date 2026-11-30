@@ -407,21 +407,7 @@ pub fn determine_exit_code_with_options(
 
 /// Recursively sorts all JSON object keys in deterministic `BTreeMap` order (`A1`).
 pub fn canonicalize_json(value: Json) -> Json {
-    match value {
-        Json::Object(map) => {
-            let sorted: BTreeMap<String, Json> = map
-                .into_iter()
-                .map(|(k, v)| (k, canonicalize_json(v)))
-                .collect();
-            let mut out = serde_json::Map::new();
-            for (k, v) in sorted {
-                out.insert(k, v);
-            }
-            Json::Object(out)
-        }
-        Json::Array(items) => Json::Array(items.into_iter().map(canonicalize_json).collect()),
-        other => other,
-    }
+    crate::commands::util::canonicalize_json(value)
 }
 
 /// Renders `SimulationReport` as deterministic pretty-printed JSON with `BTreeMap` key order (`A1`).

@@ -1079,10 +1079,90 @@ fn route_inner(service: &ExecutionService, req: &HttpRequest) -> Option<HttpResp
                 "packageFeature": { "maxVettedPackagesPageSize": 100 }
             }
         })),
-        ("GET", "/v2/state/ledger-end") => ok(json!({
-            "offset": state.ledger_end.load(Ordering::SeqCst),
-            "synchronizerTimes": []
-        })),
+        ("GET", "/v2/state/ledger-end") => {
+            // [CANTON-NOTE: SEMANTICS] Canton 3.7.2 / Splice `GetLedgerEnd` supports optional
+            // repeated `synchronizer_id` (forwarded as `synchronizer-id` or `synchronizerId` query
+            // params) and returns `synchronizerTimes` with each matching synchronizer's latest
+            // record time.
+            let requested_syncs: Vec<String> = req
+                .query_params
+                .get("synchronizer-id")
+                .or_else(|| req.query_params.get("synchronizerId"))
+                .map(|raw| {
+                    raw.split(['\x1f', ','])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let synchronizer_times: Vec<Value> = if requested_syncs.is_empty() {
+                Vec::new()
+            } else {
+                let connected: Vec<String> = {
+                    let list: Vec<String> = service
+                        .connected_synchronizers()
+                        .into_iter()
+                        .map(|(_, id)| id)
+                        .collect();
+                    if list.is_empty() {
+                        vec![state.synchronizer_id()]
+                    } else {
+                        list
+                    }
+                };
+                let official_cp = state.official_checkpoint();
+                let updates = state.updates();
+                let mut times = Vec::new();
+                for sync_id in connected {
+                    let sync_logical = sync_id
+                        .rsplit_once("::")
+                        .filter(|(prefix, _)| prefix.contains("::"))
+                        .map_or(sync_id.as_str(), |(prefix, _)| prefix);
+                    let matches_req = requested_syncs.iter().any(|wanted| {
+                        let w_logical = wanted
+                            .rsplit_once("::")
+                            .filter(|(prefix, _)| prefix.contains("::"))
+                            .map_or(wanted.as_str(), |(prefix, _)| prefix);
+                        wanted == &sync_id || w_logical == sync_logical
+                    });
+                    if !matches_req {
+                        continue;
+                    }
+                    let record_time = official_cp
+                        .as_ref()
+                        .and_then(|cp| {
+                            cp.iter()
+                                .find(|(sid, _)| sid == &sync_id || sid == sync_logical)
+                                .map(|(_, t)| t.clone())
+                        })
+                        .or_else(|| {
+                            updates.iter().rev().find_map(|u| {
+                                if let Some(ref off) = u.official {
+                                    if off.synchronizer_id == sync_id
+                                        || off.synchronizer_id == sync_logical
+                                    {
+                                        return Some(off.record_time.clone());
+                                    }
+                                    None
+                                } else {
+                                    Some(u.effective_at.clone())
+                                }
+                            })
+                        })
+                        .unwrap_or_else(crate::v2_commands::now_rfc3339);
+                    times.push(json!({
+                        "synchronizerId": sync_id,
+                        "recordTime": record_time,
+                    }));
+                }
+                times
+            };
+            ok(json!({
+                "offset": state.ledger_end.load(Ordering::SeqCst),
+                "synchronizerTimes": synchronizer_times
+            }))
+        }
         ("GET", "/v2/state/connected-synchronizers") => {
             // [CANTON-NOTE: SEMANTICS] with several synchronizers behind the service, each with its alias (the JVM names the hosting
             // permission of the asked party; S-NET-040 recording)
@@ -1153,7 +1233,20 @@ fn route_inner(service: &ExecutionService, req: &HttpRequest) -> Option<HttpResp
                 Ok(v) => v,
                 Err(_) => return Some(HttpResponse::json(400, &json!("Invalid value for: body"))),
             };
-            let hint = body["partyIdHint"].as_str().unwrap_or("");
+            let raw_hint = body["partyIdHint"].as_str().unwrap_or("");
+            // [CANTON-NOTE: SEMANTICS] Canton PartyId requires a non-empty hint prefix before
+            // `::<fingerprint>`. When `partyIdHint` is omitted or empty, generate a deterministic
+            // unique non-empty prefix so `POST /v2/parties` never allocates malformed `::<fp>`.
+            let generated_hint;
+            let hint = if raw_hint.is_empty() {
+                generated_hint = format!(
+                    "party-{}",
+                    state.submission_seq.fetch_add(1, Ordering::SeqCst)
+                );
+                generated_hint.as_str()
+            } else {
+                raw_hint
+            };
             if let Some(c) = invalid_party_char(hint) {
                 return Some(HttpResponse::json(
                     400,
@@ -1273,6 +1366,7 @@ fn route_inner(service: &ExecutionService, req: &HttpRequest) -> Option<HttpResp
         ("POST", "/v2/package-vetting/list") => {
             Some(crate::v2_packages::vetting_list(service, req))
         }
+        ("GET", "/v2/packages/details") => Some(crate::v2_packages::list_known_packages(service)),
         ("GET", p) if p.starts_with("/v2/packages/") => {
             let rest = &p["/v2/packages/".len()..];
             Some(match rest.strip_suffix("/status") {
@@ -1298,11 +1392,24 @@ fn route_inner(service: &ExecutionService, req: &HttpRequest) -> Option<HttpResp
         (m, p) if p.starts_with("/v2/users") || p == "/v2/authenticated-user" => {
             crate::v2_users::route(service, req, m, p).or_else(|| Some(not_found(req)))
         }
+        ("POST" | "PATCH", p)
+            if p.starts_with("/v2/parties/") && p.ends_with("/identity-provider-id") =>
+        {
+            let inner = &p["/v2/parties/".len()..p.len() - "/identity-provider-id".len()];
+            Some(crate::v2_parties::update_identity_provider_id(
+                service,
+                req,
+                &percent_decode(inner),
+            ))
+        }
         ("PATCH", p) if p.starts_with("/v2/parties/") => Some(crate::v2_parties::update(
             service,
             req,
             &percent_decode(&p["/v2/parties/".len()..]),
         )),
+        ("GET" | "POST", "/v2/commands/status") => {
+            Some(crate::v2_completions::command_status(service, req))
+        }
         ("POST", "/v2/commands/async/submit") => {
             Some(crate::v2_commands::submit_async(service, req))
         }

@@ -68,10 +68,17 @@
       </div>
 
       <div class="sidebar-footer">
-        <button type="button" class="studio-btn btn-block" id="btn-theme" title="Switch Light / Dark theme">
-          <span id="theme-label">Dark Mode</span>
-        </button>
-        <button type="button" class="studio-btn" id="btn-open-welcome" title="Studio Runtime Status">
+        <div class="theme-seg" role="group" aria-label="Theme">
+          <button type="button" class="theme-seg-btn" id="btn-theme-light" data-theme-opt="light" title="Light theme">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            <span>Light</span>
+          </button>
+          <button type="button" class="theme-seg-btn" id="btn-theme-dark" data-theme-opt="dark" title="Dark theme">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+            <span>Dark</span>
+          </button>
+        </div>
+        <button type="button" class="studio-btn btn-footer-status" id="btn-open-welcome" title="Studio Runtime Status">
           <span>Status</span>
         </button>
       </div>
@@ -558,12 +565,9 @@
       </div>
 
       <div class="modal-footer">
-        <label class="col-check-item">
-          <input type="checkbox" id="welcome-dont-show">
-          <span>Don't show again</span>
-        </label>
+        <span></span>
         <div class="modal-footer-btns">
-          <button type="button" class="studio-btn studio-btn-accent" id="btn-welcome-start">Confirm</button>
+          <button type="button" class="studio-btn studio-btn-accent" id="btn-welcome-start">OK</button>
         </div>
       </div>
     </div>

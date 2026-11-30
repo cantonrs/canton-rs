@@ -54,35 +54,48 @@ impl LtHash16 {
 
     /// The 2048 serialized bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.lanes.iter().flat_map(|l| l.to_le_bytes()).collect()
+        let mut out = Vec::with_capacity(BYTES);
+        for &l in &self.lanes {
+            out.extend_from_slice(&l.to_le_bytes());
+        }
+        out
+    }
+
+    fn write_bytes(&self, out: &mut [u8; BYTES]) {
+        let (chunks, _) = out.as_chunks_mut::<2>();
+        for (chunk, &lane) in chunks.iter_mut().zip(&self.lanes) {
+            *chunk = lane.to_le_bytes();
+        }
     }
 
     pub fn is_empty(&self) -> bool {
         self.lanes.iter().all(|l| *l == 0)
     }
 
-    fn of_element(element: &[u8]) -> [u16; LANES] {
+    fn xof_bytes(element: &[u8]) -> [u8; BYTES] {
         let mut out = [0u8; BYTES];
         blake3::Hasher::new()
             .update(element)
             .finalize_xof()
             .fill(&mut out);
-        Self::from_bytes(&out).expect("2048 bytes").lanes
+        out
     }
 
     /// Adds an element.
     pub fn add(&mut self, element: &[u8]) {
-        let other = Self::of_element(element);
-        for (lane, o) in self.lanes.iter_mut().zip(other) {
-            *lane = lane.wrapping_add(o);
+        let out = Self::xof_bytes(element);
+        let (chunks, _) = out.as_chunks::<2>();
+        for (lane, &chunk) in self.lanes.iter_mut().zip(chunks) {
+            *lane = lane.wrapping_add(u16::from_le_bytes(chunk));
         }
     }
 
     /// Removes an element.
     pub fn remove(&mut self, element: &[u8]) {
-        let other = Self::of_element(element);
-        for (lane, o) in self.lanes.iter_mut().zip(other) {
-            *lane = lane.wrapping_sub(o);
+        let out = Self::xof_bytes(element);
+        let (chunks, _) = out.as_chunks::<2>();
+        for (lane, &chunk) in self.lanes.iter_mut().zip(chunks) {
+            *lane = lane.wrapping_sub(u16::from_le_bytes(chunk));
         }
     }
 
@@ -113,11 +126,12 @@ pub fn digest_element(
     party2: &str,
 ) -> Vec<u8> {
     fn string(out: &mut Vec<u8>, s: &str) {
-        out.extend((s.len() as i32).to_be_bytes());
-        out.extend(s.as_bytes());
+        out.extend_from_slice(&(s.len() as i32).to_be_bytes());
+        out.extend_from_slice(s.as_bytes());
     }
-    let mut out = contract_id.as_bytes().to_vec();
-    out.extend(reassignment_counter.to_be_bytes());
+    let mut out = Vec::with_capacity(contract_id.len() + 8 + 4 + party1.len() + 4 + party2.len());
+    out.extend_from_slice(contract_id.as_bytes());
+    out.extend_from_slice(&reassignment_counter.to_be_bytes());
     string(&mut out, party1);
     string(&mut out, party2);
     out
@@ -126,8 +140,12 @@ pub fn digest_element(
 /// The two parties in the order `DigestOps.orderedPartyPair` puts them (the smaller first, by Scala's `String` comparison: UTF-16
 /// code units).
 pub fn ordered_pair<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
-    let key = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-    if key(a) < key(b) {
+    let lt = if a.is_ascii() && b.is_ascii() {
+        a < b
+    } else {
+        a.encode_utf16().lt(b.encode_utf16())
+    };
+    if lt {
         (a, b)
     } else {
         (b, a)
@@ -137,11 +155,12 @@ pub fn ordered_pair<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
 /// What a participant sends as the commitment (`AcsCommitment.digest`): the multihash of `HashPurpose.HashedAcsCommitment` (34) over
 /// the 2048 bytes of the set digest. [CANTON-NOTE: SEMANTICS] The set digest itself never leaves the participant.
 pub fn commitment_digest(set_digest: &LtHash16) -> Vec<u8> {
-    let mut out = vec![0x12, 0x20];
-    out.extend(canton_algo::hash::sha256_with_purpose(
-        34,
-        &set_digest.to_bytes(),
-    ));
+    let mut buf = [0u8; BYTES];
+    set_digest.write_bytes(&mut buf);
+    let digest = canton_algo::hash::sha256_with_purpose(34, &buf);
+    let mut out = Vec::with_capacity(34);
+    out.extend_from_slice(&[0x12, 0x20]);
+    out.extend_from_slice(&digest);
     out
 }
 

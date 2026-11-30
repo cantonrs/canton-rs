@@ -591,12 +591,31 @@ pub(crate) fn created_event_with(
         .iter()
         .filter(|o| !c.signatories.contains(o))
         .collect();
+    let local_tpl = format!(
+        "{}:{}",
+        c.template_id.module_name, c.template_id.entity_name
+    );
+    let contract_key = match (proto_values(), c.key_value.as_ref()) {
+        (Some(verbose), Some(kv)) => service
+            .with_world(&c.package_id, |w| {
+                let types = lf_eval::typed_json::Types::new(w);
+                types
+                    .template_key_type(&c.package_id, &local_tpl)
+                    .ok()
+                    .flatten()
+                    .map(|kty| value_proto_typed(&types, &kty, kv, verbose))
+            })
+            .flatten()
+            .unwrap_or_else(|| super::proto_values::value_proto(kv, verbose)),
+        (None, Some(kv)) => value_json(kv),
+        (_, None) => Json::Null,
+    };
     let mut ev = json!({
         "offset": offset,
         "nodeId": node,
         "contractId": c.contract_id,
         "templateId": template_value(&c.template_id),
-        "contractKey": c.key_value.as_ref().map_or(Json::Null, value_json),
+        "contractKey": contract_key,
         "contractKeyHash": c.contract_key_hash,
         "createdEventBlob": if want_blob() { blob_for(service, c) } else { String::new() },
         "interfaceViews": [],
@@ -611,12 +630,23 @@ pub(crate) fn created_event_with(
     // the argument is a JSON object in the JSON API and a `Record` message (named `createArguments`) over gRPC
     match proto_values() {
         Some(verbose) => {
-            ev["createArguments"] = record_proto(&c.payload_value, Some(&c.template_id), verbose);
-            if service
-                .v2_state()
-                .official_parties
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
+            // [CANTON-NOTE: SEMANTICS] Use type-aware protobuf JSON encoding so `Timestamp`,
+            // `Date`, `TextMap`, and `GenMap` fields emit proper proto variants in both normal
+            // and official modes (not just `official_parties`).
+            let typed_rec = service
+                .with_world(&c.package_id, |w| {
+                    let types = lf_eval::typed_json::Types::new(w);
+                    let tpl_ty = types.template(&c.package_id, &local_tpl).ok()?;
+                    value_proto_typed(&types, &tpl_ty, &c.payload_value, verbose)
+                        .get("record")
+                        .cloned()
+                })
+                .flatten();
+            if let Some(rec) = typed_rec {
+                ev["createArguments"] = rec;
+            } else {
+                ev["createArguments"] =
+                    record_proto(&c.payload_value, Some(&c.template_id), verbose);
                 retype_times(service, c, &mut ev["createArguments"]);
             }
         }

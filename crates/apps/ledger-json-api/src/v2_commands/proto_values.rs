@@ -192,6 +192,34 @@ pub(crate) fn value_proto(v: &Value, verbose: bool) -> Json {
             m.insert("constructor".into(), json!(constructor));
             json!({ "enum": m })
         }
+        Value::Map(entries) => {
+            // [CANTON-NOTE: SEMANTICS] Untyped fallback for Daml maps in protobuf JSON: emit
+            // `textMap` when all keys are `Text` (matches `TextMap`), otherwise `genMap`.
+            if entries.iter().all(|(k, _)| matches!(k, Value::Text(_))) {
+                let items: Vec<Json> = entries
+                    .iter()
+                    .filter_map(|(k, val)| {
+                        let Value::Text(ks) = k else { return None };
+                        Some(json!({
+                            "key": ks,
+                            "value": value_proto(val, verbose),
+                        }))
+                    })
+                    .collect();
+                json!({ "textMap": { "entries": items } })
+            } else {
+                let items: Vec<Json> = entries
+                    .iter()
+                    .map(|(k, val)| {
+                        json!({
+                            "key": value_proto(k, verbose),
+                            "value": value_proto(val, verbose),
+                        })
+                    })
+                    .collect();
+                json!({ "genMap": { "entries": items } })
+            }
+        }
         other => json!({ "text": format!("{other:?}") }),
     }
 }
@@ -344,4 +372,35 @@ pub(super) fn witnesses_of<'a>(c: &'a GenericContract, witnesses: &[String]) -> 
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_proto_encodes_text_map_and_gen_map() {
+        let tm = Value::Map(vec![(
+            Value::Text("test".into()),
+            Value::Text("hello".into()),
+        )]);
+        assert_eq!(
+            value_proto(&tm, true),
+            json!({
+                "textMap": {
+                    "entries": [{ "key": "test", "value": { "text": "hello" } }]
+                }
+            })
+        );
+
+        let gm = Value::Map(vec![(Value::Int64(7), Value::Bool(true))]);
+        assert_eq!(
+            value_proto(&gm, true),
+            json!({
+                "genMap": {
+                    "entries": [{ "key": { "int64": "7" }, "value": { "bool": true } }]
+                }
+            })
+        );
+    }
 }

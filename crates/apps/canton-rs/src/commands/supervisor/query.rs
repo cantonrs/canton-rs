@@ -345,9 +345,7 @@ pub(crate) fn build_event_format(
     })
 }
 
-pub(crate) fn parse_u64_json(v: Option<&Json>) -> Option<u64> {
-    v.and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse::<u64>().ok()))
-}
+pub(crate) use crate::commands::util::parse_u64_json;
 
 fn fetch_ledger_end(ep: &EndpointTarget, token: Option<&str>) -> Result<u64, String> {
     let (status, resp) = json_http::call_with_token(

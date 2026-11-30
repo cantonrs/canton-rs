@@ -53,7 +53,7 @@ impl SnippetGenerator {
         self.base_url.as_deref().unwrap_or(DEFAULT_SNIPPET_BASE_URL)
     }
 
-    fn curl_auth_flag(&self) -> &'static str {
+    pub(crate) fn curl_auth_flag(&self) -> &'static str {
         if self.has_auth {
             " -H \"Authorization: Bearer $CANTON_RS_TOKEN\""
         } else {
@@ -61,7 +61,7 @@ impl SnippetGenerator {
         }
     }
 
-    fn cli_auth_flag(&self) -> &'static str {
+    pub(crate) fn cli_auth_flag(&self) -> &'static str {
         if self.has_auth {
             " --token-env CANTON_RS_TOKEN"
         } else {

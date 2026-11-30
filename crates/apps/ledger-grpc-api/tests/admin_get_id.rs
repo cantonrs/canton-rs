@@ -290,7 +290,10 @@ fn participant_status_reports_the_id_version_and_connected_synchronizers() {
             status["status"]["connectedSynchronizers"][0]["health"],
             "HEALTH_HEALTHY"
         );
-        assert_eq!(status["status"]["supportedProtocolVersions"][0], 37);
+        assert_eq!(
+            status["status"]["supportedProtocolVersions"],
+            serde_json::json!([36, 37])
+        );
     });
 }
 

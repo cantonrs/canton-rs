@@ -1,6 +1,6 @@
 [package]
 name = "canton-participant"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 description = "Native Canton participant node, topology manager, and ACS commitment engine"
 license = "Apache-2.0"
@@ -20,7 +20,7 @@ postgres = { version = "0.19", optional = true }
 tokio-postgres-rustls = { version = "0.13", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 canton-proto = { path = "../../protocol/canton-proto", features = ["grpc"], optional = true }
-tonic = { version = "0.14", features = ["transport", "tls-ring"], optional = true }
+tonic = { version = "0.14", features = ["transport", "tls-ring", "tls-webpki-roots"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net"], optional = true }
 prost = { version = "0.14", optional = true }
 prost-types = { version = "0.14", optional = true }
@@ -45,8 +45,11 @@ blake3 = "1"
 [dev-dependencies]
 # a TLS terminator in front of the sequencer's plaintext port, for the TLS-client test (tests/sequencer_connect.rs)
 tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "time"] }
+tokio-stream = "0.1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+proptest = "1"
+tempfile = "3.14"
 
 [lints]
 workspace = true

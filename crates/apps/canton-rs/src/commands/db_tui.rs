@@ -899,24 +899,7 @@ Verification & Replay
     );
 }
 
-fn centered_rect(percent_w: u16, height: u16, area: Rect) -> Rect {
-    let v = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Fill(1),
-            Constraint::Length(height.min(area.height)),
-            Constraint::Fill(1),
-        ])
-        .split(area);
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_w) / 2),
-            Constraint::Percentage(percent_w),
-            Constraint::Percentage((100 - percent_w) / 2),
-        ])
-        .split(v[1])[1]
-}
+use crate::commands::util::centered_rect;
 
 #[cfg(test)]
 mod tests {

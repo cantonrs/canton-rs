@@ -4,7 +4,10 @@ use super::{
     LateFate, Node, ReassignmentDone, CONTRACTS_JOURNAL, UNASSIGNED_JOURNAL,
 };
 use crate::participant_runtime::{Config, Runtime};
-use crate::sequencer_connect::{SequencerConnect, Token};
+use crate::sequencer_connect::{
+    ReconnectPolicy, SequencerConnect, SequencerTransportConfig, Token,
+    SUPPORTED_SEQUENCER_PROTOCOL_VERSIONS,
+};
 use crate::state_store::{FileStore, StateStore};
 use crate::submit::{Context, Peer, StoredContract};
 use crate::topology_wire::{Ed25519Key, ParticipantIdentity};
@@ -179,6 +182,9 @@ impl Node {
             physical,
             Box::new(move |hash| Ed25519Key::from_seed(auth_seed).sign_bytes(hash)),
         );
+        if client.reconnect_policy().is_none() {
+            client.set_reconnect_policy(ReconnectPolicy::default());
+        }
         let mut runtime = Runtime::open_in(config, engine, store.clone(), start_cursor)?;
         runtime.trust_own_submissions(
             canton_algo::member_signature::own_ed25519_key(&identity.signing_key.spki_der)
@@ -396,6 +402,18 @@ impl Node {
         dar: Option<&Path>,
         store: Option<Arc<dyn StateStore>>,
     ) -> Result<Self, String> {
+        Self::connect_with_opt_dar_and_transport(url, name, dar, store, None)
+    }
+
+    /// Like [`Node::connect_with_opt_dar`], using an explicit [`SequencerTransportConfig`] for custom-CA TLS,
+    /// SNI domain override, HTTP/2 keepalive, or message size limits (`S-DEVNET-001`).
+    pub fn connect_with_opt_dar_and_transport(
+        url: &str,
+        name: &str,
+        dar: Option<&Path>,
+        store: Option<Arc<dyn StateStore>>,
+        transport: Option<SequencerTransportConfig>,
+    ) -> Result<Self, String> {
         let (identity, restored) = match &store {
             Some(store) => {
                 let kept = store
@@ -417,7 +435,7 @@ impl Node {
             }
             None => (ParticipantIdentity::generate(name), false),
         };
-        Self::connect_as_opt_dar(identity, restored, url, dar, store)
+        Self::connect_as_opt_dar_and_transport(identity, restored, url, dar, store, transport)
     }
 
     /// Joins the synchronizer at `url` as `identity` (`restored`: the identity was a member before, it may already be registered there) and
@@ -440,8 +458,24 @@ impl Node {
         dar: Option<&Path>,
         store: Option<Arc<dyn StateStore>>,
     ) -> Result<Self, String> {
+        Self::connect_as_opt_dar_and_transport(identity, restored, url, dar, store, None)
+    }
+
+    /// Like [`Node::connect_as_opt_dar`], using an explicit [`SequencerTransportConfig`] (`S-DEVNET-001`).
+    pub fn connect_as_opt_dar_and_transport(
+        identity: ParticipantIdentity,
+        restored: bool,
+        url: &str,
+        dar: Option<&Path>,
+        store: Option<Arc<dyn StateStore>>,
+        transport: Option<SequencerTransportConfig>,
+    ) -> Result<Self, String> {
         use crate::sequencer_connect::AuthKey;
-        let mut client = SequencerConnect::connect(url).map_err(|e| e.to_string())?;
+        let mut client = match transport {
+            Some(cfg) => SequencerConnect::connect_with_config(url, cfg),
+            None => SequencerConnect::connect(url),
+        }
+        .map_err(|e| e.to_string())?;
         let synchronizer = client.synchronizer_id().map_err(|e| e.to_string())?;
         // the crypto handshake comes before the participant tells the synchronizer who it is (`GrpcSynchronizerRegistry`)
         let required = client.required_schemes().map_err(|e| e.to_string())?;
@@ -452,7 +486,10 @@ impl Node {
             .map(|(uid, _)| uid.to_string())
             .ok_or_else(|| format!("not a physical synchronizer id: {physical}"))?;
         // an identity that was kept is a member already; a synchronizer that does not know it (a new one) is told who it is
-        let known = restored && client.challenge(&identity.member(), &[37]).is_ok();
+        let known = restored
+            && client
+                .challenge(&identity.member(), SUPPORTED_SEQUENCER_PROTOCOL_VERSIONS)
+                .is_ok();
         if !known {
             client
                 .register_onboarding(
@@ -468,7 +505,7 @@ impl Node {
         let mut challenge = None;
         let mut last = String::new();
         for _ in 0..60 {
-            match client.challenge(&identity.member(), &[37]) {
+            match client.challenge(&identity.member(), SUPPORTED_SEQUENCER_PROTOCOL_VERSIONS) {
                 Ok(c) => {
                     challenge = Some(c);
                     break;
@@ -496,6 +533,11 @@ impl Node {
             .map_err(|e| e.to_string())?
             .unwrap_or(-1);
         Node::open_with_opt_dar(identity, client, token, &physical, dar, cursor, store)
+    }
+
+    /// Configures the automatic sequencer reconnection/backoff policy on this node's client (`S-DEVNET-005`).
+    pub fn set_reconnect_policy(&mut self, policy: ReconnectPolicy) {
+        self.client.set_reconnect_policy(policy);
     }
 
     /// The participant that hosts `party` when it is not this one (its member id and encryption key).

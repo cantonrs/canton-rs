@@ -496,12 +496,7 @@ pub(crate) fn build_simulation_diagnostics(
     }
 }
 
-fn logical_synchronizer(id: &str) -> &str {
-    match id.rsplit_once("::") {
-        Some((prefix, tail)) if tail.contains('-') => prefix,
-        _ => id,
-    }
-}
+use crate::simulate::logical_synchronizer;
 
 fn select_hosting_map(
     views: &[ProtocolRoutingView],

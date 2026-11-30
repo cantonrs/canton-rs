@@ -904,14 +904,7 @@ pub(super) fn resolve_admin_rules(
     }
 }
 
-pub(super) fn to_disclosed(c: &ActiveContract) -> DisclosedContract {
-    DisclosedContract {
-        contract_id: c.contract_id.clone(),
-        template_id: c.template_id.clone(),
-        created_event_blob: c.created_event_blob.clone(),
-        synchronizer_id: c.synchronizer_id.clone(),
-    }
-}
+pub(super) use super::amulet::to_disclosed;
 
 pub(super) fn holding_view(c: &ActiveContract) -> Option<&Json> {
     first_interface_view(c)

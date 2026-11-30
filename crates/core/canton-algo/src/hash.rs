@@ -18,6 +18,16 @@ pub struct PurposeHash {
     hasher: Option<Sha256>,
 }
 
+/// Compares two strings by UTF-16 code unit order (matching Scala/Java `String.compareTo`),
+/// fast-pathing pure ASCII strings where UTF-8 byte order is identical to UTF-16 order.
+#[inline]
+pub(crate) fn cmp_utf16(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a.cmp(b);
+    }
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
 impl PurposeHash {
     pub fn new(purpose_id: i32) -> Self {
         let mut hasher = Sha256::new();
@@ -71,8 +81,34 @@ impl PurposeHash {
     /// [CANTON-NOTE: SEMANTICS] `set.toSeq.sorted[String]` in HashBuilder.scala; measured against the node's own builder
     /// in tests/oracle/canton-crypto (`setUtf16Order`).
     pub fn add_string_set(&mut self, values: &[&str]) -> Result<(), HashBuildError> {
+        match values {
+            [] => return self.add_int(0),
+            [only] => {
+                self.add_int(1)?;
+                return self.add_string(only);
+            }
+            [a, b] => {
+                return match cmp_utf16(a, b) {
+                    std::cmp::Ordering::Equal => {
+                        self.add_int(1)?;
+                        self.add_string(a)
+                    }
+                    std::cmp::Ordering::Less => {
+                        self.add_int(2)?;
+                        self.add_string(a)?;
+                        self.add_string(b)
+                    }
+                    std::cmp::Ordering::Greater => {
+                        self.add_int(2)?;
+                        self.add_string(b)?;
+                        self.add_string(a)
+                    }
+                };
+            }
+            _ => {}
+        }
         let mut sorted: Vec<&str> = values.to_vec();
-        sorted.sort_by_key(|s| s.encode_utf16().collect::<Vec<u16>>());
+        sorted.sort_by(|a, b| cmp_utf16(a, b));
         sorted.dedup();
         self.add_int(i32::try_from(sorted.len()).map_err(|_| HashBuildError::Length)?)?;
         for v in sorted {
@@ -96,10 +132,10 @@ pub fn sha256_with_purpose(purpose_id: i32, payload: &[u8]) -> [u8; 32] {
 }
 
 pub fn multihash_sha256_hex(digest: &[u8; 32]) -> String {
-    let mut bytes = Vec::with_capacity(34);
-    bytes.push(0x12);
-    bytes.push(0x20);
-    bytes.extend_from_slice(digest);
+    let mut bytes = [0u8; 34];
+    bytes[0] = 0x12;
+    bytes[1] = 0x20;
+    bytes[2..].copy_from_slice(digest);
     hex::encode(bytes)
 }
 

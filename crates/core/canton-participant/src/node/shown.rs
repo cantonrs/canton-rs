@@ -140,7 +140,13 @@ impl SharedNode {
 
     /// The transaction of `request_id` was recorded by whoever shows it.
     pub fn applied_shown(&self, request_id: i64) -> Result<(), String> {
-        self.with(|n| n.runtime.applied_shown(request_id))?
+        self.with(|n| {
+            // [CANTON-NOTE: INVARIANT] Drop any queued in-memory `remote` copy of `request_id`
+            // once `outbox` marks it shown so eager readers never re-deliver a transaction that
+            // startup `take_unshown()` already handed to the service (`RT-059`).
+            n.remote.retain(|tx| tx.request_id != request_id);
+            n.runtime.applied_shown(request_id)
+        })?
     }
 
     pub(super) fn clear_approved_root_hash() {

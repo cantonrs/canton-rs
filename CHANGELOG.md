@@ -3,6 +3,23 @@
 All notable changes to `canton-rs` are documented in this file.
 Versions follow Semantic Versioning (`vX.Y.Z` Git tags, `X.Y.Z` Cargo versions).
 
+## [v0.9.1] - 2026-11-30
+
+### Security & Integrity
+- **BFT View-Change & Epoch Transition Hardening**: Fixed a cross-epoch signature contamination and out-of-bounds panic bug (`COUNTEREXAMPLE-BFT-1`) in `bft-orderer` discovered via bounded exhaustive state-space verification.
+- **DevNet & Admin Surface Hardening (13 Fixes)**: Added bounded CA certificate reads, fail-closed Admin port checks, decoding depth guards, Vault/TrafficControl gRPC validation, and a PostgreSQL restart offline catch-up fix (`ADV-18`).
+- **Admin Route Authorization Guard**: Enforced `ParticipantAdmin` permission on `ListKnownPackages` (`/v2/packages/details`) with negative-control regression coverage.
+
+### Added
+- **Complete Ledger API v2 Surface (60/60 RPCs + Reflection)**: Implemented all remaining non-alpha/testing Canton `3.7.2` Ledger API v2 RPCs (`ListKnownPackages`, `UpdatePartyIdentityProviderId`, `GetCommandStatus`, `SubmitReassignment`, `SubmitAndWaitForReassignment`, `GetPreferredPackages`, `GetJwks`, and `GetPreferredPackageVersion`), integrated the descriptor pool into gRPC Server Reflection, and locked completeness with `proto_rpc_coverage.rs`.
+- **DevNet Multi-Sequencer BFT Pool & Auto-Reconnect**: Added Vault and `TrafficControl` Admin gRPC handlers, multi-sequencer BFT connection pooling, automatic reconnection for Protocol Versions `36`–`37`, and CLI TLS configuration wiring.
+- **Property-Based & Bounded State-Space Verification**: Added 18 real-code `proptest!` suites and bounded model checks covering BFT consensus, ACS commitments, reassignment durability, and package vetting invariants.
+
+### Fixed
+- **External SDK & Canton Console Interoperability (20 Fixes)**: Fixed compatibility across TypeScript (`@canton-network/*`), Python (`dazl`/`grpcio`), .NET, Go (`go-daml`), Java/Splice (`cn-quickstart`), Scribe `3.5.8`, and Canton `3.7.2` Console (`remote-participants`), including `ApiInfoService/GetApiInfo`, `TopologyManagerReadService/ListAll` (`UntypedVersionedMessage` v30 framing & deterministic `uploaded_at`), `Health/Watch`, bidirectional `Identifier` conversion, `Timestamp`/`TextMap`/`contractKey` protobuf serialization, HTTP/1.1 `chunked` transfer decoding, and `--dar` auto-vetting.
+- **Canton Studio UI Polish**: Upgraded the sidebar theme switcher to a segmented Light/Dark control and streamlined the Studio runtime status modal.
+- **Hot-Path Allocation Reduction & Code Cleanup**: Removed unnecessary heap allocations in core value comparison, `LtHash16`, timestamp formatting, and gRPC dispatch/encoding paths while preserving identical Canton `3.7.2` wire semantics.
+
 ## [v0.9.0] - 2026-11-29
 
 ### Security & Integrity

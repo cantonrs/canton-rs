@@ -10,7 +10,7 @@
 //! - `protocol/hash/v2/TransactionMetadataHasher.scala`, `v3/TransactionMetadataHasher.scala`
 //! - `crypto/InteractiveSubmission.scala`
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use canton_proto::com::daml::ledger::api::v2::{
     self as lapi,
@@ -214,9 +214,9 @@ fn hash_versioned_transaction(
     let mut w = HashWriter::new_with_purpose(PREPARED_SUBMISSION_PURPOSE);
     w.add_string(&tx.version);
     w.add_int(tx.roots.len() as i32);
-    let mut active = HashSet::new();
+    let mut active: HashSet<&str> = HashSet::new();
     for root in &tx.roots {
-        let h = hash_node(scheme, root, &nodes, &seeds, true, &mut active, 0)?;
+        let h = hash_node(scheme, root.as_str(), &nodes, &seeds, true, &mut active, 0)?;
         w.add_hash(&h);
     }
     Ok(w.finish())
@@ -230,19 +230,19 @@ fn lookup_seed<'a>(node_id: &str, seeds: &'a HashMap<i32, &'a [u8]>) -> Option<&
         .and_then(|id| seeds.get(&id).copied())
 }
 
-fn hash_node(
+fn hash_node<'a>(
     scheme: Scheme,
-    node_id: &str,
-    nodes: &HashMap<&str, &v1::Node>,
-    seeds: &HashMap<i32, &[u8]>,
+    node_id: &'a str,
+    nodes: &HashMap<&'a str, &'a v1::Node>,
+    seeds: &HashMap<i32, &'a [u8]>,
     enforce_create_seed: bool,
-    active: &mut HashSet<String>,
+    active: &mut HashSet<&'a str>,
     depth: usize,
 ) -> Result<[u8; 32], PreparedHashError> {
     if depth > MAX_RECURSION_DEPTH {
         return Err(PreparedHashError::DepthExceeded);
     }
-    if !active.insert(node_id.to_string()) {
+    if !active.insert(node_id) {
         return Err(PreparedHashError::CycleDetected(node_id.to_string()));
     }
     let res = (|| {
@@ -401,14 +401,14 @@ fn hash_fetch_node(scheme: Scheme, f: &v1::Fetch) -> Result<[u8; 32], PreparedHa
     clippy::too_many_arguments,
     reason = "wire builders and state handlers pass explicit field arguments directly"
 )]
-fn hash_exercise_node(
+fn hash_exercise_node<'a>(
     scheme: Scheme,
-    ex: &v1::Exercise,
+    ex: &'a v1::Exercise,
     seed: &[u8],
-    nodes: &HashMap<&str, &v1::Node>,
-    seeds: &HashMap<i32, &[u8]>,
+    nodes: &HashMap<&'a str, &'a v1::Node>,
+    seeds: &HashMap<i32, &'a [u8]>,
     enforce_create_seed: bool,
-    active: &mut HashSet<String>,
+    active: &mut HashSet<&'a str>,
     depth: usize,
 ) -> Result<[u8; 32], PreparedHashError> {
     scheme.check_version(&ex.lf_version)?;
@@ -525,6 +525,14 @@ fn add_lf_hash_bytes(w: &mut HashWriter, seed: &[u8]) -> Result<(), PreparedHash
 }
 
 fn add_cid(w: &mut HashWriter, cid: &str) -> Result<(), PreparedHashError> {
+    let byte_len = cid.len() / 2;
+    if cid.len().is_multiple_of(2) && byte_len <= 128 {
+        let mut buf = [0u8; 128];
+        hex::decode_to_slice(cid, &mut buf[..byte_len])
+            .map_err(|_| PreparedHashError::InvalidContractId(cid.to_string()))?;
+        w.add_byte_string(&buf[..byte_len]);
+        return Ok(());
+    }
     let raw =
         hex::decode(cid).map_err(|_| PreparedHashError::InvalidContractId(cid.to_string()))?;
     w.add_byte_string(&raw);
@@ -545,12 +553,15 @@ fn add_identifier(w: &mut HashWriter, id: &lapi::Identifier) -> Result<(), Prepa
 }
 
 fn add_dotted_name(w: &mut HashWriter, dotted: &str) -> Result<(), PreparedHashError> {
-    let segs: Vec<&str> = dotted.split('.').collect();
-    if segs.iter().any(|s| s.is_empty()) {
-        return Err(PreparedHashError::InvalidIdentifier(dotted.to_string()));
+    let mut count = 0i32;
+    for seg in dotted.split('.') {
+        if seg.is_empty() {
+            return Err(PreparedHashError::InvalidIdentifier(dotted.to_string()));
+        }
+        count += 1;
     }
-    w.add_int(segs.len() as i32);
-    for seg in segs {
+    w.add_int(count);
+    for seg in dotted.split('.') {
         w.add_string(seg);
     }
     Ok(())
@@ -605,8 +616,7 @@ fn add_typed_value(
         }
         Sum::Numeric(s) => {
             w.add_byte(3);
-            let canonical = canonicalize_numeric(s)?;
-            w.add_string(&canonical);
+            add_canonical_numeric(w, s)?;
         }
         Sum::Timestamp(ts) => {
             w.add_byte(4);
@@ -644,20 +654,44 @@ fn add_typed_value(
         Sum::TextMap(tm) => {
             w.add_byte(11);
             // `FrontStackMap.from` sorts and deduplicates entries by UTF-16 string key (last wins).
-            let mut entries: HashMap<&str, &lapi::Value> = HashMap::with_capacity(tm.entries.len());
-            for e in &tm.entries {
-                let v = e
-                    .value
-                    .as_ref()
-                    .ok_or(PreparedHashError::MissingField("TextMap.Entry.value"))?;
-                entries.insert(e.key.as_str(), v);
-            }
-            let mut sorted: Vec<(&str, &lapi::Value)> = entries.into_iter().collect();
-            sorted.sort_by(|(a, _), (b, _)| cmp_utf16(a, b));
-            w.add_int(sorted.len() as i32);
-            for (k, v) in sorted {
-                w.add_string(k);
-                add_typed_value(w, v, depth + 1)?;
+            match tm.entries.as_slice() {
+                [] => w.add_int(0),
+                [only] => {
+                    let v = only
+                        .value
+                        .as_ref()
+                        .ok_or(PreparedHashError::MissingField("TextMap.Entry.value"))?;
+                    w.add_int(1);
+                    w.add_string(&only.key);
+                    add_typed_value(w, v, depth + 1)?;
+                }
+                entries => {
+                    let mut pairs: Vec<(&str, &lapi::Value)> = Vec::with_capacity(entries.len());
+                    for e in entries {
+                        let v = e
+                            .value
+                            .as_ref()
+                            .ok_or(PreparedHashError::MissingField("TextMap.Entry.value"))?;
+                        pairs.push((e.key.as_str(), v));
+                    }
+                    // Stable sort preserves input order for equal keys so the last entry wins.
+                    pairs.sort_by(|(a, _), (b, _)| cmp_utf16(a, b));
+                    let mut write = 0usize;
+                    for read in 0..pairs.len() {
+                        if write > 0 && pairs[write - 1].0 == pairs[read].0 {
+                            pairs[write - 1].1 = pairs[read].1;
+                        } else {
+                            pairs[write] = pairs[read];
+                            write += 1;
+                        }
+                    }
+                    pairs.truncate(write);
+                    w.add_int(pairs.len() as i32);
+                    for (k, v) in pairs {
+                        w.add_string(k);
+                        add_typed_value(w, v, depth + 1)?;
+                    }
+                }
             }
         }
         Sum::Record(rec) => {
@@ -716,10 +750,11 @@ fn add_typed_value(
     Ok(())
 }
 
-/// Canonicalize a Daml `Numeric` string matching `Numeric.fromString` + `Numeric.toString`.
+/// Canonicalize a Daml `Numeric` string matching `Numeric.fromString` + `Numeric.toString` and
+/// stream it into `HashWriter` without heap allocation (max 38 digits + sign + `.` = 40 bytes).
 /// Preserves the fractional scale (`"1.5000000000"` stays `"1.5000000000"`) while trimming
 /// redundant leading integer zeros and normalizing zero-scale integers (`"5"` / `"-0."` -> `"5."` / `"0."`).
-fn canonicalize_numeric(raw: &str) -> Result<String, PreparedHashError> {
+fn canonicalize_numeric_into(raw: &str, buf: &mut [u8; 42]) -> Result<usize, PreparedHashError> {
     let s = raw.trim();
     if s.is_empty() {
         return Err(PreparedHashError::InvalidNumeric(raw.to_string()));
@@ -757,27 +792,37 @@ fn canonicalize_numeric(raw: &str) -> Result<String, PreparedHashError> {
         return Err(PreparedHashError::InvalidNumeric(raw.to_string()));
     }
     let is_zero = int_part == "0" && dec_raw.bytes().all(|b| b == b'0');
-    let sign = if neg && !is_zero { "-" } else { "" };
-    Ok(format!("{sign}{int_part}.{dec_raw}"))
-}
-
-#[derive(Eq, PartialEq)]
-struct Utf16Str<'a>(&'a str);
-
-impl Ord for Utf16Str<'_> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        cmp_utf16(self.0, other.0)
+    let mut len = 0usize;
+    if neg && !is_zero {
+        buf[len] = b'-';
+        len += 1;
     }
+    buf[len..len + int_part.len()].copy_from_slice(int_part.as_bytes());
+    len += int_part.len();
+    buf[len] = b'.';
+    len += 1;
+    buf[len..len + dec_raw.len()].copy_from_slice(dec_raw.as_bytes());
+    len += dec_raw.len();
+    Ok(len)
 }
 
-impl PartialOrd for Utf16Str<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
+fn add_canonical_numeric(w: &mut HashWriter, raw: &str) -> Result<(), PreparedHashError> {
+    let mut buf = [0u8; 42];
+    let len = canonicalize_numeric_into(raw, &mut buf)?;
+    w.add_byte_string(&buf[..len]);
+    Ok(())
 }
 
+#[cfg(test)]
+fn canonicalize_numeric(raw: &str) -> Result<String, PreparedHashError> {
+    let mut buf = [0u8; 42];
+    let len = canonicalize_numeric_into(raw, &mut buf)?;
+    Ok(String::from_utf8(buf[..len].to_vec()).expect("canonical numeric is ASCII"))
+}
+
+#[inline]
 fn cmp_utf16(a: &str, b: &str) -> std::cmp::Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
+    crate::hash::cmp_utf16(a, b)
 }
 
 struct HashWriter {
@@ -831,10 +876,37 @@ impl HashWriter {
     }
 
     fn add_string_set(&mut self, items: &[String]) {
-        let sorted: BTreeSet<Utf16Str<'_>> = items.iter().map(|s| Utf16Str(s.as_str())).collect();
-        self.add_int(sorted.len() as i32);
-        for item in sorted {
-            self.add_string(item.0);
+        match items {
+            [] => self.add_int(0),
+            [only] => {
+                self.add_int(1);
+                self.add_string(only);
+            }
+            [a, b] => match cmp_utf16(a, b) {
+                std::cmp::Ordering::Equal => {
+                    self.add_int(1);
+                    self.add_string(a);
+                }
+                std::cmp::Ordering::Less => {
+                    self.add_int(2);
+                    self.add_string(a);
+                    self.add_string(b);
+                }
+                std::cmp::Ordering::Greater => {
+                    self.add_int(2);
+                    self.add_string(b);
+                    self.add_string(a);
+                }
+            },
+            _ => {
+                let mut sorted: Vec<&str> = items.iter().map(String::as_str).collect();
+                sorted.sort_by(|a, b| cmp_utf16(a, b));
+                sorted.dedup();
+                self.add_int(sorted.len() as i32);
+                for item in sorted {
+                    self.add_string(item);
+                }
+            }
         }
     }
 

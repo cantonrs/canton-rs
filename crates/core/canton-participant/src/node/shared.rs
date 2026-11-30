@@ -79,8 +79,12 @@ impl SharedNode {
         let board = Arc::clone(&self.board);
         let handle = std::thread::spawn(move || {
             while !shared.board.stop.load(std::sync::atomic::Ordering::SeqCst) {
-                // [CANTON-NOTE: WHY] A late fate is kept until a handler takes it (a fate read at the start, before the service registered,
-                // is not lost); the transaction of an approval nobody takes the fate of is shown as any other.
+                // [CANTON-NOTE: INVARIANT] Both `remote` and `late` deliveries MUST stay queued on
+                // `Node` until their respective handlers are registered (`RT-059` / `ADV-18`).
+                // Draining `node.remote` while `shared.handler` is still `None` drops offline
+                // catch-up transactions permanently because the sequencer cursor has already
+                // advanced past them.
+                let has_remote = shared.handler.lock().is_ok_and(|h| h.is_some());
                 let has_late = shared.late_handler.lock().is_ok_and(|h| h.is_some());
                 let (busy, remote, late, poll_res) = match shared.node.try_lock() {
                     Ok(mut node) => {
@@ -91,12 +95,18 @@ impl SharedNode {
                                 .clone()
                                 .map_or(Ok(()), Err)
                         });
-                        let mut remote = std::mem::take(&mut node.remote);
+                        let mut remote = if has_remote {
+                            std::mem::take(&mut node.remote)
+                        } else {
+                            Vec::new()
+                        };
                         let late = if has_late {
                             std::mem::take(&mut node.late)
-                        } else {
+                        } else if has_remote {
                             remote
                                 .extend(node.late.iter_mut().filter_map(|f| f.transaction.take()));
+                            Vec::new()
+                        } else {
                             Vec::new()
                         };
                         (in_flight, remote, late, Some(res))

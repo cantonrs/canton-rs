@@ -18,7 +18,6 @@ use crate::commands::mcp::snippets::{
 pub(crate) struct UiSnippets {
     inner: SnippetGenerator,
     base_url: String,
-    has_auth: bool,
 }
 
 impl UiSnippets {
@@ -32,24 +31,15 @@ impl UiSnippets {
         Self {
             inner: SnippetGenerator::new(Some(effective.clone()), has_auth),
             base_url: effective,
-            has_auth,
         }
     }
 
     fn curl_auth_flag(&self) -> &'static str {
-        if self.has_auth {
-            " -H \"Authorization: Bearer $CANTON_RS_TOKEN\""
-        } else {
-            ""
-        }
+        self.inner.curl_auth_flag()
     }
 
     fn cli_auth_flag(&self) -> &'static str {
-        if self.has_auth {
-            " --token-env CANTON_RS_TOKEN"
-        } else {
-            ""
-        }
+        self.inner.cli_auth_flag()
     }
 
     pub(crate) fn for_health(&self, participant: Option<&str>) -> CopyableSnippets {

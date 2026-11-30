@@ -96,43 +96,13 @@ impl JwtClaims {
 }
 
 fn base64_decode_flexible(s: &str) -> Result<Vec<u8>, String> {
-    // Standard and URL-safe base64 decoding with padding tolerance
-    let mut normalized = s.replace('-', "+").replace('_', "/");
-    while !normalized.len().is_multiple_of(4) {
-        normalized.push('=');
-    }
-    use base64_crate_inline::decode;
-    decode(&normalized).map_err(|e| e.to_string())
-}
-
-mod base64_crate_inline {
-    pub fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
-        let mut out = Vec::new();
-        let mut buf = 0u32;
-        let mut bits = 0;
-        for &b in input.as_bytes() {
-            if b == b'=' {
-                break;
-            }
-            let val = match b {
-                b'A'..=b'Z' => (b - b'A') as u32,
-                b'a'..=b'z' => (b - b'a' + 26) as u32,
-                b'0'..=b'9' => (b - b'0' + 52) as u32,
-                b'+' => 62,
-                b'/' => 63,
-                b' ' | b'\r' | b'\n' | b'\t' => continue,
-                _ => return Err("invalid character"),
-            };
-            buf = (buf << 6) | val;
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                out.push((buf >> bits) as u8);
-                buf &= (1 << bits) - 1;
-            }
-        }
-        Ok(out)
-    }
+    // Standard and URL-safe base64 decoding with padding and whitespace tolerance.
+    let compact: String = s
+        .chars()
+        .take_while(|&c| c != '=')
+        .filter(|c| !matches!(c, ' ' | '\r' | '\n' | '\t'))
+        .collect();
+    crate::auth::base64url_decode(&compact).ok_or_else(|| "invalid character".to_string())
 }
 
 /// Deduplication window tracker entry.

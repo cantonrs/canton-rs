@@ -15,29 +15,75 @@ pub(super) fn rescale_exact(coeff: i128, from_scale: u8, to_scale: u8) -> Option
     }
 }
 
+#[inline]
+fn u128_to_ascii_digits(mut n: u128, buf: &mut [u8; 40]) -> usize {
+    let mut pos = buf.len();
+    if n == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+        return pos;
+    }
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    pos
+}
+
 /// A numeric without trailing zeros but with at least one decimal digit (`Numeric.toString`): `0.0`, `16.67`.
 pub(super) fn numeric_trimmed(coeff: i128, scale: u8) -> String {
-    let plain = numeric_plain(coeff, scale);
-    match plain.split_once('.') {
-        None => format!("{plain}.0"),
-        Some((int, frac)) => {
-            let frac = frac.trim_end_matches('0');
-            format!("{int}.{}", if frac.is_empty() { "0" } else { frac })
+    let mut buf = [0u8; 40];
+    let pos = u128_to_ascii_digits(coeff.unsigned_abs(), &mut buf);
+    let dslice = &buf[pos..];
+    let scale = usize::from(scale);
+    let mut out = String::with_capacity(dslice.len() + scale + 3);
+    if coeff < 0 {
+        out.push('-');
+    }
+    if scale == 0 {
+        out.push_str(std::str::from_utf8(dslice).unwrap_or(""));
+        out.push_str(".0");
+        return out;
+    }
+    let frac_bytes: &[u8];
+    if dslice.len() > scale {
+        let split = dslice.len() - scale;
+        out.push_str(std::str::from_utf8(&dslice[..split]).unwrap_or(""));
+        out.push('.');
+        frac_bytes = &dslice[split..];
+        let trimmed = trim_trailing_ascii_zeros(frac_bytes);
+        if trimmed.is_empty() {
+            out.push('0');
+        } else {
+            out.push_str(std::str::from_utf8(trimmed).unwrap_or(""));
+        }
+    } else {
+        out.push_str("0.");
+        let trimmed = trim_trailing_ascii_zeros(dslice);
+        if trimmed.is_empty() {
+            out.push('0');
+        } else {
+            for _ in 0..(scale - dslice.len()) {
+                out.push('0');
+            }
+            out.push_str(std::str::from_utf8(trimmed).unwrap_or(""));
         }
     }
+    out
+}
+
+#[inline]
+fn trim_trailing_ascii_zeros(mut s: &[u8]) -> &[u8] {
+    while let Some((&b'0', rest)) = s.split_last() {
+        s = rest;
+    }
+    s
 }
 
 /// A numeric as a plain decimal at its scale (`Numeric.toString`): `100.0000000000`, `-0.5000000000`.
 pub(super) fn numeric_plain(coeff: i128, scale: u8) -> String {
-    let sign = if coeff < 0 { "-" } else { "" };
-    let digits = coeff.unsigned_abs().to_string();
-    let scale = usize::from(scale);
-    if scale == 0 {
-        return format!("{sign}{digits}");
-    }
-    let padded = format!("{digits:0>width$}", width = scale + 1);
-    let (int, frac) = padded.split_at(padded.len() - scale);
-    format!("{sign}{int}.{frac}")
+    crate::render_numeric(coeff, scale)
 }
 
 /// The civil date of a day count since 1970-01-01.
@@ -54,75 +100,197 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+#[inline]
+fn push_2(out: &mut String, v: u32) {
+    out.push((b'0' + (v / 10) as u8) as char);
+    out.push((b'0' + (v % 10) as u8) as char);
+}
+
+#[inline]
+fn push_date(out: &mut String, days: i64) {
+    let (y, m, d) = civil_from_days(days);
+    if (0..=9999).contains(&y) {
+        let y = y as u32;
+        out.push((b'0' + (y / 1000) as u8) as char);
+        out.push((b'0' + ((y / 100) % 10) as u8) as char);
+        out.push((b'0' + ((y / 10) % 10) as u8) as char);
+        out.push((b'0' + (y % 10) as u8) as char);
+    } else {
+        use std::fmt::Write;
+        let _ = write!(out, "{y:04}");
+    }
+    out.push('-');
+    push_2(out, m as u32);
+    out.push('-');
+    push_2(out, d as u32);
+}
+
+#[inline]
+fn push_datetime_prefix(out: &mut String, micros: i64) -> u32 {
+    let seconds = micros.div_euclid(1_000_000);
+    let fraction = micros.rem_euclid(1_000_000) as u32;
+    let (days, rest) = (
+        seconds.div_euclid(86_400),
+        seconds.rem_euclid(86_400) as u32,
+    );
+    push_date(out, days);
+    out.push('T');
+    push_2(out, rest / 3600);
+    out.push(':');
+    push_2(out, (rest % 3600) / 60);
+    out.push(':');
+    push_2(out, rest % 60);
+    fraction
+}
+
+#[inline]
+fn push_6_digits(out: &mut String, f: u32) {
+    out.push((b'0' + (f / 100_000) as u8) as char);
+    out.push((b'0' + ((f / 10_000) % 10) as u8) as char);
+    out.push((b'0' + ((f / 1_000) % 10) as u8) as char);
+    out.push((b'0' + ((f / 100) % 10) as u8) as char);
+    out.push((b'0' + ((f / 10) % 10) as u8) as char);
+    out.push((b'0' + (f % 10) as u8) as char);
+}
+
 /// `YYYY-MM-DD` of a day count since the epoch.
 pub fn format_date(days: i64) -> String {
-    let (y, m, d) = civil_from_days(days);
-    format!("{y:04}-{m:02}-{d:02}")
+    let mut out = String::with_capacity(10);
+    push_date(&mut out, days);
+    out
 }
 
 /// `YYYY-MM-DDTHH:MM:SS[.fff[fff]]Z` of microseconds since the epoch as Java's `Instant.toString` writes it: no fraction at a whole second,
 /// otherwise three digits (milliseconds) or six.
 pub fn format_timestamp(micros: i64) -> String {
-    let seconds = micros.div_euclid(1_000_000);
-    let fraction = micros.rem_euclid(1_000_000);
-    let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
-    let base = format!(
-        "{}T{:02}:{:02}:{:02}",
-        format_date(days),
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60
-    );
-    match fraction {
-        0 => format!("{base}Z"),
-        f if f % 1000 == 0 => format!("{base}.{:03}Z", f / 1000),
-        f => format!("{base}.{f:06}Z"),
+    let mut out = String::with_capacity(27);
+    let fraction = push_datetime_prefix(&mut out, micros);
+    if fraction == 0 {
+        out.push('Z');
+    } else if fraction.is_multiple_of(1000) {
+        let ms = fraction / 1000;
+        out.push('.');
+        out.push((b'0' + (ms / 100) as u8) as char);
+        out.push((b'0' + ((ms / 10) % 10) as u8) as char);
+        out.push((b'0' + (ms % 10) as u8) as char);
+        out.push('Z');
+    } else {
+        out.push('.');
+        push_6_digits(&mut out, fraction);
+        out.push('Z');
     }
+    out
 }
 
 /// Like [`format_timestamp`] with the fraction's trailing zeros dropped (`...:21.53937Z`): how a scan prints a contract's `created_at`.
 pub fn format_timestamp_trimmed(micros: i64) -> String {
-    let plain = format_timestamp_micros(micros);
-    let base = plain.trim_end_matches('Z');
-    let base = base.trim_end_matches('0');
-    format!("{}Z", base.trim_end_matches('.'))
+    let mut out = String::with_capacity(27);
+    let fraction = push_datetime_prefix(&mut out, micros);
+    if fraction != 0 {
+        let digits = [
+            b'0' + (fraction / 100_000) as u8,
+            b'0' + ((fraction / 10_000) % 10) as u8,
+            b'0' + ((fraction / 1_000) % 10) as u8,
+            b'0' + ((fraction / 100) % 10) as u8,
+            b'0' + ((fraction / 10) % 10) as u8,
+            b'0' + (fraction % 10) as u8,
+        ];
+        let trimmed = trim_trailing_ascii_zeros(&digits);
+        out.push('.');
+        out.push_str(std::str::from_utf8(trimmed).unwrap_or(""));
+    }
+    out.push('Z');
+    out
 }
 
 /// Like [`format_timestamp`] with the six digits of microseconds always (the scan's `formatRecordTime`).
 pub fn format_timestamp_micros(micros: i64) -> String {
-    let plain = format_timestamp(micros);
-    let base = plain.trim_end_matches('Z');
-    match base.split_once('.') {
-        Some((head, f)) => format!("{head}.{f:0<6}Z"),
-        None => format!("{base}.000000Z"),
-    }
+    let mut out = String::with_capacity(27);
+    let fraction = push_datetime_prefix(&mut out, micros);
+    out.push('.');
+    push_6_digits(&mut out, fraction);
+    out.push('Z');
+    out
 }
 
 /// A numeric as Java's `BigDecimal.toString` writes it: plain while the adjusted exponent is at least -6, scientific (`0E-10`, `1.000E-7`)
 /// below that.
 pub fn format_numeric(coeff: i128, scale: u8) -> String {
-    let sign = if coeff < 0 { "-" } else { "" };
-    let digits = coeff.unsigned_abs().to_string();
-    let scale = i64::from(scale);
-    if scale == 0 {
-        return format!("{sign}{digits}");
+    let mut buf = [0u8; 40];
+    let pos = u128_to_ascii_digits(coeff.unsigned_abs(), &mut buf);
+    let dslice = &buf[pos..];
+    let scale_i64 = i64::from(scale);
+    if scale_i64 == 0 {
+        let mut out = String::with_capacity(dslice.len() + usize::from(coeff < 0));
+        if coeff < 0 {
+            out.push('-');
+        }
+        out.push_str(std::str::from_utf8(dslice).unwrap_or(""));
+        return out;
     }
-    let adjusted = digits.len() as i64 - 1 - scale;
+    let adjusted = dslice.len() as i64 - 1 - scale_i64;
     if adjusted >= -6 {
-        let padded = format!("{digits:0>width$}", width = scale as usize + 1);
-        let (whole, frac) = padded.split_at(padded.len() - scale as usize);
-        return format!("{sign}{whole}.{frac}");
+        let scale = usize::from(scale);
+        let extra_zeros = if dslice.len() > scale {
+            0
+        } else {
+            scale - dslice.len()
+        };
+        let cap = usize::from(coeff < 0)
+            + if dslice.len() > scale {
+                dslice.len() + 1
+            } else {
+                2 + extra_zeros + dslice.len()
+            };
+        let mut out = String::with_capacity(cap);
+        if coeff < 0 {
+            out.push('-');
+        }
+        if dslice.len() > scale {
+            let split = dslice.len() - scale;
+            out.push_str(std::str::from_utf8(&dslice[..split]).unwrap_or(""));
+            out.push('.');
+            out.push_str(std::str::from_utf8(&dslice[split..]).unwrap_or(""));
+        } else {
+            out.push_str("0.");
+            for _ in 0..extra_zeros {
+                out.push('0');
+            }
+            out.push_str(std::str::from_utf8(dslice).unwrap_or(""));
+        }
+        return out;
     }
-    let mantissa = if digits.len() > 1 {
-        format!("{}.{}", &digits[..1], &digits[1..])
+    let mut out = String::with_capacity(dslice.len() + 8);
+    if coeff < 0 {
+        out.push('-');
+    }
+    out.push(dslice[0] as char);
+    if dslice.len() > 1 {
+        out.push('.');
+        out.push_str(std::str::from_utf8(&dslice[1..]).unwrap_or(""));
+    }
+    out.push('E');
+    if adjusted < 0 {
+        out.push('-');
     } else {
-        digits
-    };
-    format!(
-        "{sign}{mantissa}E{}{}",
-        if adjusted < 0 { "-" } else { "+" },
-        adjusted.abs()
-    )
+        out.push('+');
+    }
+    let exp = adjusted.unsigned_abs();
+    let mut exp_buf = [0u8; 20];
+    let mut epos = exp_buf.len();
+    let mut e = exp;
+    if e == 0 {
+        epos -= 1;
+        exp_buf[epos] = b'0';
+    } else {
+        while e > 0 {
+            epos -= 1;
+            exp_buf[epos] = b'0' + (e % 10) as u8;
+            e /= 10;
+        }
+    }
+    out.push_str(std::str::from_utf8(&exp_buf[epos..]).unwrap_or(""));
+    out
 }
 
 /// `ty` with the type variables `params` replaced by `args`.

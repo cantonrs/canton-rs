@@ -227,7 +227,10 @@ pub(super) fn shorten_member(member: &str) -> String {
 pub struct NodeCommitter {
     node: std::sync::Arc<SharedNode>,
     /// Keeps reading the synchronizer's events, so that requests of other participants are confirmed (stops when the committer is dropped).
-    _reader: Reader,
+    /// [CANTON-NOTE: INVARIANT] Wrapped in `Mutex<Option<Reader>>` so CLI startup (`new_paused` +
+    /// `start_readers`) can finish restoring persisted admin/contracts/updates and installing
+    /// `on_remote`/`on_late` handlers before background sequencer catch-up polling begins (`RT-059`).
+    reader: Mutex<Option<Reader>>,
     package_name: String,
     /// How long administrative calls (hosting a party, vetting, reassigning) wait.
     timeout: Duration,
@@ -247,7 +250,7 @@ pub struct NodeCommitter {
     /// Where the contract salts of what this node creates are written for the scan app (`record_salts_in`).
     recorder: std::sync::Arc<Mutex<Option<std::sync::Arc<crate::history::UpdateRecorder>>>>,
     /// The participant's other synchronizers, one node each with its reader (S-NET-040); `node` is the first and takes the transactions.
-    others: Vec<(std::sync::Arc<SharedNode>, Reader)>,
+    others: Vec<(std::sync::Arc<SharedNode>, Mutex<Option<Reader>>)>,
     /// The alias of each synchronizer, `node` first (empty: one synchronizer, no alias given).
     aliases: Vec<String>,
     /// The unassignments this participant made, by reassignment id: what its assignment needs, and the source's physical id.
@@ -266,12 +269,20 @@ pub(in crate::protocol) use subview::{below_root, Below};
 
 impl NodeCommitter {
     pub fn new(node: Node, package_name: &str, timeout: Duration) -> Self {
+        let committer = Self::new_paused(node, package_name, timeout);
+        committer.start_readers();
+        committer
+    }
+
+    /// Creates a [`NodeCommitter`] without starting the background sequencer reader thread yet.
+    /// Call [`NodeCommitter::start_readers`] after restoring persisted journals and installing
+    /// remote/late transaction handlers so offline catch-up never races with startup hydration (`RT-059`).
+    pub fn new_paused(node: Node, package_name: &str, timeout: Duration) -> Self {
         let node = std::sync::Arc::new(SharedNode::new(node));
         hold_until_shown(&node);
-        let reader = node.start_reader();
         Self {
             node,
-            _reader: reader,
+            reader: Mutex::new(None),
             package_name: package_name.to_string(),
             timeout,
             tracking_timeout: timeout,
@@ -290,6 +301,21 @@ impl NodeCommitter {
         }
     }
 
+    /// Starts the background sequencer reader thread(s) if not already running.
+    pub fn start_readers(&self) {
+        let mut guard = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(self.node.start_reader());
+        }
+        drop(guard);
+        for (shared, slot) in &self.others {
+            let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                *g = Some(shared.start_reader());
+            }
+        }
+    }
+
     /// Commands wait `timeout` for their verdict (administrative calls keep the committer's timeout).
     pub fn with_tracking_timeout(mut self, timeout: Duration) -> Self {
         self.tracking_timeout = timeout;
@@ -305,15 +331,25 @@ impl NodeCommitter {
     /// A committer for a participant on several synchronizers: `(alias, node)` each, the nodes sharing one identity
     /// ([`canton_participant::multi_node::MultiNode`]). Transactions go to the first; reassignments move contracts between them.
     pub fn new_multi(nodes: Vec<(String, Node)>, package_name: &str, timeout: Duration) -> Self {
+        let committer = Self::new_multi_paused(nodes, package_name, timeout);
+        committer.start_readers();
+        committer
+    }
+
+    /// Like [`NodeCommitter::new_multi`], deferring background reader startup until [`NodeCommitter::start_readers`].
+    pub fn new_multi_paused(
+        nodes: Vec<(String, Node)>,
+        package_name: &str,
+        timeout: Duration,
+    ) -> Self {
         let mut nodes = nodes.into_iter();
         let (first_alias, first) = nodes.next().expect("at least one synchronizer");
-        let mut committer = Self::new(first, package_name, timeout);
+        let mut committer = Self::new_paused(first, package_name, timeout);
         committer.aliases.push(first_alias);
         for (alias, node) in nodes {
             let shared = std::sync::Arc::new(SharedNode::new(node));
             hold_until_shown(&shared);
-            let reader = shared.start_reader();
-            committer.others.push((shared, reader));
+            committer.others.push((shared, Mutex::new(None)));
             committer.aliases.push(alias);
         }
         committer
@@ -592,8 +628,8 @@ impl NodeCommitter {
 
     /// Gives the node back (to restart it): stops the background reader first.
     pub fn into_node(self) -> Node {
-        let NodeCommitter { node, _reader, .. } = self;
-        drop(_reader);
+        let NodeCommitter { node, reader, .. } = self;
+        drop(reader);
         std::sync::Arc::try_unwrap(node)
             .ok()
             .expect("nobody else holds the node")

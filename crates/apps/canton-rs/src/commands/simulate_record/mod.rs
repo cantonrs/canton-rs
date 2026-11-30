@@ -156,7 +156,7 @@ pub struct RecordSnapshotRunSpec<'a> {
     pub report: &'a SimulationReport,
 }
 
-fn map_simrun_err(err: SimRunError, token: Option<&str>) -> String {
+pub(crate) fn map_simrun_err(err: SimRunError, token: Option<&str>) -> String {
     let code = match err {
         SimRunError::Integrity(_) => EXIT_MISMATCH,
         SimRunError::Preflight(_) => EXIT_PREFLIGHT,

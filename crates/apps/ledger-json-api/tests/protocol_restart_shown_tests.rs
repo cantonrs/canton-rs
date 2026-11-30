@@ -191,3 +191,137 @@ fn a_consumption_the_api_had_not_shown_is_shown_after_a_restart_once() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rt059_offline_catchup_preserves_all_five_contracts_and_updates_in_order() {
+    let url = synchronizer();
+    let dir = std::env::temp_dir().join(format!("rt059-offline-catchup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let alpha = {
+        let node = Node::connect(&url, "alpha", &dar()).expect("alpha joins");
+        let service = Arc::new(ExecutionService::new());
+        service.load_dar(&dar()).unwrap();
+        service.set_committer(Arc::new(NodeCommitter::new(
+            node,
+            "sample-contract",
+            Duration::from_secs(30),
+        )));
+        service
+    };
+    let beta_node = Node::connect_in(&url, "beta", &dar(), Some(&dir)).expect("beta joins");
+    let beta = Arc::new(ExecutionService::new());
+    beta.load_dar(&dar()).unwrap();
+    let committer = Arc::new(NodeCommitter::new_paused(
+        beta_node,
+        "sample-contract",
+        Duration::from_secs(30),
+    ));
+    committer.show_known_contracts_in(&beta).unwrap();
+    committer.keep_updates_in(&beta);
+    committer
+        .show_remote_transactions_in(Arc::clone(&beta))
+        .expect("show remote transactions");
+    committer.start_readers();
+    beta.set_committer(Arc::clone(&committer) as Arc<_>);
+
+    let alice = alpha.protocol_party("alice").unwrap().unwrap();
+    let bob = beta.protocol_party("bob").unwrap().unwrap();
+
+    // Stop beta cleanly (simulating SIGTERM shutdown) before alpha commits 5 offline contracts informing bob.
+    beta.clear_committer();
+    drop(beta);
+    drop(committer);
+
+    let mut offline_cids = Vec::new();
+    for i in 0..5 {
+        let cid = alpha
+            .json_create(
+                std::slice::from_ref(&alice),
+                CreateRequest {
+                    template_id: TemplateId::asset_holding(),
+                    payload: json!({
+                        "bank": alice,
+                        "owner": alice,
+                        "auditor": bob,
+                        "assetSymbol": format!("OFF{i}"),
+                        "amount": "10.0"
+                    }),
+                    meta: None,
+                },
+            )
+            .expect("offline create approved")
+            .result
+            .contract_id;
+        offline_cids.push(cid);
+    }
+
+    // Restart beta from the persisted state using `new_paused` + `start_readers` (the exact CLI
+    // startup sequence): all 5 offline contracts must arrive in order with 0 empty updates.
+    let restarted_node =
+        Node::connect_in(&url, "beta", &dar(), Some(&dir)).expect("beta reconnects from dir");
+    let restarted = Arc::new(ExecutionService::new());
+    restarted.load_dar(&dar()).unwrap();
+    let restarted_committer = Arc::new(NodeCommitter::new_paused(
+        restarted_node,
+        "sample-contract",
+        Duration::from_secs(30),
+    ));
+    assert_eq!(
+        restarted_committer
+            .show_known_contracts_in(&restarted)
+            .unwrap(),
+        0,
+        "paused reader must not hydrate offline contracts before on_remote is installed"
+    );
+    restarted_committer.keep_updates_in(&restarted);
+    restarted_committer
+        .show_remote_transactions_in(Arc::clone(&restarted))
+        .expect("install remote handler");
+    restarted_committer.start_readers();
+    restarted.set_committer(Arc::clone(&restarted_committer) as Arc<_>);
+
+    eventually("beta did not catch up all 5 offline contracts", || {
+        restarted
+            .get_active_contracts(std::slice::from_ref(&bob))
+            .map(|r| r.active_contracts.len() == 5)
+            .unwrap_or(false)
+    });
+
+    let acs_cids: Vec<String> = restarted
+        .get_active_contracts(std::slice::from_ref(&bob))
+        .unwrap()
+        .active_contracts
+        .into_iter()
+        .map(|c| c.contract_id)
+        .collect();
+    for cid in &offline_cids {
+        assert!(
+            acs_cids.contains(cid),
+            "missing offline contract {cid} in beta ACS"
+        );
+    }
+
+    let created_in_updates: Vec<String> = restarted
+        .get_updates(0, None, std::slice::from_ref(&bob))
+        .into_iter()
+        .flat_map(|t| {
+            assert!(
+                !t.events_by_id.is_empty(),
+                "must not emit empty TransactionTree at offset {}",
+                t.offset
+            );
+            t.events_by_id.into_values()
+        })
+        .filter_map(|e| match e {
+            TreeEvent::Created(c) => Some(c.contract_id),
+            TreeEvent::Exercised(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        created_in_updates, offline_cids,
+        "offline contracts must appear in /v2/updates in exact commit order"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

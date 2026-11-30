@@ -429,7 +429,10 @@ pub(crate) fn route_request(service: &ExecutionService, req: &HttpRequest) -> Ht
             }
         }
         ("POST", "/v1/query") | ("POST", "/v1/contracts") => {
-            let (_, read_as) = extract_parties(req);
+            let read_as = match crate::auth::v1_query_parties(service, req) {
+                Some(parties) => parties,
+                None => extract_parties(req).1,
+            };
 
             let query_req: Option<QueryContractsRequest> = if !req.body.is_empty() {
                 serde_json::from_slice(&req.body).ok()
@@ -591,8 +594,7 @@ fn parse_within<R: Read>(
 
     let mut headers = HashMap::new();
     let mut content_length: Option<usize> = None;
-    let mut has_transfer_encoding = false;
-    let mut has_non_identity_te = false;
+    let mut transfer_codings: Vec<String> = Vec::new();
 
     for count in 0.. {
         let line = deadline.read_line(reader)?;
@@ -632,10 +634,9 @@ fn parse_within<R: Read>(
                 }
             }
             if key == "transfer-encoding" {
-                // [CANTON-NOTE: DEFENSIVE] RFC 9112 §6.3 (RT-006): reject malformed or
-                // non-`identity` Transfer-Encoding (e.g. `chunked`) and reject any message
-                // carrying both `Transfer-Encoding` and `Content-Length`.
-                has_transfer_encoding = true;
+                // [CANTON-NOTE: DEFENSIVE] RFC 9112 §6.3 & §7.1 (RT-006): reject malformed
+                // Transfer-Encoding, reject any message carrying both `Transfer-Encoding` and
+                // `Content-Length`, decode `chunked` when final, and reject unknown encodings (501).
                 let codings: Vec<&str> = val.split(',').map(str::trim).collect();
                 if codings.is_empty() || codings.iter().any(|c| c.is_empty()) {
                     return Err(ReadError::Refused {
@@ -643,8 +644,8 @@ fn parse_within<R: Read>(
                         message: "Malformed Transfer-Encoding header".to_string(),
                     });
                 }
-                if codings.iter().any(|c| !c.eq_ignore_ascii_case("identity")) {
-                    has_non_identity_te = true;
+                for coding in codings {
+                    transfer_codings.push(coding.to_ascii_lowercase());
                 }
             }
             if key == crate::observability::VIA_GRPC_HEADER
@@ -660,23 +661,43 @@ fn parse_within<R: Read>(
         }
     }
 
-    if has_transfer_encoding && content_length.is_some() {
+    if !transfer_codings.is_empty() && content_length.is_some() {
         return Err(ReadError::Refused {
             status: 400,
             message: "Message must not contain both Transfer-Encoding and Content-Length"
                 .to_string(),
         });
     }
-    if has_non_identity_te {
-        return Err(ReadError::Refused {
-            status: 501,
-            message: "Unsupported Transfer-Encoding".to_string(),
-        });
+    let mut is_chunked = false;
+    if !transfer_codings.is_empty() {
+        for coding in &transfer_codings {
+            if coding != "identity" && coding != "chunked" {
+                return Err(ReadError::Refused {
+                    status: 501,
+                    message: "Unsupported Transfer-Encoding".to_string(),
+                });
+            }
+        }
+        let chunked_count = transfer_codings.iter().filter(|c| *c == "chunked").count();
+        if chunked_count > 1
+            || (chunked_count == 1
+                && transfer_codings.last().map(String::as_str) != Some("chunked"))
+        {
+            return Err(ReadError::Refused {
+                status: 400,
+                message: "Invalid Transfer-Encoding header".to_string(),
+            });
+        }
+        is_chunked = chunked_count == 1;
     }
 
-    let content_length = content_length.unwrap_or(0);
-    deadline.admit_body(content_length)?;
-    let body = deadline.read_body(reader, content_length)?;
+    let body = if is_chunked {
+        deadline.read_chunked_body(reader)?
+    } else {
+        let content_length = content_length.unwrap_or(0);
+        deadline.admit_body(content_length)?;
+        deadline.read_body(reader, content_length)?
+    };
 
     Ok(HttpRequest {
         method,

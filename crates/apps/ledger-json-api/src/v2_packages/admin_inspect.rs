@@ -66,24 +66,8 @@ pub fn admin_get_dar_contents(
     if !is_valid_package_id(main_package_id) {
         return Err((3, format!("Invalid DAR main package-id: {main_package_id}")));
     }
-    let entry = {
-        let dars = service
-            .v2_state()
-            .loaded_dars
-            .lock()
-            .map_err(|_| (13, "loaded_dars lock poisoned".to_string()))?;
-        dars.iter()
-            .find(|d| d.main_package_id == main_package_id)
-            .cloned()
-            .ok_or_else(|| {
-                (
-                    5,
-                    format!(
-                        "DAR_NOT_FOUND(11,00000000): getDarContents operation failed due to non-existent DAR archive with main package-id {main_package_id}"
-                    ),
-                )
-            })?
-    };
+    let entry =
+        super::admin_dars::lookup_loaded_dar(service, main_package_id, "getDarContents operation")?;
     let known_sizes: BTreeMap<String, (String, String, usize)> = service
         .v2_state()
         .packages
@@ -306,31 +290,11 @@ pub fn admin_unvet_dar(
     }
     let _update_guard = lock_vetting_update(service);
     let _ = check_vetting_synchronizer(service, synchronizer_id)?;
-    let (entry, remaining) = {
-        let dars = service
-            .v2_state()
-            .loaded_dars
-            .lock()
-            .map_err(|_| (13, "loaded_dars lock poisoned".to_string()))?;
-        let Some(entry) = dars
-            .iter()
-            .find(|d| d.main_package_id == main_package_id)
-            .cloned()
-        else {
-            return Err((
-                5,
-                format!(
-                    "DAR_NOT_FOUND(11,00000000): DAR archive unvetting failed due to non-existent DAR archive with main package-id {main_package_id}"
-                ),
-            ));
-        };
-        let remaining: Vec<_> = dars
-            .iter()
-            .filter(|d| d.main_package_id != main_package_id)
-            .cloned()
-            .collect();
-        (entry, remaining)
-    };
+    let (entry, remaining) = super::admin_dars::lookup_loaded_dar_with_remaining(
+        service,
+        main_package_id,
+        "DAR archive unvetting",
+    )?;
 
     let unvet_targets: BTreeSet<String> = entry
         .package_ids
@@ -599,6 +563,7 @@ mod tests {
                     payload: vec![1, 2, 3],
                     name: "secondary-only".to_string(),
                     version: "1.0.0".to_string(),
+                    known_since: String::new(),
                     vetted: false,
                     valid_from: None,
                     valid_until: None,

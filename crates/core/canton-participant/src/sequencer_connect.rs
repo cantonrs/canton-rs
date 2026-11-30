@@ -10,9 +10,13 @@
 //! participant's keys) needs the participant's identity: [`SequencerConnect::challenge`] and [`SequencerConnect::authenticate`] do it
 //! with a key exported from the node; the topology onboarding and sending submission requests are not done here.
 //!
-//! [CANTON-NOTE: LIMITATION] No retry, a blocking wrapper over a private runtime. Plaintext HTTP/2 by [`SequencerConnect::connect`], TLS (rustls,
-//! a given CA, server authentication only) by [`SequencerConnect::connect_tls`].
-use std::time::Duration;
+//! [CANTON-NOTE: LIMITATION] No retry, a blocking wrapper over a private runtime. Plaintext HTTP/2 or WebPKI public-CA TLS
+//! (auto-selected from the `http://` / `https://` scheme) by [`SequencerConnect::connect`], explicit public-CA TLS by
+//! [`SequencerConnect::connect_tls_public`], custom-CA TLS by [`SequencerConnect::connect_tls`], and custom transport tuning by
+//! [`SequencerConnect::connect_with_config`].
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use canton_proto::com::digitalasset::canton::crypto::v30::{
     Signature, SignatureFormat, SigningAlgorithmSpec, SigningPrivateKey,
@@ -60,10 +64,44 @@ impl ConnectError {
     pub fn is_unauthenticated(&self) -> bool {
         match self {
             Self::Status(text) => {
-                text.contains("valid authentication credentials")
-                    || text.contains("Unauthenticated")
+                let lower = text.to_ascii_lowercase();
+                lower.contains("valid authentication credentials")
+                    || lower.contains("unauthenticated")
             }
             _ => false,
+        }
+    }
+
+    /// Whether this error represents a transient transport/stream interruption, server restart,
+    /// or authentication expiry that can be recovered by reconnecting and resuming (`S-DEVNET-005`).
+    pub fn is_reconnectable(&self) -> bool {
+        match self {
+            Self::Transport(_) => true,
+            Self::Status(text) => {
+                if self.is_unauthenticated() {
+                    return true;
+                }
+                let lower = text.to_ascii_lowercase();
+                lower.contains("unavailable")
+                    || lower.contains("h2 protocol error")
+                    || lower.contains("http2 error")
+                    || lower.contains("error reading a body")
+                    || lower.contains("connection reset")
+                    || lower.contains("broken pipe")
+                    || lower.contains("unexpected eof")
+                    || lower.contains("transport error")
+                    || lower.contains("connection refused")
+                    || lower.contains("connection closed")
+                    || lower.contains("stream closed")
+                    || lower.contains("channel closed")
+                    || lower.contains("unknown error")
+                    || lower.starts_with("unknown:")
+                    || lower.contains("was cancelled")
+                    || lower.starts_with("cancelled:")
+                    || lower.contains("was aborted")
+                    || lower.starts_with("aborted:")
+            }
+            Self::Unexpected(_) => false,
         }
     }
 }
@@ -156,11 +194,20 @@ impl AuthKey {
 }
 
 /// The token a sequencer gave a member that authenticated.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Token {
     pub token: Vec<u8>,
     /// Seconds since the epoch.
     pub expires_at_seconds: i64,
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Token")
+            .field("token", &"<redacted>")
+            .field("expires_at_seconds", &self.expires_at_seconds)
+            .finish()
+    }
 }
 
 /// An error with every cause below it (`transport error: ...: invalid peer certificate: UnknownIssuer`): tonic's own text for a failed TLS
@@ -179,40 +226,704 @@ fn error_chain(e: &dyn std::error::Error) -> String {
 /// A member's traffic state: extra traffic purchased, extra traffic consumed, base traffic remainder, last consumed cost, the time, the serial.
 pub type TrafficFigures = (i64, i64, i64, u64, i64, Option<u32>);
 
+/// Sequencer protocol versions advertised by `canton-rs` during `Challenge` and re-authentication.
+///
+/// [CANTON-NOTE: SEMANTICS] Official Canton 3.7.2 synchronizers may operate at PV 36 (DevNet/3.4-compat)
+/// or PV 37 (3.7.2 native); advertising both allows seamless authentication against either synchronizer.
+pub const SUPPORTED_SEQUENCER_PROTOCOL_VERSIONS: &[i32] = &[36, 37];
+
+/// Default TCP + TLS handshake timeout for sequencer connections.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default per-RPC timeout applied to unary sequencer calls (never applied to server streams).
+pub const DEFAULT_UNARY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default HTTP/2 PING keepalive interval (below AWS ALB's 60 s idle timeout).
+pub const DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Default HTTP/2 PING keepalive acknowledgement timeout.
+pub const DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default maximum gRPC decoding message size (64 MiB) for large DevNet topology snapshots and payloads.
+pub const DEFAULT_MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+/// Default maximum consecutive reconnect attempts before failing a resilient subscription.
+pub const DEFAULT_RECONNECT_MAX_RETRIES: usize = 8;
+/// Default initial backoff delay before the first reconnect attempt.
+pub const DEFAULT_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
+/// Default upper bound on exponential reconnect backoff.
+pub const DEFAULT_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Default jitter percentage (`0..=100`) applied to reconnect backoff.
+pub const DEFAULT_RECONNECT_JITTER_PERCENT: u8 = 20;
+
+/// Exponential-backoff retry policy for resilient sequencer reconnection and subscription resume (`S-DEVNET-005`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconnectPolicy {
+    /// Maximum consecutive reconnect attempts after a stream drop before returning `Err` (`0` disables retries).
+    pub max_retries: usize,
+    /// Delay before the first reconnect attempt.
+    pub initial_backoff: Duration,
+    /// Upper bound on exponential backoff delay.
+    pub max_backoff: Duration,
+    /// Jitter percentage (`0..=100`) added on top of exponential backoff (capped at `max_backoff`).
+    pub jitter_percent: u8,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: DEFAULT_RECONNECT_MAX_RETRIES,
+            initial_backoff: DEFAULT_RECONNECT_INITIAL_BACKOFF,
+            max_backoff: DEFAULT_RECONNECT_MAX_BACKOFF,
+            jitter_percent: DEFAULT_RECONNECT_JITTER_PERCENT,
+        }
+    }
+}
+
+impl ReconnectPolicy {
+    /// Validates reconnect parameters upfront before entering a retry loop.
+    pub fn validate(&self) -> Result<(), ConnectError> {
+        if self.max_retries > 0 && self.initial_backoff.is_zero() {
+            return Err(ConnectError::Transport(
+                "reconnect initial_backoff must be non-zero when retries are enabled".into(),
+            ));
+        }
+        if self.max_retries > 0 && self.max_backoff < self.initial_backoff {
+            return Err(ConnectError::Transport(
+                "reconnect max_backoff must be >= initial_backoff".into(),
+            ));
+        }
+        if self.jitter_percent > 100 {
+            return Err(ConnectError::Transport(
+                "reconnect jitter_percent must be <= 100".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes the backoff delay for 0-indexed retry `attempt`, capped at `max_backoff`.
+    pub fn backoff_for_attempt(&self, attempt: usize) -> Duration {
+        let shift = u32::try_from(attempt).unwrap_or(u32::MAX).min(30);
+        let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let base = self
+            .initial_backoff
+            .saturating_mul(mult)
+            .min(self.max_backoff);
+        if self.jitter_percent == 0 || base.is_zero() {
+            return base;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u64, |d| u64::from(d.subsec_nanos()));
+        let mix = (attempt as u64)
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(nanos);
+        let jitter_pct = mix % (u64::from(self.jitter_percent) + 1);
+        let base_nanos = base.as_nanos();
+        let extra = base_nanos
+            .saturating_mul(u128::from(jitter_pct))
+            .saturating_div(100);
+        let total = base_nanos.saturating_add(extra);
+        let total_u64 = u64::try_from(total).unwrap_or(u64::MAX);
+        Duration::from_nanos(total_u64).min(self.max_backoff)
+    }
+}
+
+/// Parameters for [`SequencerConnect::subscribe_resilient`].
+pub struct ResilientSubscribeRequest<'a> {
+    pub member: &'a str,
+    pub synchronizer_id: &'a str,
+    pub token: &'a Token,
+    /// Inclusive starting timestamp (`None` starts from the sequencer's beginning).
+    pub after_micros: Option<i64>,
+    /// Stop once this many events have been delivered (`None`: run until `wait`, `cancel`, EOF, or `on_event` returns `false`).
+    pub max_events: Option<usize>,
+    /// Optional wall-clock budget for the subscription (`None`: run indefinitely until stopped).
+    pub wait: Option<Duration>,
+    /// Reconnect/backoff policy applied on mid-stream drops and authentication expiry.
+    pub policy: ReconnectPolicy,
+    /// Optional cooperative cancellation flag checked while streaming and during backoff sleeps.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+/// Summary returned when [`SequencerConnect::subscribe_resilient`] completes cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResilientSubscribeOutcome {
+    /// Total number of deduplicated events delivered to the callback.
+    pub events_delivered: usize,
+    /// Number of reconnect/re-authentication recovery cycles performed.
+    pub reconnects: usize,
+    /// Next inclusive cursor timestamp (`last_ts + 1`) for subsequent resumption.
+    pub next_cursor: Option<i64>,
+    /// Whether the subscription stopped because `cancel` was signalled.
+    pub cancelled: bool,
+}
+
+/// TLS verification policy for a [`SequencerConnect`] transport connection.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub enum SequencerTlsConfig {
+    /// Automatically verify `https://` endpoints against bundled WebPKI public roots and use plaintext for `http://`.
+    #[default]
+    Auto,
+    /// Require `https://` and verify the server certificate against bundled Mozilla WebPKI public roots.
+    PublicRoots {
+        /// Optional SNI / certificate domain override; defaults to the endpoint URI host.
+        domain: Option<String>,
+    },
+    /// Require `https://` and verify the server certificate against a caller-supplied PEM CA bundle (plus optional mTLS identity).
+    CustomCa {
+        ca_pem: String,
+        domain: String,
+        client_identity: Option<(String, String)>,
+    },
+}
+
+impl std::fmt::Debug for SequencerTlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("Auto"),
+            Self::PublicRoots { domain } => f
+                .debug_struct("PublicRoots")
+                .field("domain", domain)
+                .finish(),
+            Self::CustomCa {
+                ca_pem,
+                domain,
+                client_identity,
+            } => f
+                .debug_struct("CustomCa")
+                .field("ca_pem_len", &ca_pem.len())
+                .field("domain", domain)
+                .field(
+                    "client_identity",
+                    &client_identity.as_ref().map(|_| "<redacted>"),
+                )
+                .finish(),
+        }
+    }
+}
+
+/// Transport tuning for [`SequencerConnect`].
+///
+/// [CANTON-NOTE: WHY] External Canton DevNet sequencers sit behind AWS ALB (`awselb/2.0`) with a 60 s idle timeout
+/// and serve large topology snapshots and sequenced events (> 4 MiB tonic default). HTTP/2 keepalive PINGs keep
+/// long-lived subscriptions alive across load balancers, while `unary_timeout` is enforced per unary RPC rather than
+/// on the channel so server-streaming RPCs (`Subscribe`, `DownloadTopologyStateForInit`) are never killed mid-flight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SequencerTransportConfig {
+    pub connect_timeout: Duration,
+    /// Timeout applied to each unary RPC. Never applied to server-streaming RPCs.
+    pub unary_timeout: Duration,
+    /// Interval between HTTP/2 PING frames (`None` disables HTTP/2 keepalive).
+    pub http2_keep_alive_interval: Option<Duration>,
+    /// Timeout waiting for an HTTP/2 PING ACK before closing the connection.
+    pub http2_keep_alive_timeout: Duration,
+    /// Whether to send HTTP/2 PING frames while no active RPC stream is in flight.
+    pub keep_alive_while_idle: bool,
+    /// Maximum gRPC message size (in bytes) accepted by all four sequencer service clients.
+    pub max_decoding_message_size: usize,
+    /// TLS verification policy for the connection.
+    pub tls: SequencerTlsConfig,
+}
+
+impl Default for SequencerTransportConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            unary_timeout: DEFAULT_UNARY_TIMEOUT,
+            http2_keep_alive_interval: Some(DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL),
+            http2_keep_alive_timeout: DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
+            keep_alive_while_idle: true,
+            max_decoding_message_size: DEFAULT_MAX_DECODING_MESSAGE_SIZE,
+            tls: SequencerTlsConfig::Auto,
+        }
+    }
+}
+
+impl SequencerTransportConfig {
+    /// Validates transport parameters upfront before opening a socket or building a TLS connector.
+    pub fn validate(&self) -> Result<(), ConnectError> {
+        if self.connect_timeout.is_zero() {
+            return Err(ConnectError::Transport(
+                "connect_timeout must be non-zero".into(),
+            ));
+        }
+        if self.unary_timeout.is_zero() {
+            return Err(ConnectError::Transport(
+                "unary_timeout must be non-zero".into(),
+            ));
+        }
+        if self.max_decoding_message_size == 0 {
+            return Err(ConnectError::Transport(
+                "max_decoding_message_size must be non-zero".into(),
+            ));
+        }
+        if let Some(interval) = self.http2_keep_alive_interval {
+            if interval.is_zero() {
+                return Err(ConnectError::Transport(
+                    "http2_keep_alive_interval must be non-zero when enabled".into(),
+                ));
+            }
+            if self.http2_keep_alive_timeout.is_zero() {
+                return Err(ConnectError::Transport(
+                    "http2_keep_alive_timeout must be non-zero when keepalive is enabled".into(),
+                ));
+            }
+        }
+        match &self.tls {
+            SequencerTlsConfig::Auto => {}
+            SequencerTlsConfig::PublicRoots { domain } => {
+                if let Some(domain) = domain {
+                    if domain.trim().is_empty() {
+                        return Err(ConnectError::Transport(
+                            "TLS domain override must not be empty".into(),
+                        ));
+                    }
+                }
+            }
+            SequencerTlsConfig::CustomCa {
+                ca_pem,
+                domain,
+                client_identity,
+            } => {
+                if ca_pem.trim().is_empty() {
+                    return Err(ConnectError::Transport(
+                        "custom CA PEM must not be empty".into(),
+                    ));
+                }
+                validate_pem_blocks(
+                    ca_pem,
+                    &["CERTIFICATE", "X509 CERTIFICATE", "TRUSTED CERTIFICATE"],
+                    "custom CA certificate",
+                )?;
+                if domain.trim().is_empty() {
+                    return Err(ConnectError::Transport(
+                        "custom CA TLS domain must not be empty".into(),
+                    ));
+                }
+                if let Some((cert, key)) = client_identity {
+                    if cert.trim().is_empty() || key.trim().is_empty() {
+                        return Err(ConnectError::Transport(
+                            "mTLS client certificate and private key PEM must not be empty".into(),
+                        ));
+                    }
+                    validate_pem_blocks(
+                        cert,
+                        &["CERTIFICATE", "X509 CERTIFICATE", "TRUSTED CERTIFICATE"],
+                        "mTLS client certificate",
+                    )?;
+                    validate_pem_blocks(
+                        key,
+                        &[
+                            "PRIVATE KEY",
+                            "RSA PRIVATE KEY",
+                            "EC PRIVATE KEY",
+                            "ENCRYPTED PRIVATE KEY",
+                        ],
+                        "mTLS client private key",
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validates that `pem` contains at least one well-formed PEM block whose label matches
+/// `expected_labels` and whose base64 body is non-empty and syntactically valid (`TLS-02`).
+fn validate_pem_blocks(
+    pem: &str,
+    expected_labels: &[&str],
+    field_name: &str,
+) -> Result<(), ConnectError> {
+    let mut current_label: Option<&str> = None;
+    let mut body_len: usize = 0;
+    let mut padding_seen = false;
+    let mut matched_blocks: usize = 0;
+
+    for raw_line in pem.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+            if current_label.is_some() {
+                return Err(ConnectError::Transport(format!(
+                    "{field_name} PEM contains nested BEGIN header without closing END"
+                )));
+            }
+            let Some(label) = rest.strip_suffix("-----") else {
+                return Err(ConnectError::Transport(format!(
+                    "{field_name} PEM has malformed BEGIN header"
+                )));
+            };
+            if label.is_empty() {
+                return Err(ConnectError::Transport(format!(
+                    "{field_name} PEM has empty BEGIN label"
+                )));
+            }
+            current_label = Some(label);
+            body_len = 0;
+            padding_seen = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("-----END ") {
+            let Some(end_label) = rest.strip_suffix("-----") else {
+                return Err(ConnectError::Transport(format!(
+                    "{field_name} PEM has malformed END footer"
+                )));
+            };
+            let Some(begin_label) = current_label.take() else {
+                return Err(ConnectError::Transport(format!(
+                    "{field_name} PEM has unexpected END footer without matching BEGIN"
+                )));
+            };
+            if begin_label != end_label {
+                return Err(ConnectError::Transport(format!(
+                    "{field_name} PEM label mismatch: BEGIN '{begin_label}' vs END '{end_label}'"
+                )));
+            }
+            if body_len == 0 || !body_len.is_multiple_of(4) {
+                return Err(ConnectError::Transport(format!(
+                    "{field_name} PEM block '{begin_label}' has empty or invalid base64 payload"
+                )));
+            }
+            if expected_labels.contains(&begin_label) {
+                matched_blocks += 1;
+            }
+            continue;
+        }
+        if current_label.is_some() {
+            if line.is_empty() {
+                continue;
+            }
+            for b in line.bytes() {
+                if b == b'=' {
+                    padding_seen = true;
+                    body_len += 1;
+                } else if !padding_seen && (b.is_ascii_alphanumeric() || b == b'+' || b == b'/') {
+                    body_len += 1;
+                } else {
+                    return Err(ConnectError::Transport(format!(
+                        "{field_name} PEM block contains invalid base64 characters"
+                    )));
+                }
+            }
+        }
+    }
+
+    if let Some(unclosed) = current_label {
+        return Err(ConnectError::Transport(format!(
+            "{field_name} PEM has unclosed BEGIN '{unclosed}' block"
+        )));
+    }
+    if matched_blocks == 0 {
+        return Err(ConnectError::Transport(format!(
+            "{field_name} PEM does not contain any valid {expected_labels:?} block"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates the endpoint URI and checks compatibility with `tls`, returning whether the scheme is `https`.
+pub(crate) fn validate_endpoint(
+    endpoint: &str,
+    tls: &SequencerTlsConfig,
+) -> Result<bool, ConnectError> {
+    let uri: tonic::transport::Uri = endpoint
+        .parse()
+        .map_err(|e| ConnectError::Transport(format!("invalid sequencer endpoint URI: {e}")))?;
+    let is_https = match uri.scheme_str() {
+        Some("https") => true,
+        Some("http") => false,
+        Some(other) => {
+            return Err(ConnectError::Transport(format!(
+                "unsupported sequencer endpoint scheme '{other}' (expected http or https)"
+            )));
+        }
+        None => {
+            return Err(ConnectError::Transport(
+                "sequencer endpoint URI must include an http:// or https:// scheme".into(),
+            ));
+        }
+    };
+    if uri.host().is_none_or(str::is_empty) {
+        return Err(ConnectError::Transport(
+            "sequencer endpoint URI must include a host".into(),
+        ));
+    }
+    if !is_https
+        && matches!(
+            tls,
+            SequencerTlsConfig::PublicRoots { .. } | SequencerTlsConfig::CustomCa { .. }
+        )
+    {
+        return Err(ConnectError::Transport(
+            "TLS configuration requires an https:// endpoint".into(),
+        ));
+    }
+    Ok(is_https)
+}
+
+/// Builds the tonic `ClientTlsConfig` for a validated endpoint and TLS policy.
+fn build_client_tls_config(
+    is_https: bool,
+    tls: &SequencerTlsConfig,
+) -> Option<tonic::transport::ClientTlsConfig> {
+    match tls {
+        SequencerTlsConfig::Auto => {
+            is_https.then(|| tonic::transport::ClientTlsConfig::new().with_webpki_roots())
+        }
+        SequencerTlsConfig::PublicRoots { domain } => {
+            let mut cfg = tonic::transport::ClientTlsConfig::new().with_webpki_roots();
+            if let Some(domain) = domain {
+                cfg = cfg.domain_name(domain);
+            }
+            Some(cfg)
+        }
+        SequencerTlsConfig::CustomCa {
+            ca_pem,
+            domain,
+            client_identity,
+        } => {
+            let mut cfg = tonic::transport::ClientTlsConfig::new()
+                .ca_certificate(tonic::transport::Certificate::from_pem(ca_pem))
+                .domain_name(domain);
+            if let Some((client_cert, client_key)) = client_identity {
+                cfg = cfg.identity(tonic::transport::Identity::from_pem(
+                    client_cert,
+                    client_key,
+                ));
+            }
+            Some(cfg)
+        }
+    }
+}
+
+/// Runs a unary gRPC call bounded by `timeout` on `runtime`.
+///
+/// [CANTON-NOTE: INVARIANT] `tonic::Request::set_timeout` only attaches the `grpc-timeout` metadata header;
+/// wrapping the future in `tokio::time::timeout` guarantees client-side enforcement even if a peer stalls
+/// without honouring the header, while leaving server-streaming RPCs unaffected.
+fn run_unary<T, F>(
+    runtime: &tokio::runtime::Runtime,
+    timeout: Duration,
+    fut: F,
+) -> Result<T, ConnectError>
+where
+    F: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+{
+    runtime.block_on(async move {
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(Ok(resp)) => Ok(resp.into_inner()),
+            Ok(Err(status)) => Err(ConnectError::from(status)),
+            Err(_) => Err(ConnectError::from(tonic::Status::deadline_exceeded(
+                format!("unary RPC timed out after {timeout:?}"),
+            ))),
+        }
+    })
+}
+
+/// Outcome of polling an async operation bounded by cooperative `cancel` and an optional `deadline`.
+enum CancelWait<T> {
+    Completed(T),
+    Cancelled,
+    DeadlineExpired,
+}
+
+/// Polls `fut` until completion, cooperative `cancel`, or `deadline` expiry (`RT-051`).
+async fn poll_cancellable<T, F>(
+    fut: F,
+    cancel: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+) -> CancelWait<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let tokio_deadline = deadline
+        .map(|dl| tokio::time::Instant::now() + dl.saturating_duration_since(Instant::now()));
+    tokio::pin!(fut);
+    loop {
+        if cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return CancelWait::Cancelled;
+        }
+        if tokio_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+            return CancelWait::DeadlineExpired;
+        }
+        let tick = match (tokio_deadline, cancel.is_some()) {
+            (Some(dl), true) => {
+                Some(dl.min(tokio::time::Instant::now() + Duration::from_millis(25)))
+            }
+            (Some(dl), false) => Some(dl),
+            (None, true) => Some(tokio::time::Instant::now() + Duration::from_millis(25)),
+            (None, false) => None,
+        };
+        match tick {
+            Some(t) => match tokio::time::timeout_at(t, &mut fut).await {
+                Ok(val) => return CancelWait::Completed(val),
+                Err(_) => {
+                    if tokio_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+                        return CancelWait::DeadlineExpired;
+                    }
+                }
+            },
+            None => return CancelWait::Completed((&mut fut).await),
+        }
+    }
+}
+
+/// Runs a unary gRPC call bounded by `timeout`, cooperative `cancel`, and `deadline` (`RT-051`).
+fn run_unary_cancellable<T, F>(
+    runtime: &tokio::runtime::Runtime,
+    timeout: Duration,
+    cancel: Option<&Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+    fut: F,
+) -> CancelWait<Result<T, ConnectError>>
+where
+    F: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+{
+    let cancel_owned = cancel.map(Arc::clone);
+    runtime.block_on(async move {
+        let timed = async move {
+            match tokio::time::timeout(timeout, fut).await {
+                Ok(Ok(resp)) => Ok(resp.into_inner()),
+                Ok(Err(status)) => Err(ConnectError::from(status)),
+                Err(_) => Err(ConnectError::from(tonic::Status::deadline_exceeded(
+                    format!("unary RPC timed out after {timeout:?}"),
+                ))),
+            }
+        };
+        poll_cancellable(timed, cancel_owned, deadline).await
+    })
+}
+
+/// Opens a configured HTTP/2 (optionally TLS) tonic [`Channel`] to `endpoint`, bounded by
+/// cooperative `cancel` and `deadline` (`RT-051`).
+fn connect_channel_cancellable(
+    runtime: &tokio::runtime::Runtime,
+    endpoint: &str,
+    config: &SequencerTransportConfig,
+    cancel: Option<&Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+) -> CancelWait<Result<Channel, ConnectError>> {
+    if let Err(e) = config.validate() {
+        return CancelWait::Completed(Err(e));
+    }
+    let is_https = match validate_endpoint(endpoint, &config.tls) {
+        Ok(v) => v,
+        Err(e) => return CancelWait::Completed(Err(e)),
+    };
+    let tls_cfg = build_client_tls_config(is_https, &config.tls);
+    let endpoint_owned = endpoint.to_string();
+    let connect_timeout = config.connect_timeout;
+    let keep_alive_while_idle = config.keep_alive_while_idle;
+    let http2_keep_alive_interval = config.http2_keep_alive_interval;
+    let http2_keep_alive_timeout = config.http2_keep_alive_timeout;
+    let cancel_owned = cancel.map(Arc::clone);
+    runtime.block_on(async move {
+        let connect_fut = async move {
+            // [CANTON-NOTE: INVARIANT] Do NOT set a channel-global `.timeout(...)` here: a channel-wide
+            // deadline kills long-lived server streams (`Subscribe`, `DownloadTopologyStateForInit`).
+            // Unary RPCs enforce `config.unary_timeout` per call, while HTTP/2 keepalive protects idle streams.
+            let mut builder = Channel::from_shared(endpoint_owned)
+                .map_err(|e| e.to_string())?
+                .connect_timeout(connect_timeout)
+                .keep_alive_while_idle(keep_alive_while_idle);
+            if let Some(interval) = http2_keep_alive_interval {
+                builder = builder
+                    .http2_keep_alive_interval(interval)
+                    .keep_alive_timeout(http2_keep_alive_timeout);
+            }
+            if let Some(cfg) = tls_cfg {
+                builder = builder.tls_config(cfg).map_err(|e| e.to_string())?;
+            }
+            builder.connect().await.map_err(|e| error_chain(&e))
+        };
+        match poll_cancellable(connect_fut, cancel_owned, deadline).await {
+            CancelWait::Completed(res) => {
+                CancelWait::Completed(res.map_err(ConnectError::Transport))
+            }
+            CancelWait::Cancelled => CancelWait::Cancelled,
+            CancelWait::DeadlineExpired => CancelWait::DeadlineExpired,
+        }
+    })
+}
+
+/// Opens a configured HTTP/2 (optionally TLS) tonic [`Channel`] to `endpoint`.
+fn connect_channel(
+    runtime: &tokio::runtime::Runtime,
+    endpoint: &str,
+    config: &SequencerTransportConfig,
+) -> Result<Channel, ConnectError> {
+    match connect_channel_cancellable(runtime, endpoint, config, None, None) {
+        CancelWait::Completed(res) => res,
+        CancelWait::Cancelled | CancelWait::DeadlineExpired => Err(ConnectError::Transport(
+            "channel connect cancelled unexpectedly".into(),
+        )),
+    }
+}
+
 /// A client of one sequencer's public API.
 pub struct SequencerConnect {
     runtime: tokio::runtime::Runtime,
+    /// Endpoint URI stored for transparent transport reconnection (`S-DEVNET-005`).
+    endpoint: String,
+    /// Full transport/TLS/keepalive/message-size config stored for transparent reconnection (`S-DEVNET-005`).
+    transport_config: SequencerTransportConfig,
     client: SequencerConnectServiceClient<Channel>,
     authentication: SequencerAuthenticationServiceClient<Channel>,
     service: SequencerServiceClient<Channel>,
     api_info: canton_proto::com::digitalasset::canton::connection::v30::api_info_service_client::ApiInfoServiceClient<Channel>,
+    /// Per-request timeout applied to unary RPCs only (never to streaming RPCs).
+    unary_timeout: Duration,
     /// How to authenticate again when the sequencer stops accepting the token (see [`SequencerConnect::set_reauth`]).
     reauth: Option<Reauth>,
     /// The token this client got for itself after the sequencer refused the one it was given; it takes the given one's place.
     refreshed: Option<Token>,
+    /// Optional reconnect policy used automatically by [`SequencerConnect::subscribe`] (`S-DEVNET-005`).
+    reconnect_policy: Option<ReconnectPolicy>,
 }
 
-/// What a client needs to authenticate again by itself: who it is and how it signs the sequencer's challenge.
+/// What a client needs to authenticate again by itself: who it is, the protocol versions it speaks, and how it signs the sequencer's challenge.
 struct Reauth {
     member: String,
     synchronizer: String,
+    protocol_versions: Vec<i32>,
     sign: Box<dyn Fn(&[u8]) -> Signature + Send + Sync>,
 }
 
 impl SequencerConnect {
-    /// Connects to `http://host:port` (the sequencer's public API, plaintext).
+    /// Connects to `http://host:port` (plaintext) or `https://host:port` (TLS verified against bundled WebPKI public roots)
+    /// using [`SequencerTransportConfig::default`].
     pub fn connect(endpoint: &str) -> Result<Self, ConnectError> {
-        Self::open(endpoint, None)
+        Self::connect_with_config(endpoint, SequencerTransportConfig::default())
+    }
+
+    /// Connects to `https://host:port` over TLS (rustls) verified against bundled Mozilla WebPKI public roots.
+    pub fn connect_tls_public(endpoint: &str) -> Result<Self, ConnectError> {
+        Self::connect_with_config(
+            endpoint,
+            SequencerTransportConfig {
+                tls: SequencerTlsConfig::PublicRoots { domain: None },
+                ..SequencerTransportConfig::default()
+            },
+        )
     }
 
     /// Connects to `https://host:port` over TLS (rustls). `ca_pem` is the PEM of the certificate (chain) the server's certificate
     /// has to chain to, and `domain` the name the certificate has to be valid for (the server name of the handshake).
     ///
     /// [CANTON-NOTE: SEMANTICS] The sequencer's public API uses TLS when its config gives `public-api.tls` (a certificate chain and
-    /// a private key); the client then has to trust that certificate (a custom CA, or none for a public CA). Only the **server** is
+    /// a private key); the client then has to trust that certificate (a custom CA, or public roots for a public CA). Only the **server** is
     /// authenticated this way: members still authenticate with the challenge-and-signature of [`SequencerConnect::authenticate`].
     pub fn connect_tls(endpoint: &str, ca_pem: &str, domain: &str) -> Result<Self, ConnectError> {
-        Self::open(endpoint, Some((ca_pem, domain, None)))
+        Self::connect_with_config(
+            endpoint,
+            SequencerTransportConfig {
+                tls: SequencerTlsConfig::CustomCa {
+                    ca_pem: ca_pem.to_string(),
+                    domain: domain.to_string(),
+                    client_identity: None,
+                },
+                ..SequencerTransportConfig::default()
+            },
+        )
     }
 
     /// Connects to `https://host:port` over mutual TLS (rustls), presenting a client certificate and PKCS#8 private key.
@@ -223,51 +934,125 @@ impl SequencerConnect {
         client_cert_pem: &str,
         client_key_pem: &str,
     ) -> Result<Self, ConnectError> {
-        Self::open(
+        Self::connect_with_config(
             endpoint,
-            Some((ca_pem, domain, Some((client_cert_pem, client_key_pem)))),
+            SequencerTransportConfig {
+                tls: SequencerTlsConfig::CustomCa {
+                    ca_pem: ca_pem.to_string(),
+                    domain: domain.to_string(),
+                    client_identity: Some((
+                        client_cert_pem.to_string(),
+                        client_key_pem.to_string(),
+                    )),
+                },
+                ..SequencerTransportConfig::default()
+            },
         )
     }
 
-    fn open(
+    /// Connects to `endpoint` with explicit transport, TLS, keepalive, timeout, and message-size settings.
+    pub fn connect_with_config(
         endpoint: &str,
-        tls: Option<(&str, &str, Option<(&str, &str)>)>,
+        config: SequencerTransportConfig,
     ) -> Result<Self, ConnectError> {
+        config.validate()?;
+        let _ = validate_endpoint(endpoint, &config.tls)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .map_err(|e| ConnectError::Transport(e.to_string()))?;
-        let channel = runtime
-            .block_on(async {
-                let mut builder = Channel::from_shared(endpoint.to_string())
-                    .map_err(|e| e.to_string())?
-                    .connect_timeout(Duration::from_secs(10))
-                    .timeout(Duration::from_secs(30));
-                if let Some((ca_pem, domain, client_identity)) = tls {
-                    let mut cfg = tonic::transport::ClientTlsConfig::new()
-                        .ca_certificate(tonic::transport::Certificate::from_pem(ca_pem))
-                        .domain_name(domain);
-                    if let Some((client_cert, client_key)) = client_identity {
-                        cfg = cfg.identity(tonic::transport::Identity::from_pem(
-                            client_cert,
-                            client_key,
-                        ));
-                    }
-                    builder = builder.tls_config(cfg).map_err(|e| e.to_string())?;
-                }
-                builder.connect().await.map_err(|e| error_chain(&e))
-            })
-            .map_err(ConnectError::Transport)?;
+        let channel = connect_channel(&runtime, endpoint, &config)?;
+        let max_decode = config.max_decoding_message_size;
+        let unary_timeout = config.unary_timeout;
         Ok(Self {
             runtime,
-            client: SequencerConnectServiceClient::new(channel.clone()),
-            authentication: SequencerAuthenticationServiceClient::new(channel.clone()),
-            service: SequencerServiceClient::new(channel.clone()),
-            api_info: canton_proto::com::digitalasset::canton::connection::v30::api_info_service_client::ApiInfoServiceClient::new(channel),
+            endpoint: endpoint.to_string(),
+            transport_config: config,
+            client: SequencerConnectServiceClient::new(channel.clone())
+                .max_decoding_message_size(max_decode),
+            authentication: SequencerAuthenticationServiceClient::new(channel.clone())
+                .max_decoding_message_size(max_decode),
+            service: SequencerServiceClient::new(channel.clone())
+                .max_decoding_message_size(max_decode),
+            api_info: canton_proto::com::digitalasset::canton::connection::v30::api_info_service_client::ApiInfoServiceClient::new(channel)
+                .max_decoding_message_size(max_decode),
+            unary_timeout,
             reauth: None,
             refreshed: None,
+            reconnect_policy: None,
         })
+    }
+
+    /// Re-establishes the underlying TCP/TLS/HTTP2 channel using the stored endpoint and [`SequencerTransportConfig`],
+    /// replacing all four gRPC service stubs cleanly (`S-DEVNET-005`).
+    pub fn reconnect(&mut self) -> Result<(), ConnectError> {
+        let channel = connect_channel(&self.runtime, &self.endpoint, &self.transport_config)?;
+        self.install_channel(channel);
+        Ok(())
+    }
+
+    fn install_channel(&mut self, channel: Channel) {
+        let max_decode = self.transport_config.max_decoding_message_size;
+        self.client = SequencerConnectServiceClient::new(channel.clone())
+            .max_decoding_message_size(max_decode);
+        self.authentication = SequencerAuthenticationServiceClient::new(channel.clone())
+            .max_decoding_message_size(max_decode);
+        self.service =
+            SequencerServiceClient::new(channel.clone()).max_decoding_message_size(max_decode);
+        self.api_info = canton_proto::com::digitalasset::canton::connection::v30::api_info_service_client::ApiInfoServiceClient::new(channel)
+            .max_decoding_message_size(max_decode);
+    }
+
+    /// Reconnects while observing cooperative `cancel` and an optional `deadline` (`RT-051`).
+    fn reconnect_cancellable(
+        &mut self,
+        cancel: Option<&Arc<AtomicBool>>,
+        deadline: Option<Instant>,
+    ) -> CancelWait<Result<(), ConnectError>> {
+        match connect_channel_cancellable(
+            &self.runtime,
+            &self.endpoint,
+            &self.transport_config,
+            cancel,
+            deadline,
+        ) {
+            CancelWait::Completed(Ok(channel)) => {
+                self.install_channel(channel);
+                CancelWait::Completed(Ok(()))
+            }
+            CancelWait::Completed(Err(err)) => CancelWait::Completed(Err(err)),
+            CancelWait::Cancelled => CancelWait::Cancelled,
+            CancelWait::DeadlineExpired => CancelWait::DeadlineExpired,
+        }
+    }
+
+    /// Configures the automatic reconnect/backoff policy used by [`SequencerConnect::subscribe`] (`S-DEVNET-005`).
+    pub fn set_reconnect_policy(&mut self, policy: ReconnectPolicy) {
+        self.reconnect_policy = Some(policy);
+    }
+
+    /// Returns the configured automatic reconnect policy, if any.
+    pub fn reconnect_policy(&self) -> Option<&ReconnectPolicy> {
+        self.reconnect_policy.as_ref()
+    }
+
+    fn unary_request<T>(&self, message: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request.set_timeout(self.unary_timeout);
+        request
+    }
+
+    fn unary_with_auth<T>(
+        &self,
+        message: T,
+        member: &str,
+        synchronizer_id: &str,
+        token: Option<&Token>,
+    ) -> Result<tonic::Request<T>, ConnectError> {
+        let mut request = Self::with_auth(message, member, synchronizer_id, token)?;
+        request.set_timeout(self.unary_timeout);
+        Ok(request)
     }
 
     /// Second step: answers the challenge with a signature (see [`AuthKey::sign_challenge`]) and gets the member's token.
@@ -288,14 +1073,16 @@ impl SequencerConnect {
         nonce: &[u8],
         signature: Signature,
     ) -> Result<Token, ConnectError> {
-        let r = self
-            .runtime
-            .block_on(self.authentication.authenticate(AuthenticateRequest {
-                member: member.to_string(),
-                signature: Some(signature),
-                nonce: nonce.to_vec(),
-            }))?
-            .into_inner();
+        let request = self.unary_request(AuthenticateRequest {
+            member: member.to_string(),
+            signature: Some(signature),
+            nonce: nonce.to_vec(),
+        });
+        let r = run_unary(
+            &self.runtime,
+            self.unary_timeout,
+            self.authentication.authenticate(request),
+        )?;
         Ok(Token {
             token: r.token,
             expires_at_seconds: r.expires_at.map_or(0, |t| t.seconds),
@@ -305,14 +1092,16 @@ impl SequencerConnect {
     /// First step of authenticating as `member` (`PAR::name::fingerprint`, ...): the sequencer's nonce and the fingerprints of the
     /// keys it will accept a signature from. The second step (`Authenticate`, signing the nonce) is not done here.
     pub fn challenge(&mut self, member: &str, versions: &[i32]) -> Result<Challenge, ConnectError> {
-        let r = self
-            .runtime
-            .block_on(self.authentication.challenge(ChallengeRequest {
-                member: member.to_string(),
-                member_protocol_versions: versions.to_vec(),
-                client_version: concat!("canton-rs-", env!("CARGO_PKG_VERSION")).into(),
-            }))?
-            .into_inner();
+        let request = self.unary_request(ChallengeRequest {
+            member: member.to_string(),
+            member_protocol_versions: versions.to_vec(),
+            client_version: concat!("canton-rs-", env!("CARGO_PKG_VERSION")).into(),
+        });
+        let r = run_unary(
+            &self.runtime,
+            self.unary_timeout,
+            self.authentication.challenge(request),
+        )?;
         Ok(Challenge {
             nonce: r.nonce,
             fingerprints: r.fingerprints,
@@ -325,15 +1114,16 @@ impl SequencerConnect {
         versions: &[i32],
         minimum: Option<i32>,
     ) -> Result<Handshake, ConnectError> {
-        let request = HandshakeRequest {
+        let request = self.unary_request(HandshakeRequest {
             client_protocol_versions: versions.to_vec(),
             minimum_protocol_version: minimum,
             client_version: concat!("canton-rs-", env!("CARGO_PKG_VERSION")).into(),
-        };
-        let response = self
-            .runtime
-            .block_on(self.client.handshake(request))?
-            .into_inner();
+        });
+        let response = run_unary(
+            &self.runtime,
+            self.unary_timeout,
+            self.client.handshake(request),
+        )?;
         Ok(Handshake {
             server_protocol_version: response.server_protocol_version,
             success: response.value.is_some(),
@@ -343,18 +1133,22 @@ impl SequencerConnect {
     /// The name the endpoint gives itself (`ApiInfoService.GetApiInfo`): a participant calls it first, to learn which API it reached.
     pub fn api_name(&mut self) -> Result<String, ConnectError> {
         use canton_proto::com::digitalasset::canton::connection::v30::GetApiInfoRequest;
-        Ok(self
-            .runtime
-            .block_on(self.api_info.get_api_info(GetApiInfoRequest {}))?
-            .into_inner()
-            .name)
+        let request = self.unary_request(GetApiInfoRequest {});
+        Ok(run_unary(
+            &self.runtime,
+            self.unary_timeout,
+            self.api_info.get_api_info(request),
+        )?
+        .name)
     }
 
     pub fn synchronizer_id(&mut self) -> Result<SynchronizerId, ConnectError> {
-        let r = self
-            .runtime
-            .block_on(self.client.get_synchronizer_id(GetSynchronizerIdRequest {}))?
-            .into_inner();
+        let request = self.unary_request(GetSynchronizerIdRequest {});
+        let r = run_unary(
+            &self.runtime,
+            self.unary_timeout,
+            self.client.get_synchronizer_id(request),
+        )?;
         Ok(SynchronizerId {
             physical_synchronizer_id: r.physical_synchronizer_id,
             sequencer_uid: r.sequencer_uid,
@@ -364,13 +1158,12 @@ impl SequencerConnect {
     /// The static synchronizer parameters, as the `Debug` text of the version the server chose (`v31` or `v32` of the
     /// message) together with which one it is.
     pub fn synchronizer_parameters(&mut self) -> Result<(String, String), ConnectError> {
-        let r = self
-            .runtime
-            .block_on(
-                self.client
-                    .get_synchronizer_parameters(GetSynchronizerParametersRequest {}),
-            )?
-            .into_inner();
+        let request = self.unary_request(GetSynchronizerParametersRequest {});
+        let r = run_unary(
+            &self.runtime,
+            self.unary_timeout,
+            self.client.get_synchronizer_parameters(request),
+        )?;
         match r.parameters {
             Some(Parameters::V31(p)) => Ok(("v31".into(), format!("{p:?}"))),
             Some(Parameters::V32(p)) => Ok(("v32".into(), format!("{p:?}"))),
@@ -383,13 +1176,12 @@ impl SequencerConnect {
     /// The schemes the synchronizer's static parameters require of a member (see [`crate::crypto_handshake`]).
     pub fn required_schemes(&mut self) -> Result<crate::crypto_handshake::Required, ConnectError> {
         use crate::crypto_handshake::required_schemes_of;
-        let r = self
-            .runtime
-            .block_on(
-                self.client
-                    .get_synchronizer_parameters(GetSynchronizerParametersRequest {}),
-            )?
-            .into_inner();
+        let request = self.unary_request(GetSynchronizerParametersRequest {});
+        let r = run_unary(
+            &self.runtime,
+            self.unary_timeout,
+            self.client.get_synchronizer_parameters(request),
+        )?;
         match r.parameters {
             Some(Parameters::V31(p)) => Ok(required_schemes_of!(&p)),
             Some(Parameters::V32(p)) => {
@@ -444,7 +1236,7 @@ impl SequencerConnect {
         >,
     ) -> Result<(), ConnectError> {
         // like `VerifyActive`, the call reads the member from the headers (no token: the member is not known yet)
-        let request = Self::with_auth(
+        let request = self.unary_with_auth(
             RegisterOnboardingTopologyTransactionsRequest {
                 topology_transactions: transactions,
             },
@@ -452,7 +1244,9 @@ impl SequencerConnect {
             synchronizer_id,
             None,
         )?;
-        self.runtime.block_on(
+        run_unary(
+            &self.runtime,
+            self.unary_timeout,
             self.client
                 .register_onboarding_topology_transactions(request),
         )?;
@@ -470,7 +1264,7 @@ impl SequencerConnect {
         token: &Token,
     ) -> Result<Vec<u8>, ConnectError> {
         use canton_proto::com::digitalasset::canton::sequencer::api::v30::DownloadTopologyStateForInitHashRequest;
-        let request = Self::with_auth(
+        let request = self.unary_with_auth(
             DownloadTopologyStateForInitHashRequest {
                 member: member.to_string(),
             },
@@ -478,11 +1272,12 @@ impl SequencerConnect {
             synchronizer_id,
             Some(token),
         )?;
-        Ok(self
-            .runtime
-            .block_on(self.service.download_topology_state_for_init_hash(request))?
-            .into_inner()
-            .topology_state_hash)
+        Ok(run_unary(
+            &self.runtime,
+            self.unary_timeout,
+            self.service.download_topology_state_for_init_hash(request),
+        )?
+        .topology_state_hash)
     }
 
     fn download_topology_state_once(
@@ -531,7 +1326,7 @@ impl SequencerConnect {
         token: &Token,
         signed_submission_request: Vec<u8>,
     ) -> Result<(), ConnectError> {
-        let request = Self::with_auth(
+        let request = self.unary_with_auth(
             SendAsyncRequest {
                 signed_submission_request,
             },
@@ -539,7 +1334,11 @@ impl SequencerConnect {
             synchronizer_id,
             Some(token),
         )?;
-        self.runtime.block_on(self.service.send_async(request))?;
+        run_unary(
+            &self.runtime,
+            self.unary_timeout,
+            self.service.send_async(request),
+        )?;
         Ok(())
     }
 
@@ -553,7 +1352,7 @@ impl SequencerConnect {
         signed_acknowledge_request: Vec<u8>,
     ) -> Result<(), ConnectError> {
         use canton_proto::com::digitalasset::canton::sequencer::api::v30::AcknowledgeSignedRequest;
-        let request = Self::with_auth(
+        let request = self.unary_with_auth(
             AcknowledgeSignedRequest {
                 signed_acknowledge_request,
             },
@@ -561,8 +1360,11 @@ impl SequencerConnect {
             synchronizer_id,
             Some(token),
         )?;
-        self.runtime
-            .block_on(self.service.acknowledge_signed(request))?;
+        run_unary(
+            &self.runtime,
+            self.unary_timeout,
+            self.service.acknowledge_signed(request),
+        )?;
         Ok(())
     }
 
@@ -590,8 +1392,8 @@ impl SequencerConnect {
             .block_on(async {
                 let deadline = tokio::time::Instant::now() + wait;
                 // [CANTON-NOTE: WHY] The wait bounds the opening of the stream too, not only the reading of it. The official sequencer sends
-                // the response headers with its first event, so while it has none the call does not return until the channel's own deadline
-                // (30 s); a node that read in 2 ms slices held its lock that long, and the first submission after an idle time waited for it
+                // the response headers with its first event, so while it has none the call does not return until the caller's deadline;
+                // a node that read in 2 ms slices held its lock that long, and the first submission after an idle time waited for it
                 // (measured on a Rust participant on the official 3.7.2 synchronizer: a create took 40 s, EQUAL-CONDITIONS step C3).
                 let mut stream = match tokio::time::timeout_at(
                     deadline,
@@ -628,7 +1430,7 @@ impl SequencerConnect {
         timestamp: i64,
     ) -> Result<TrafficFigures, ConnectError> {
         use canton_proto::com::digitalasset::canton::sequencer::api::v30::GetTrafficStateForMemberRequest;
-        let request = Self::with_auth(
+        let request = self.unary_with_auth(
             GetTrafficStateForMemberRequest {
                 member: of.to_string(),
                 timestamp,
@@ -637,10 +1439,11 @@ impl SequencerConnect {
             synchronizer_id,
             Some(token),
         )?;
-        let r = self
-            .runtime
-            .block_on(self.service.get_traffic_state_for_member(request))?
-            .into_inner();
+        let r = run_unary(
+            &self.runtime,
+            self.unary_timeout,
+            self.service.get_traffic_state_for_member(request),
+        )?;
         let t = r
             .traffic_state
             .ok_or_else(|| ConnectError::Unexpected("no traffic state".into()))?;
@@ -660,11 +1463,12 @@ impl SequencerConnect {
         synchronizer_id: &str,
         token: Option<&Token>,
     ) -> Result<Option<i64>, ConnectError> {
-        let request = Self::with_auth(GetTimeRequest {}, member, synchronizer_id, token)?;
-        let r = self
-            .runtime
-            .block_on(self.service.get_time(request))?
-            .into_inner();
+        let request = self.unary_with_auth(GetTimeRequest {}, member, synchronizer_id, token)?;
+        let r = run_unary(
+            &self.runtime,
+            self.unary_timeout,
+            self.service.get_time(request),
+        )?;
         Ok(r.sequencing_timestamp)
     }
 
@@ -676,35 +1480,23 @@ impl SequencerConnect {
         synchronizer_id: &str,
         token: Option<&Token>,
     ) -> Result<bool, ConnectError> {
-        use tonic::metadata::{AsciiMetadataValue, BinaryMetadataKey, BinaryMetadataValue};
-        let mut request = tonic::Request::new(VerifyActiveRequest {});
-        let ascii = |v: &str| {
-            AsciiMetadataValue::try_from(v)
-                .map_err(|e| ConnectError::Unexpected(format!("header value: {e}")))
-        };
-        request
-            .metadata_mut()
-            .insert("synchronizerid", ascii(synchronizer_id)?);
-        request.metadata_mut().insert("memberid", ascii(member)?);
-        if let Some(token) = token {
-            request.metadata_mut().insert_bin(
-                BinaryMetadataKey::from_bytes(b"authtoken-bin")
-                    .map_err(|e| ConnectError::Unexpected(format!("header key: {e}")))?,
-                BinaryMetadataValue::from_bytes(&token.token),
-            );
-        }
-        let r = self
-            .runtime
-            .block_on(self.client.verify_active(request))?
-            .into_inner();
+        let request =
+            self.unary_with_auth(VerifyActiveRequest {}, member, synchronizer_id, token)?;
+        let r = run_unary(
+            &self.runtime,
+            self.unary_timeout,
+            self.client.verify_active(request),
+        )?;
         Self::active_of(r)
     }
 
     pub fn is_active(&mut self) -> Result<bool, ConnectError> {
-        let r = self
-            .runtime
-            .block_on(self.client.verify_active(VerifyActiveRequest {}))?
-            .into_inner();
+        let request = self.unary_request(VerifyActiveRequest {});
+        let r = run_unary(
+            &self.runtime,
+            self.unary_timeout,
+            self.client.verify_active(request),
+        )?;
         Self::active_of(r)
     }
 
@@ -726,38 +1518,131 @@ impl SequencerConnect {
     /// tokens): `sign` signs the sequencer's challenge hash with the member's authentication key. A call the sequencer answers as
     /// unauthenticated then gets a new challenge, a new token and one more try; the new token replaces the one the caller holds.
     ///
-    /// [CANTON-NOTE: SEMANTICS] Only an **unauthenticated** answer is retried: a transport error (the sequencer is down) is the caller's to
-    /// retry, as before, and the next call after it comes back finds the old token refused and authenticates again.
+    /// Advertises [`SUPPORTED_SEQUENCER_PROTOCOL_VERSIONS`] (`&[36, 37]`) during re-authentication.
     pub fn set_reauth(
         &mut self,
         member: &str,
         synchronizer_id: &str,
         sign: Box<dyn Fn(&[u8]) -> Signature + Send + Sync>,
     ) {
+        self.set_reauth_with_versions(
+            member,
+            synchronizer_id,
+            SUPPORTED_SEQUENCER_PROTOCOL_VERSIONS.to_vec(),
+            sign,
+        );
+    }
+
+    /// Like [`SequencerConnect::set_reauth`], with an explicit list of sequencer protocol versions to advertise in `Challenge`.
+    pub fn set_reauth_with_versions(
+        &mut self,
+        member: &str,
+        synchronizer_id: &str,
+        protocol_versions: Vec<i32>,
+        sign: Box<dyn Fn(&[u8]) -> Signature + Send + Sync>,
+    ) {
+        let versions = if protocol_versions.is_empty() {
+            SUPPORTED_SEQUENCER_PROTOCOL_VERSIONS.to_vec()
+        } else {
+            protocol_versions
+        };
         self.reauth = Some(Reauth {
             member: member.to_string(),
             synchronizer: synchronizer_id.to_string(),
+            protocol_versions: versions,
             sign,
         });
     }
 
     /// Authenticates again as the member `set_reauth` was told about, and keeps the token as the one to use.
     fn refresh(&mut self) -> Result<Token, ConnectError> {
-        let (member, synchronizer) = match &self.reauth {
-            Some(r) => (r.member.clone(), r.synchronizer.clone()),
+        match self.refresh_cancellable(None, None) {
+            CancelWait::Completed(res) => res,
+            CancelWait::Cancelled | CancelWait::DeadlineExpired => Err(ConnectError::Transport(
+                "re-authentication cancelled unexpectedly".into(),
+            )),
+        }
+    }
+
+    /// Re-authenticates while bounding both `Challenge` and `Authenticate` RPCs against
+    /// cooperative `cancel` and remaining `deadline` (`RT-051`).
+    fn refresh_cancellable(
+        &mut self,
+        cancel: Option<&Arc<AtomicBool>>,
+        deadline: Option<Instant>,
+    ) -> CancelWait<Result<Token, ConnectError>> {
+        let (member, synchronizer, protocol_versions) = match &self.reauth {
+            Some(r) => (
+                r.member.clone(),
+                r.synchronizer.clone(),
+                r.protocol_versions.clone(),
+            ),
             None => {
-                return Err(ConnectError::Unexpected(
+                return CancelWait::Completed(Err(ConnectError::Unexpected(
                     "no way to authenticate again".into(),
-                ))
+                )))
             }
         };
-        let challenge = self.challenge(&member, &[37])?;
-        let hash = AuthKey::challenge_hash(&challenge.nonce, &synchronizer)
-            .map_err(|e| ConnectError::Unexpected(format!("the challenge hash: {e:?}")))?;
-        let signature = (self.reauth.as_ref().expect("checked above").sign)(&hash);
-        let token = self.authenticate_for_reuse(&member, &challenge.nonce, signature)?;
-        self.refreshed = Some(token.clone());
-        Ok(token)
+        let challenge_req = self.unary_request(ChallengeRequest {
+            member: member.clone(),
+            member_protocol_versions: protocol_versions,
+            client_version: concat!("canton-rs-", env!("CARGO_PKG_VERSION")).into(),
+        });
+        let challenge = match run_unary_cancellable(
+            &self.runtime,
+            self.unary_timeout,
+            cancel,
+            deadline,
+            self.authentication.challenge(challenge_req),
+        ) {
+            CancelWait::Completed(Ok(r)) => Challenge {
+                nonce: r.nonce,
+                fingerprints: r.fingerprints,
+            },
+            CancelWait::Completed(Err(err)) => return CancelWait::Completed(Err(err)),
+            CancelWait::Cancelled => return CancelWait::Cancelled,
+            CancelWait::DeadlineExpired => return CancelWait::DeadlineExpired,
+        };
+        let hash = match AuthKey::challenge_hash(&challenge.nonce, &synchronizer) {
+            Ok(h) => h,
+            Err(e) => {
+                return CancelWait::Completed(Err(ConnectError::Unexpected(format!(
+                    "the challenge hash: {e:?}"
+                ))))
+            }
+        };
+        let signature = match &self.reauth {
+            Some(r) => (r.sign)(&hash),
+            None => {
+                return CancelWait::Completed(Err(ConnectError::Unexpected(
+                    "no way to authenticate again".into(),
+                )))
+            }
+        };
+        let auth_req = self.unary_request(AuthenticateRequest {
+            member,
+            signature: Some(signature),
+            nonce: challenge.nonce,
+        });
+        match run_unary_cancellable(
+            &self.runtime,
+            self.unary_timeout,
+            cancel,
+            deadline,
+            self.authentication.authenticate(auth_req),
+        ) {
+            CancelWait::Completed(Ok(r)) => {
+                let token = Token {
+                    token: r.token,
+                    expires_at_seconds: r.expires_at.map_or(0, |t| t.seconds),
+                };
+                self.refreshed = Some(token.clone());
+                CancelWait::Completed(Ok(token))
+            }
+            CancelWait::Completed(Err(err)) => CancelWait::Completed(Err(err)),
+            CancelWait::Cancelled => CancelWait::Cancelled,
+            CancelWait::DeadlineExpired => CancelWait::DeadlineExpired,
+        }
     }
 
     /// Runs `call` with the token that is good now (the one this client got for itself, else the caller's), and once more with a new one when the
@@ -846,6 +1731,333 @@ impl SequencerConnect {
         })
     }
 
+    /// Subscribes to `SequencerService.Subscribe` with automatic transport reconnection, re-authentication,
+    /// and lossless cursor resumption (`S-DEVNET-005`).
+    ///
+    /// [CANTON-NOTE: SEMANTICS] Each yielded `signed_sequenced_event` whose timestamp can be peeked
+    /// advances `next_cursor = Some(ts.saturating_add(1))` and deduplicates any replayed event with
+    /// `ts <= last_yielded_ts`. On a mid-stream transport drop (`h2 protocol error`, `Unavailable`,
+    /// `Unknown` stream error) or `Unauthenticated` token expiry, the client backs off exponentially
+    /// (bounded by `policy.max_retries` and cooperative `cancel`), rebuilds the HTTP/2+TLS channel with
+    /// its stored [`SequencerTransportConfig`], re-runs `Challenge` + `Authenticate` when re-auth is
+    /// configured, and resumes `Subscribe` from `next_cursor`.
+    pub fn subscribe_resilient(
+        &mut self,
+        req: ResilientSubscribeRequest<'_>,
+        mut on_event: impl FnMut(Vec<u8>) -> bool,
+    ) -> Result<ResilientSubscribeOutcome, ConnectError> {
+        req.policy.validate()?;
+
+        enum StreamStep {
+            Done,
+            DeadlineExpired,
+            Cancelled,
+            Error(ConnectError),
+        }
+
+        let deadline = req.wait.map(|w| Instant::now() + w);
+        let cancel_flag = req.cancel.as_ref().map(Arc::clone);
+        let is_cancelled = || {
+            cancel_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        };
+
+        let mut next_cursor = req.after_micros;
+        let mut last_yielded_ts: Option<i64> = None;
+        let mut events_delivered: usize = 0;
+        let mut reconnects: usize = 0;
+        let mut consecutive_failures: usize = 0;
+        let mut current_token = self.refreshed.clone().unwrap_or_else(|| req.token.clone());
+
+        loop {
+            if is_cancelled() {
+                return Ok(ResilientSubscribeOutcome {
+                    events_delivered,
+                    reconnects,
+                    next_cursor,
+                    cancelled: true,
+                });
+            }
+            if req.max_events.is_some_and(|max| events_delivered >= max) {
+                return Ok(ResilientSubscribeOutcome {
+                    events_delivered,
+                    reconnects,
+                    next_cursor,
+                    cancelled: false,
+                });
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(ResilientSubscribeOutcome {
+                    events_delivered,
+                    reconnects,
+                    next_cursor,
+                    cancelled: false,
+                });
+            }
+
+            let request = Self::with_auth(
+                SubscriptionRequest {
+                    member: req.member.to_string(),
+                    timestamp: next_cursor,
+                },
+                req.member,
+                req.synchronizer_id,
+                Some(&current_token),
+            )?;
+
+            let step = {
+                let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+                let cancel_inner = cancel_flag.as_ref().map(Arc::clone);
+                let max_events = req.max_events;
+                let service = &mut self.service;
+                self.runtime.block_on(async {
+                    let tokio_deadline = remaining.map(|r| tokio::time::Instant::now() + r);
+                    let open_fut = service.subscribe(request);
+                    tokio::pin!(open_fut);
+
+                    let mut stream = loop {
+                        if cancel_inner
+                            .as_ref()
+                            .is_some_and(|f| f.load(Ordering::Acquire))
+                        {
+                            return StreamStep::Cancelled;
+                        }
+                        let tick = match (tokio_deadline, cancel_inner.is_some()) {
+                            (Some(dl), true) => Some(
+                                dl.min(tokio::time::Instant::now() + Duration::from_millis(25)),
+                            ),
+                            (Some(dl), false) => Some(dl),
+                            (None, true) => {
+                                Some(tokio::time::Instant::now() + Duration::from_millis(25))
+                            }
+                            (None, false) => None,
+                        };
+                        match tick {
+                            Some(t) => match tokio::time::timeout_at(t, &mut open_fut).await {
+                                Ok(Ok(resp)) => break resp.into_inner(),
+                                Ok(Err(status)) => {
+                                    return StreamStep::Error(ConnectError::from(status));
+                                }
+                                Err(_) => {
+                                    if tokio_deadline
+                                        .is_some_and(|dl| tokio::time::Instant::now() >= dl)
+                                    {
+                                        return StreamStep::DeadlineExpired;
+                                    }
+                                }
+                            },
+                            None => match (&mut open_fut).await {
+                                Ok(resp) => break resp.into_inner(),
+                                Err(status) => {
+                                    return StreamStep::Error(ConnectError::from(status));
+                                }
+                            },
+                        }
+                    };
+
+                    loop {
+                        if cancel_inner
+                            .as_ref()
+                            .is_some_and(|f| f.load(Ordering::Acquire))
+                        {
+                            return StreamStep::Cancelled;
+                        }
+                        if max_events.is_some_and(|max| events_delivered >= max) {
+                            return StreamStep::Done;
+                        }
+                        if tokio_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+                            return StreamStep::DeadlineExpired;
+                        }
+                        let next_fut = stream.message();
+                        tokio::pin!(next_fut);
+                        let msg_res = loop {
+                            if cancel_inner
+                                .as_ref()
+                                .is_some_and(|f| f.load(Ordering::Acquire))
+                            {
+                                return StreamStep::Cancelled;
+                            }
+                            let tick = match (tokio_deadline, cancel_inner.is_some()) {
+                                (Some(dl), true) => Some(
+                                    dl.min(tokio::time::Instant::now() + Duration::from_millis(25)),
+                                ),
+                                (Some(dl), false) => Some(dl),
+                                (None, true) => {
+                                    Some(tokio::time::Instant::now() + Duration::from_millis(25))
+                                }
+                                (None, false) => None,
+                            };
+                            match tick {
+                                Some(t) => match tokio::time::timeout_at(t, &mut next_fut).await {
+                                    Ok(res) => break res,
+                                    Err(_) => {
+                                        if tokio_deadline
+                                            .is_some_and(|dl| tokio::time::Instant::now() >= dl)
+                                        {
+                                            return StreamStep::DeadlineExpired;
+                                        }
+                                    }
+                                },
+                                None => break (&mut next_fut).await,
+                            }
+                        };
+                        match msg_res {
+                            Ok(Some(m)) => {
+                                let raw = m.signed_sequenced_event;
+                                let ts = crate::sequencing_wire::peek_delivered_timestamp(&raw);
+                                if let (Some(ts), Some(prev_ts)) = (ts, last_yielded_ts) {
+                                    if ts <= prev_ts {
+                                        continue;
+                                    }
+                                }
+                                if let Some(ts) = ts {
+                                    last_yielded_ts = Some(ts);
+                                    next_cursor = Some(ts.saturating_add(1));
+                                }
+                                consecutive_failures = 0;
+                                events_delivered += 1;
+                                let keep_going = on_event(raw);
+                                if !keep_going
+                                    || max_events.is_some_and(|max| events_delivered >= max)
+                                {
+                                    return StreamStep::Done;
+                                }
+                            }
+                            Ok(None) => return StreamStep::Done,
+                            Err(status) => return StreamStep::Error(ConnectError::from(status)),
+                        }
+                    }
+                })
+            };
+
+            match step {
+                StreamStep::Done | StreamStep::DeadlineExpired => {
+                    return Ok(ResilientSubscribeOutcome {
+                        events_delivered,
+                        reconnects,
+                        next_cursor,
+                        cancelled: false,
+                    });
+                }
+                StreamStep::Cancelled => {
+                    return Ok(ResilientSubscribeOutcome {
+                        events_delivered,
+                        reconnects,
+                        next_cursor,
+                        cancelled: true,
+                    });
+                }
+                StreamStep::Error(mut err) => loop {
+                    let recoverable = if err.is_unauthenticated() {
+                        self.reauth.is_some()
+                    } else {
+                        err.is_reconnectable()
+                    };
+                    if !recoverable || consecutive_failures >= req.policy.max_retries {
+                        return Err(err);
+                    }
+                    let delay = req.policy.backoff_for_attempt(consecutive_failures);
+                    consecutive_failures += 1;
+                    let sleep_until = Instant::now() + delay;
+                    while Instant::now() < sleep_until {
+                        if is_cancelled() {
+                            return Ok(ResilientSubscribeOutcome {
+                                events_delivered,
+                                reconnects,
+                                next_cursor,
+                                cancelled: true,
+                            });
+                        }
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            if events_delivered > 0 {
+                                return Ok(ResilientSubscribeOutcome {
+                                    events_delivered,
+                                    reconnects,
+                                    next_cursor,
+                                    cancelled: false,
+                                });
+                            }
+                            return Err(err);
+                        }
+                        let mut step_sleep = sleep_until
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(25));
+                        if let Some(d) = deadline {
+                            step_sleep =
+                                step_sleep.min(d.saturating_duration_since(Instant::now()));
+                        }
+                        if !step_sleep.is_zero() {
+                            std::thread::sleep(step_sleep);
+                        }
+                    }
+
+                    if !err.is_unauthenticated() {
+                        match self.reconnect_cancellable(cancel_flag.as_ref(), deadline) {
+                            CancelWait::Completed(Ok(())) => {}
+                            CancelWait::Completed(Err(reconnect_err)) => {
+                                err = reconnect_err;
+                                continue;
+                            }
+                            CancelWait::Cancelled => {
+                                return Ok(ResilientSubscribeOutcome {
+                                    events_delivered,
+                                    reconnects,
+                                    next_cursor,
+                                    cancelled: true,
+                                });
+                            }
+                            CancelWait::DeadlineExpired => {
+                                if events_delivered > 0 {
+                                    return Ok(ResilientSubscribeOutcome {
+                                        events_delivered,
+                                        reconnects,
+                                        next_cursor,
+                                        cancelled: false,
+                                    });
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                    if self.reauth.is_some() {
+                        match self.refresh_cancellable(cancel_flag.as_ref(), deadline) {
+                            CancelWait::Completed(Ok(fresh)) => current_token = fresh,
+                            CancelWait::Completed(Err(auth_err)) => {
+                                if auth_err.is_reconnectable() {
+                                    err = auth_err;
+                                    continue;
+                                }
+                                return Err(auth_err);
+                            }
+                            CancelWait::Cancelled => {
+                                return Ok(ResilientSubscribeOutcome {
+                                    events_delivered,
+                                    reconnects,
+                                    next_cursor,
+                                    cancelled: true,
+                                });
+                            }
+                            CancelWait::DeadlineExpired => {
+                                if events_delivered > 0 {
+                                    return Ok(ResilientSubscribeOutcome {
+                                        events_delivered,
+                                        reconnects,
+                                        next_cursor,
+                                        cancelled: false,
+                                    });
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                    reconnects += 1;
+                    break;
+                },
+            }
+        }
+    }
+
     pub fn subscribe(
         &mut self,
         member: &str,
@@ -855,6 +2067,26 @@ impl SequencerConnect {
         count: usize,
         wait: Duration,
     ) -> Result<Vec<Vec<u8>>, ConnectError> {
+        if let Some(policy) = self.reconnect_policy.clone() {
+            let mut out = Vec::with_capacity(count.min(64));
+            let _ = self.subscribe_resilient(
+                ResilientSubscribeRequest {
+                    member,
+                    synchronizer_id,
+                    token,
+                    after_micros,
+                    max_events: Some(count),
+                    wait: Some(wait),
+                    policy,
+                    cancel: None,
+                },
+                |ev| {
+                    out.push(ev);
+                    out.len() < count
+                },
+            )?;
+            return Ok(out);
+        }
         self.authed(token, |c, t| {
             c.subscribe_once(member, synchronizer_id, t, after_micros, count, wait)
         })
@@ -961,5 +2193,270 @@ mod tests {
             "the wait of 300 ms took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn transport_config_defaults_are_devnet_ready() {
+        let cfg = SequencerTransportConfig::default();
+        assert_eq!(cfg.connect_timeout, DEFAULT_CONNECT_TIMEOUT);
+        assert_eq!(cfg.unary_timeout, DEFAULT_UNARY_TIMEOUT);
+        assert_eq!(
+            cfg.http2_keep_alive_interval,
+            Some(DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL)
+        );
+        assert_eq!(
+            cfg.http2_keep_alive_timeout,
+            DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT
+        );
+        assert!(cfg.keep_alive_while_idle);
+        assert_eq!(
+            cfg.max_decoding_message_size,
+            DEFAULT_MAX_DECODING_MESSAGE_SIZE
+        );
+        assert_eq!(cfg.tls, SequencerTlsConfig::Auto);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn transport_config_rejects_zero_timeouts_and_limits() {
+        let cases: [(&str, SequencerTransportConfig); 8] = [
+            (
+                "zero connect_timeout",
+                SequencerTransportConfig {
+                    connect_timeout: Duration::ZERO,
+                    ..SequencerTransportConfig::default()
+                },
+            ),
+            (
+                "zero unary_timeout",
+                SequencerTransportConfig {
+                    unary_timeout: Duration::ZERO,
+                    ..SequencerTransportConfig::default()
+                },
+            ),
+            (
+                "zero max_decoding_message_size",
+                SequencerTransportConfig {
+                    max_decoding_message_size: 0,
+                    ..SequencerTransportConfig::default()
+                },
+            ),
+            (
+                "zero http2_keep_alive_interval",
+                SequencerTransportConfig {
+                    http2_keep_alive_interval: Some(Duration::ZERO),
+                    ..SequencerTransportConfig::default()
+                },
+            ),
+            (
+                "zero http2_keep_alive_timeout when enabled",
+                SequencerTransportConfig {
+                    http2_keep_alive_interval: Some(Duration::from_secs(10)),
+                    http2_keep_alive_timeout: Duration::ZERO,
+                    ..SequencerTransportConfig::default()
+                },
+            ),
+            (
+                "empty custom CA PEM",
+                SequencerTransportConfig {
+                    tls: SequencerTlsConfig::CustomCa {
+                        ca_pem: "   ".into(),
+                        domain: "localhost".into(),
+                        client_identity: None,
+                    },
+                    ..SequencerTransportConfig::default()
+                },
+            ),
+            (
+                "empty custom CA domain",
+                SequencerTransportConfig {
+                    tls: SequencerTlsConfig::CustomCa {
+                        ca_pem: "-----BEGIN CERTIFICATE-----".into(),
+                        domain: "".into(),
+                        client_identity: None,
+                    },
+                    ..SequencerTransportConfig::default()
+                },
+            ),
+            (
+                "empty public roots domain override",
+                SequencerTransportConfig {
+                    tls: SequencerTlsConfig::PublicRoots {
+                        domain: Some(" ".into()),
+                    },
+                    ..SequencerTransportConfig::default()
+                },
+            ),
+        ];
+        for (label, cfg) in cases {
+            assert!(cfg.validate().is_err(), "{label} must fail validation");
+            assert!(
+                SequencerConnect::connect_with_config("https://localhost:443", cfg).is_err(),
+                "{label} must fail connect_with_config"
+            );
+        }
+        // Keepalive disabled allows zero keepalive timeout because keepalive is off.
+        let disabled_ka = SequencerTransportConfig {
+            http2_keep_alive_interval: None,
+            http2_keep_alive_timeout: Duration::ZERO,
+            ..SequencerTransportConfig::default()
+        };
+        assert!(disabled_ka.validate().is_ok());
+    }
+
+    #[test]
+    fn endpoint_validation_enforces_scheme_host_and_tls_compatibility() {
+        assert!(!validate_endpoint("http://127.0.0.1:5000", &SequencerTlsConfig::Auto).unwrap());
+        assert!(
+            validate_endpoint("https://seq.devnet.example:443", &SequencerTlsConfig::Auto).unwrap()
+        );
+        assert!(validate_endpoint(
+            "https://seq.devnet.example:443",
+            &SequencerTlsConfig::PublicRoots { domain: None }
+        )
+        .unwrap());
+
+        for bad in [
+            "",
+            "not a uri",
+            "ftp://seq.example:443",
+            "seq.example:443",
+            "http://",
+            "https://",
+        ] {
+            assert!(
+                validate_endpoint(bad, &SequencerTlsConfig::Auto).is_err(),
+                "invalid endpoint '{bad}' must be rejected"
+            );
+        }
+
+        // PublicRoots and CustomCa reject plaintext http:// endpoints.
+        assert!(validate_endpoint(
+            "http://127.0.0.1:5000",
+            &SequencerTlsConfig::PublicRoots { domain: None }
+        )
+        .is_err());
+        assert!(validate_endpoint(
+            "http://127.0.0.1:5000",
+            &SequencerTlsConfig::CustomCa {
+                ca_pem: "pem".into(),
+                domain: "localhost".into(),
+                client_identity: None,
+            }
+        )
+        .is_err());
+        assert!(SequencerConnect::connect_tls_public("http://127.0.0.1:5000").is_err());
+    }
+
+    #[test]
+    fn public_roots_tls_config_builds_cleanly_for_https_endpoint() {
+        let cfg = build_client_tls_config(true, &SequencerTlsConfig::PublicRoots { domain: None })
+            .expect("public roots TLS config");
+        let ep = Channel::from_shared("https://sequencer.devnet.example:443".to_string())
+            .expect("valid uri")
+            .tls_config(cfg);
+        assert!(ep.is_ok(), "webpki-roots TLS connector must build cleanly");
+
+        let auto_https = build_client_tls_config(true, &SequencerTlsConfig::Auto)
+            .expect("auto https must enable TLS");
+        assert!(
+            Channel::from_shared("https://sequencer.devnet.example:443".to_string())
+                .expect("valid uri")
+                .tls_config(auto_https)
+                .is_ok()
+        );
+        assert!(build_client_tls_config(false, &SequencerTlsConfig::Auto).is_none());
+    }
+
+    #[test]
+    fn reconnect_policy_validation_and_exponential_backoff_bounds() {
+        assert_eq!(SUPPORTED_SEQUENCER_PROTOCOL_VERSIONS, &[36, 37]);
+
+        let default = ReconnectPolicy::default();
+        assert!(default.validate().is_ok());
+
+        // Zero retries is valid even with zero initial_backoff.
+        let disabled = ReconnectPolicy {
+            max_retries: 0,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            jitter_percent: 0,
+        };
+        assert!(disabled.validate().is_ok());
+
+        // Invalid configs fail validation upfront.
+        for bad in [
+            ReconnectPolicy {
+                max_retries: 3,
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::from_secs(1),
+                jitter_percent: 0,
+            },
+            ReconnectPolicy {
+                max_retries: 3,
+                initial_backoff: Duration::from_secs(5),
+                max_backoff: Duration::from_secs(1),
+                jitter_percent: 0,
+            },
+            ReconnectPolicy {
+                max_retries: 3,
+                initial_backoff: Duration::from_millis(50),
+                max_backoff: Duration::from_secs(1),
+                jitter_percent: 101,
+            },
+        ] {
+            assert!(bad.validate().is_err());
+        }
+
+        // Deterministic backoff (jitter_percent = 0) doubles and caps at max_backoff.
+        let det = ReconnectPolicy {
+            max_retries: 5,
+            initial_backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_millis(350),
+            jitter_percent: 0,
+        };
+        assert_eq!(det.backoff_for_attempt(0), Duration::from_millis(100));
+        assert_eq!(det.backoff_for_attempt(1), Duration::from_millis(200));
+        assert_eq!(det.backoff_for_attempt(2), Duration::from_millis(350));
+        assert_eq!(det.backoff_for_attempt(10), Duration::from_millis(350));
+
+        // Jittered backoff stays within [base, min(base * (1 + jitter%), max_backoff)].
+        let jittered = ReconnectPolicy {
+            max_retries: 5,
+            initial_backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_millis(250),
+            jitter_percent: 50,
+        };
+        for attempt in 0..6 {
+            let d = jittered.backoff_for_attempt(attempt);
+            assert!(d <= jittered.max_backoff);
+            assert!(d >= jittered.initial_backoff);
+        }
+    }
+
+    #[test]
+    fn connect_error_classifies_reconnectable_vs_terminal_errors() {
+        assert!(ConnectError::Transport("connection refused".into()).is_reconnectable());
+        assert!(ConnectError::from(tonic::Status::unavailable("server down")).is_reconnectable());
+        assert!(ConnectError::from(tonic::Status::unauthenticated("expired")).is_reconnectable());
+        assert!(ConnectError::from(tonic::Status::unknown("h2 protocol error")).is_reconnectable());
+        assert!(ConnectError::from(tonic::Status::internal(
+            "error reading a body from connection: broken pipe"
+        ))
+        .is_reconnectable());
+        assert!(ConnectError::from(tonic::Status::cancelled("shutdown")).is_reconnectable());
+
+        // Terminal protocol/validation errors must NOT trigger blind retries.
+        assert!(
+            !ConnectError::from(tonic::Status::invalid_argument("bad cursor")).is_reconnectable()
+        );
+        assert!(
+            !ConnectError::from(tonic::Status::permission_denied("forbidden")).is_reconnectable()
+        );
+        assert!(
+            !ConnectError::from(tonic::Status::out_of_range("message too large"))
+                .is_reconnectable()
+        );
+        assert!(!ConnectError::Unexpected("bad response".into()).is_reconnectable());
     }
 }

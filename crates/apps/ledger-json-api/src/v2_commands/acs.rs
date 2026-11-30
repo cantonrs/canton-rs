@@ -68,20 +68,50 @@ pub fn active_contracts(service: &ExecutionService, req: &HttpRequest) -> HttpRe
         );
     };
     let parties: Vec<String> = filters.keys().cloned().collect();
-    // [CANTON-NOTE: SEMANTICS] `activeAtOffset` below the pruned offset is refused; at or above it the ACS is the one as of
-    // that offset (S-STORE-007, measured: the pruned offset itself is still readable).
-    let at = body
-        .get("activeAtOffset")
-        .and_then(|o| o.as_u64().or_else(|| o.as_str()?.parse().ok()));
+    // [CANTON-NOTE: SEMANTICS] `activeAtOffset < 0` is rejected with `NEGATIVE_OFFSET`;
+    // `activeAtOffset == 0` is Genesis (empty ACS `[]`); `activeAtOffset` below the pruned offset
+    // is refused; at or above it the ACS is the one as of that offset (S-STORE-007).
+    let at = match crate::v2_updates::parse_non_negative_offset(&body, "activeAtOffset") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     if let Some(at) = at {
         let end = service.v2_state().ledger_end.load(Ordering::SeqCst);
         if at > end {
             return crate::v2_updates::offset_after_ledger_end_error(at, end, &parties, None);
         }
-        if let Err(resp) = crate::v2_prune::check_active_at_not_pruned(service, at, &parties) {
-            return resp;
+        if at > 0 {
+            if let Err(resp) = crate::v2_prune::check_active_at_not_pruned(service, at, &parties) {
+                return resp;
+            }
         }
     }
+    // [CANTON-NOTE: SEMANTICS] `streamContinuationToken` encodes the count of already-emitted
+    // entries (raw decimal in JSON mode, or base64-encoded decimal in gRPC/proto mode); on resume,
+    // skip that many entries so clients receive only the remaining contracts.
+    let resume_skip = match body
+        .get("streamContinuationToken")
+        .and_then(Json::as_str)
+        .filter(|t| !t.is_empty())
+    {
+        Some(tok) => match parse_continuation_token(tok) {
+            Some(n) => n,
+            None => {
+                return canton_error(
+                    Kind::Request,
+                    400,
+                    "INVALID_FIELD",
+                    format!(
+                        "The submitted command has a field with invalid value: Invalid field stream_continuation_token: invalid continuation token '{tok}'"
+                    ),
+                    8,
+                    3,
+                    json!([]),
+                );
+            }
+        },
+        None => 0,
+    };
     let limit = match crate::v2_updates::parse_stream_list_limit(req) {
         Ok(l) => l,
         Err(resp) => return resp,
@@ -89,9 +119,21 @@ pub fn active_contracts(service: &ExecutionService, req: &HttpRequest) -> HttpRe
     let _blob_guard = enter_want_blob_for(&body);
     let result = acs_entries_filtered(service, &filters, &parties, at);
     match result {
-        Ok(entries) => crate::v2_updates::finish_stream_list(service, limit, entries),
+        Ok(entries) => {
+            let resumed: Vec<Json> = entries.into_iter().skip(resume_skip).collect();
+            crate::v2_updates::finish_stream_list(service, limit, resumed)
+        }
         Err(resp) => resp,
     }
+}
+
+/// Parses an ACS `streamContinuationToken` (either plain decimal `"2"` or base64-encoded decimal `"Mg=="`).
+fn parse_continuation_token(tok: &str) -> Option<usize> {
+    if let Ok(n) = tok.parse::<usize>() {
+        return Some(n);
+    }
+    let decoded = crate::v2::unbase64(tok)?;
+    std::str::from_utf8(&decoded).ok()?.parse::<usize>().ok()
 }
 
 /// One filter of a party's `cumulative` list.
@@ -109,7 +151,7 @@ pub(super) enum AcsFilter {
 }
 
 /// A filter's identifier must be a package-name reference `#name:Module:Entity`.
-pub(super) fn parse_filter_id(id: &str) -> Result<(String, String), HttpResponse> {
+pub(crate) fn parse_filter_id(id: &str) -> Result<(String, String), HttpResponse> {
     if let Some(rest) = id.strip_prefix('#') {
         if let Some((name, local)) = rest.split_once(':') {
             return Ok((name.to_string(), local.to_string()));
@@ -250,6 +292,7 @@ pub(crate) fn acs_entries_filtered(
     let end = service.v2_state().ledger_end.load(Ordering::SeqCst);
     let mut out = Vec::new();
     let contracts = match at {
+        Some(0) => Vec::new(),
         Some(at) if at < end => service.v2_active_contracts_at(at),
         _ => service.v2_active_contracts(),
     };
@@ -334,6 +377,12 @@ pub(crate) fn acs_entries_filtered(
         .map(|(i, ((synchronizer, counter), ev))| {
             // [CANTON-NOTE: SEMANTICS] the synchronizer the contract is on and its reassignment counter; a contract between an
             // unassignment and its assignment is in no ACS (S-NET-040, recorded from the JVM)
+            let next_idx = i + 1;
+            let token = if proto_values().is_some() {
+                crate::v2::base64(format!("{next_idx}").as_bytes())
+            } else {
+                format!("{next_idx}")
+            };
             json!({
                 "workflowId": "",
                 "contractEntry": { "JsActiveContract": {
@@ -341,7 +390,7 @@ pub(crate) fn acs_entries_filtered(
                     "synchronizerId": synchronizer,
                     "reassignmentCounter": counter
                 } },
-                "streamContinuationToken": if proto_values().is_some() { crate::v2::base64(format!("{i}").as_bytes()) } else { format!("{i}") }
+                "streamContinuationToken": token
             })
         })
         .collect())

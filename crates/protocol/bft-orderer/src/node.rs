@@ -500,6 +500,7 @@ impl ConsensusNode {
     /// The clock moved: a leader whose time has come proposes its next block. Returns what to send to the other nodes.
     pub fn tick(&mut self, now_ms: u64, now_micros: i64) -> Vec<bft::SignedMessage> {
         let mut out = Vec::new();
+        let epoch = self.epoch.info.number;
         // a segment whose timer ran out: no block was ordered in it for the timeout (a leader that is away), or its view change did not finish
         for si in 0..self.segments.len() {
             let due = self.segments[si]
@@ -508,6 +509,13 @@ impl ConsensusNode {
             if due && !self.segment_complete(si) {
                 let next = self.segments[si].view + 1;
                 self.start_view_change(si, next, now_ms, &mut out);
+                // [CANTON-NOTE: INVARIANT] `start_view_change` -> `complete_view_change` can
+                // synchronously advance `self.epoch` via `next_epoch` and replace `self.segments`
+                // (potentially with fewer segments when a leader is blacklisted); stop iterating
+                // stale segment indices from the previous epoch.
+                if self.epoch.info.number != epoch {
+                    break;
+                }
             }
         }
         if std::env::var_os("BFT_NODE_DUMP").is_some() && now_ms / 10_000 != self.last_stuck_report

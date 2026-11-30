@@ -15,10 +15,7 @@
 //! with exit `2` on invalid profile or missing `--dar-dir` for `oz-cip112`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
@@ -26,7 +23,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 
 use crate::commands::exit_code::{exit_with_message, EXIT_PREFLIGHT};
-use crate::commands::supervisor::registry::is_protected_state_dir;
 
 use super::amulet::{
     cmd_faucet, find_optional_active, FLT_AMULET_RULES, FLT_EXT_AMULET_RULES, FLT_EXT_CONFIG_STATE,
@@ -238,45 +234,7 @@ pub fn load_preset_state(state_dir: &Path) -> Result<Option<PresetState>, String
 }
 
 pub fn save_preset_state(state_dir: &Path, state: &PresetState) -> Result<(), String> {
-    if is_protected_state_dir(state_dir) {
-        return Err(exit_with_message(
-            EXIT_PREFLIGHT,
-            format!(
-                "refusing to write preset state inside protected directory {}",
-                state_dir.display()
-            ),
-        ));
-    }
-    if !state_dir.exists() {
-        let mut builder = DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder
-            .create(state_dir)
-            .map_err(|e| format!("cannot create '{}': {e}", state_dir.display()))?;
-    }
-    let payload = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
-    let target = preset_state_path(state_dir);
-    let tmp = state_dir.join(format!(".{PRESET_STATE_FILE}.tmp.{}", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("cannot open '{}': {e}", tmp.display()))?;
-    file.write_all(&payload)
-        .and_then(|_| file.sync_all())
-        .map_err(|e| format!("cannot write '{}': {e}", tmp.display()))?;
-    fs::rename(&tmp, &target).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!(
-            "cannot rename '{}' -> '{}': {e}",
-            tmp.display(),
-            target.display()
-        )
-    })
+    super::client::write_protected_json_atomic(state_dir, PRESET_STATE_FILE, "preset state", state)
 }
 
 /// Executes `canton-rs token preset up`.
@@ -929,12 +887,7 @@ fn current_total_balance(
     Ok(sum)
 }
 
-fn first_created_cid_in_tx(tx: &Json) -> Option<String> {
-    tx["events"]
-        .as_array()?
-        .iter()
-        .find_map(|ev| ev["CreatedEvent"]["contractId"].as_str().map(String::from))
-}
+use super::v2::first_created_cid as first_created_cid_in_tx;
 
 /// Builds a canonical DevNet `Splice.AmuletRules:AmuletRules` createArgument for local preset bootstrap.
 fn amulet_rules_create_arg(dso_party: &str, sync_id: &str) -> Json {

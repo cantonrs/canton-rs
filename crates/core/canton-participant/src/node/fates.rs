@@ -41,12 +41,30 @@ impl Node {
             .in_flight
             .register(message_id, max_sequencing_time, tag)?;
         self.most_in_flight = self.most_in_flight.max(self.runtime.in_flight.len());
-        let sent = self.client.send_async(
-            &self.identity.member(),
-            &self.physical,
-            &self.token,
-            request,
-        );
+        let member = self.identity.member();
+        let sent =
+            match self
+                .client
+                .send_async(&member, &self.physical, &self.token, request.clone())
+            {
+                Ok(()) => Ok(()),
+                Err(e)
+                    if self.client.reconnect_policy().is_some()
+                        && e.is_reconnectable()
+                        && !e.is_unauthenticated() =>
+                {
+                    // [CANTON-NOTE: SEMANTICS] A stale HTTP/2 connection dropped while idle can be
+                    // transparently rebuilt once before failing the submission; Canton deduplicates
+                    // `SendAsync` by `(member, message_id)` if the prior send reached the sequencer.
+                    if self.client.reconnect().is_ok() {
+                        self.client
+                            .send_async(&member, &self.physical, &self.token, request)
+                    } else {
+                        Err(e)
+                    }
+                }
+                Err(e) => Err(e),
+            };
         if let Err(e) = sent {
             // refused before it was sequenced: it never will be
             self.runtime.in_flight.cancel(message_id)?;

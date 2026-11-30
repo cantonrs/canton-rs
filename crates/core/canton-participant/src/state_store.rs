@@ -321,38 +321,46 @@ impl FileStore {
     }
 }
 
-/// Generates 16 random hex characters (64 bits) using OS entropy (`/dev/urandom` on Unix) with a
-/// monotonic counter + timestamp SHA-256 fallback so temp filenames and PG idempotency IDs are
-/// unpredictable (`RT-035`).
+/// Generates 16 random hex characters (64 bits) seeded once from OS entropy (`/dev/urandom` on
+/// Unix) and mixed with a monotonic counter via SHA-256 so temp filenames and PG idempotency IDs
+/// are unpredictable (`RT-035`) without opening `/dev/urandom` on every atomic write.
 fn random_hex_16() -> String {
+    use sha2::{Digest, Sha256};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    static SEED: OnceLock<[u8; 32]> = OnceLock::new();
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut buf = [0u8; 8];
-    let mut got_os = false;
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(&mut buf).is_ok() {
-                got_os = true;
+    let seed = SEED.get_or_init(|| {
+        let mut buf = [0u8; 32];
+        let mut got_os = false;
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                if f.read_exact(&mut buf).is_ok() {
+                    got_os = true;
+                }
             }
         }
-    }
-    if !got_os {
-        use sha2::{Digest, Sha256};
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let mut h = Sha256::new();
-        h.update(std::process::id().to_le_bytes());
-        h.update(seq.to_le_bytes());
-        h.update(now.to_le_bytes());
-        let digest = h.finalize();
-        buf.copy_from_slice(&digest[..8]);
-    }
-    hex::encode(buf)
+        if !got_os {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let mut h = Sha256::new();
+            h.update(std::process::id().to_le_bytes());
+            h.update(now.to_le_bytes());
+            buf.copy_from_slice(&h.finalize());
+        }
+        buf
+    });
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut h = Sha256::new();
+    h.update(seed);
+    h.update(std::process::id().to_le_bytes());
+    h.update(seq.to_le_bytes());
+    let digest = h.finalize();
+    hex::encode(&digest[..8])
 }
 
 #[cfg(unix)]
@@ -383,9 +391,11 @@ impl StateStore for FileStore {
 
     fn append(&self, key: &str, line: &str) -> Result<(), String> {
         let path = self.path(key);
-        let buf = format!("{line}\n");
+        let mut buf = Vec::with_capacity(line.len() + 1);
+        buf.extend_from_slice(line.as_bytes());
+        buf.push(b'\n');
         self.append_with(key, |file| {
-            self.fs_ops().write_all(&path, file, buf.as_bytes())?;
+            self.fs_ops().write_all(&path, file, &buf)?;
             self.fs_ops().sync_data(&path, file)
         })
     }

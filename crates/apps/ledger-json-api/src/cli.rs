@@ -11,6 +11,9 @@ use crate::service::ExecutionService;
 #[cfg(feature = "protocol")]
 const COMMAND_TRACKING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Maximum size (1 MiB) allowed when reading a PEM CA certificate file from CLI flags (`RT-057`).
+pub const MAX_CA_CERT_BYTES: u64 = 1024 * 1024;
+
 /// The options of the JSON API server (the same for `ledger-json-api` and `canton-rs json-api`).
 #[derive(clap::Args, Debug)]
 pub struct ServeArgs {
@@ -153,6 +156,16 @@ pub struct ServeArgs {
     #[arg(long, default_value = "sync0")]
     pub sequencer_alias: String,
 
+    /// Custom PEM CA certificate file to verify the `--sequencer` TLS server certificate (requires an `https://` sequencer URL).
+    #[cfg(feature = "protocol")]
+    #[arg(long, requires = "sequencer")]
+    pub sequencer_ca_cert: Option<PathBuf>,
+
+    /// Optional SNI / certificate domain override for `--sequencer` TLS verification (defaults to the `--sequencer` URL host when `--sequencer-ca-cert` is set).
+    #[cfg(feature = "protocol")]
+    #[arg(long, requires = "sequencer")]
+    pub sequencer_tls_domain: Option<String>,
+
     /// The name of the participant started by `--sequencer`
     #[cfg(feature = "protocol")]
     #[arg(long, default_value = "participant")]
@@ -265,6 +278,10 @@ pub struct ServeArgs {
     /// Also serve the participant's Admin API on this port (see `--with-admin-api`).
     #[arg(long)]
     pub admin_port: Option<u16>,
+
+    /// Fixed bearer token protecting the participant Admin API (`--admin-port` / `--with-admin-api`; prefer `CANTON_RS_ADMIN_TOKEN`).
+    #[arg(long, env = "CANTON_RS_ADMIN_TOKEN", hide_env_values = true)]
+    pub admin_token: Option<String>,
 
     /// Serve the participant's Admin API on the `admin-api` port of `--canton-conf`. [CANTON-NOTE: LIMITATION] The services of
     /// `ledger-grpc-api/src/admin_api` are answered (packages, ping, connectivity, status, inspection and repair, pruning, part of the
@@ -407,6 +424,59 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
     } else {
         None
     };
+    #[cfg(feature = "protocol")]
+    let sequencer_transport = match &args.sequencer {
+        Some(url) => {
+            if !args.also_sequencer.is_empty()
+                && (args.sequencer_ca_cert.is_some() || args.sequencer_tls_domain.is_some())
+            {
+                return Err(
+                    "--sequencer-ca-cert and --sequencer-tls-domain are not yet supported with --also-sequencer"
+                        .to_string(),
+                );
+            }
+            Some(build_sequencer_transport_config(
+                url,
+                args.sequencer_ca_cert.as_deref(),
+                args.sequencer_tls_domain.as_deref(),
+            )?)
+        }
+        None => {
+            if args.sequencer_ca_cert.is_some() || args.sequencer_tls_domain.is_some() {
+                return Err(
+                    "--sequencer-ca-cert and --sequencer-tls-domain require --sequencer <url>"
+                        .to_string(),
+                );
+            }
+            None
+        }
+    };
+    let admin_token = match args.admin_token.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("--admin-token must not be empty".to_string());
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    #[cfg(feature = "protocol")]
+    let early_admin_port_enabled = args.admin_port.is_some()
+        || (args.with_admin_api && conf.as_ref().is_some_and(|c| c.admin_port.is_some()));
+    #[cfg(not(feature = "protocol"))]
+    let early_admin_port_enabled = args.admin_port.is_some();
+    if early_admin_port_enabled {
+        #[cfg(feature = "protocol")]
+        let conf_has_admin_auth = conf.as_ref().is_some_and(|c| c.admin_auth.is_some());
+        #[cfg(not(feature = "protocol"))]
+        let conf_has_admin_auth = false;
+        let has_cli_admin_auth = args.jwt_hmac_secret.is_some()
+            || pending_hmac_file_secret.is_some()
+            || args.auth_cert.is_some()
+            || admin_token.is_some();
+        validate_admin_bind_policy(&args.host, conf_has_admin_auth || has_cli_admin_auth)?;
+    }
     let addr = format!("{}:{port}", args.host);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
 
@@ -571,6 +641,7 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
     }
 
     let mut deferred_self_auth: Option<(crate::AuthConfig, &'static str)> = None;
+    let mut cli_jwt_auth: Option<crate::AuthConfig> = None;
     if let Some(secret) = &args.jwt_hmac_secret {
         let mut config = crate::AuthConfig::hmac(secret);
         if let Some(seconds) = args.jwt_max_lifetime_seconds {
@@ -579,10 +650,12 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
         if args.jwt_audience_self {
             deferred_self_auth = Some((config, " JWT authentication: on (HMAC-SHA256)"));
         } else {
-            service.set_auth(match &args.jwt_audience {
+            let final_cfg = match &args.jwt_audience {
                 Some(audience) => config.with_audience(audience),
                 None => config,
-            });
+            };
+            cli_jwt_auth = Some(final_cfg.clone());
+            service.set_auth(final_cfg);
             emit_banner(&args.on_banner, " JWT authentication: on (HMAC-SHA256)");
         }
     }
@@ -596,10 +669,12 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
         if args.jwt_audience_self {
             deferred_self_auth = Some((config, " JWT authentication: on (jwt-rs-256-crt)"));
         } else {
-            service.set_auth(match &args.jwt_audience {
+            let final_cfg = match &args.jwt_audience {
                 Some(audience) => config.with_audience(audience),
                 None => config,
-            });
+            };
+            cli_jwt_auth = Some(final_cfg.clone());
+            service.set_auth(final_cfg);
             emit_banner(&args.on_banner, " JWT authentication: on (jwt-rs-256-crt)");
         }
     }
@@ -679,11 +754,12 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
             );
         }
         let committer = if args.also_sequencer.is_empty() {
-            let node = canton_participant::node::Node::connect_with_opt_dar(
+            let node = canton_participant::node::Node::connect_with_opt_dar_and_transport(
                 url,
                 &args.participant_name,
                 dar_path,
                 store,
+                sequencer_transport,
             )
             .map_err(|e| format!("Cannot join the synchronizer at {url}: {e}"))?;
             emit_banner(
@@ -693,7 +769,7 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
                     node.identity.member()
                 ),
             );
-            let committer = crate::protocol::NodeCommitter::new(
+            let committer = crate::protocol::NodeCommitter::new_paused(
                 node,
                 &effective_package_name,
                 std::time::Duration::from_secs(30),
@@ -752,7 +828,7 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
                 ),
             );
             Arc::new(
-                crate::protocol::NodeCommitter::new_multi(
+                crate::protocol::NodeCommitter::new_multi_paused(
                     aliases.into_iter().zip(multi.nodes).collect(),
                     &effective_package_name,
                     std::time::Duration::from_secs(30),
@@ -868,6 +944,10 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
         committer
             .show_remote_transactions_in(Arc::clone(&service))
             .map_err(|e| format!("Cannot replay unshown participant transactions: {e}"))?;
+        // [CANTON-NOTE: INVARIANT] Start background sequencer reader(s) only AFTER admin/contracts/updates
+        // hydration and `on_remote`/`on_late` handler installation so offline catch-up never races with
+        // startup restore (`RT-059` / `ADV-18`).
+        committer.start_readers();
         if let Some(recorder) = &recorder {
             committer.record_salts_in(Arc::clone(recorder));
         }
@@ -936,6 +1016,7 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
         } else {
             config
         };
+        cli_jwt_auth = Some(final_cfg.clone());
         service.set_auth(final_cfg);
         let msg = if args.jwt_audience_self {
             " JWT authentication: on (dev HS256, loopback-only)"
@@ -944,7 +1025,9 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
         };
         emit_banner(&args.on_banner, msg);
     } else if let Some((cfg, msg)) = deferred_self_auth {
-        service.set_auth(cfg.with_audience(&final_participant_id));
+        let final_cfg = cfg.with_audience(&final_participant_id);
+        cli_jwt_auth = Some(final_cfg.clone());
+        service.set_auth(final_cfg);
         emit_banner(&args.on_banner, msg);
     }
 
@@ -1012,9 +1095,12 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
             .as_ref()
             .ok_or("this program has no gRPC server to start the Admin API with (--admin-port)")?;
         #[cfg(feature = "protocol")]
-        let admin_auth = conf.as_ref().and_then(|c| c.admin_auth.clone());
+        let conf_admin_auth = conf.as_ref().and_then(|c| c.admin_auth.clone());
         #[cfg(not(feature = "protocol"))]
-        let admin_auth = None;
+        let conf_admin_auth = None;
+        let admin_auth =
+            resolve_cli_admin_auth(conf_admin_auth, cli_jwt_auth, admin_token.as_deref())?;
+        validate_admin_bind_policy(&args.host, admin_auth.is_some())?;
         (server.0)(Arc::clone(&service), &args.host, admin_port, admin_auth)?;
         emit_banner(
             &args.on_banner,
@@ -1040,6 +1126,132 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
     let served = run_server(Arc::clone(&service), listener, shutdown).map_err(|e| e.to_string());
     let _ = service.observability.shutdown_otel();
     served
+}
+
+/// Enforces fail-closed Admin API bind policy (`RT-058` / `ADV-10`).
+///
+/// [CANTON-NOTE: DEFENSIVE] Exposing `--admin-port` on a non-loopback interface (`0.0.0.0`, `::`,
+/// or any non-loopback IP/hostname) without Admin API authentication leaves privileged services
+/// (`VaultService`, `PackageService`, `ParticipantRepairService`, `TopologyManagerWriteService`)
+/// reachable without credentials. Loopback binds (`127.0.0.1`, `::1`, `localhost`) remain allowed
+/// without auth for local development ergonomics.
+pub fn validate_admin_bind_policy(host: &str, has_admin_auth: bool) -> Result<(), String> {
+    if !has_admin_auth && !crate::auth::is_loopback_host(host) {
+        return Err(format!(
+            "refusing to expose unauthenticated Admin API (--admin-port) on non-loopback host '{host}': configure admin authentication (--admin-token, CLI JWT auth, or --canton-conf admin-api.auth-services) or bind to loopback (127.0.0.1 / ::1 / localhost)"
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves effective [`crate::admin_api_auth::AdminApiAuth`] from `--canton-conf` and CLI auth flags (`RT-058`).
+///
+/// [CANTON-NOTE: SEMANTICS] `--canton-conf` `admin-api` auth configuration takes precedence when
+/// present (with conflict rejection if `--admin-token` is also supplied). Otherwise, CLI JWT auth
+/// (`--jwt-hmac-secret`, `--jwt-hmac-secret-file`, `--auth-cert`) and/or `--admin-token` are
+/// propagated into `AdminApiAuth` so the Admin API port never silently stays unauthenticated when
+/// CLI authentication is configured.
+pub fn resolve_cli_admin_auth(
+    conf_admin_auth: Option<crate::admin_api_auth::AdminApiAuth>,
+    cli_jwt_auth: Option<crate::AuthConfig>,
+    admin_token: Option<&str>,
+) -> Result<Option<crate::admin_api_auth::AdminApiAuth>, String> {
+    let trimmed_token = match admin_token {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                return Err("--admin-token must not be empty".to_string());
+            }
+            Some(t.to_string())
+        }
+        None => None,
+    };
+    if let Some(conf_auth) = conf_admin_auth {
+        if trimmed_token.is_some() {
+            return Err(
+                "conflicting Admin API authentication: --canton-conf already configures admin-api auth; refusing to combine with --admin-token"
+                    .to_string(),
+            );
+        }
+        return Ok(Some(conf_auth));
+    }
+    if cli_jwt_auth.is_none() && trimmed_token.is_none() {
+        return Ok(None);
+    }
+    let services = cli_jwt_auth
+        .into_iter()
+        .map(|verifier| crate::admin_api_auth::AdminAuthService {
+            verifier,
+            privileged: true,
+        })
+        .collect();
+    Ok(Some(crate::admin_api_auth::AdminApiAuth {
+        services,
+        fixed_admin_token: trimmed_token,
+        admin_claim: true,
+    }))
+}
+
+/// Reads a UTF-8 regular file with symlink/special-file rejection and a strict byte cap (`RT-057` / `TLS-01`).
+///
+/// [CANTON-NOTE: DEFENSIVE] Rejects symlinks, FIFOs, device nodes, and directories via
+/// `symlink_metadata` + post-open `File::metadata`, and caps reads with `Read::take(max_bytes + 1)`
+/// so oversized or special files cannot trigger OOM or startup hangs.
+pub fn read_bounded_regular_file(
+    path: &std::path::Path,
+    flag_name: &str,
+    max_bytes: u64,
+) -> Result<String, String> {
+    use std::io::Read as _;
+
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot read {flag_name} {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing {flag_name} {}: symlinks are not allowed",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing {flag_name} {}: must be a regular file",
+            path.display()
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("cannot read {flag_name} {}: {e}", path.display()))?;
+    let open_meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read {flag_name} {}: {e}", path.display()))?;
+    if !open_meta.file_type().is_file() {
+        return Err(format!(
+            "refusing {flag_name} {}: must be a regular file",
+            path.display()
+        ));
+    }
+    if open_meta.len() > max_bytes {
+        return Err(format!(
+            "refusing {flag_name} {}: file size {} exceeds maximum allowed size of {max_bytes} bytes",
+            path.display(),
+            open_meta.len()
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {flag_name} {}: {e}", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "refusing {flag_name} {}: file exceeds maximum allowed size of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| {
+        format!(
+            "cannot read {flag_name} {}: invalid UTF-8: {e}",
+            path.display()
+        )
+    })
 }
 
 /// Rejects conflicting JWT authentication configurations (`RT-019`).
@@ -1117,4 +1329,365 @@ fn write_participant_id_file(path: &std::path::Path, participant_id: &str) -> Re
         let _ = std::fs::remove_file(&tmp);
         format!("cannot install {}: {e}", path.display())
     })
+}
+
+/// Derives the scheme and host component from an `http://` or `https://` sequencer URL.
+#[cfg(feature = "protocol")]
+fn extract_url_host(url: &str) -> Result<(&str, String), String> {
+    let (scheme, rest) = url.split_once("://").ok_or_else(|| {
+        format!("invalid --sequencer URL '{url}': must include an http:// or https:// scheme")
+    })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some((ipv6, _)) = bracketed.split_once(']') else {
+            return Err(format!(
+                "invalid --sequencer URL '{url}': unterminated IPv6 host bracket"
+            ));
+        };
+        ipv6
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(format!("invalid --sequencer URL '{url}': missing host"));
+    }
+    Ok((scheme, host.to_string()))
+}
+
+/// Builds and validates [`canton_participant::sequencer_connect::SequencerTransportConfig`] from CLI flags.
+///
+/// [CANTON-NOTE: DEFENSIVE] Validates custom CA readability, scheme compatibility (`https://` required
+/// for `--sequencer-ca-cert` / `--sequencer-tls-domain`), and TLS domain derivation upfront before
+/// binding the HTTP listener or initiating a sequencer handshake.
+#[cfg(feature = "protocol")]
+pub fn build_sequencer_transport_config(
+    sequencer_url: &str,
+    ca_cert_path: Option<&std::path::Path>,
+    tls_domain: Option<&str>,
+) -> Result<canton_participant::sequencer_connect::SequencerTransportConfig, String> {
+    use canton_participant::sequencer_connect::{SequencerTlsConfig, SequencerTransportConfig};
+
+    let (scheme, derived_host) = extract_url_host(sequencer_url)?;
+    let is_https = if scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if scheme.eq_ignore_ascii_case("http") {
+        false
+    } else {
+        return Err(format!(
+            "unsupported --sequencer URL scheme '{scheme}' in '{sequencer_url}' (expected http:// or https://)"
+        ));
+    };
+
+    let explicit_domain = match tls_domain {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("--sequencer-tls-domain must not be empty".to_string());
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let tls = if let Some(path) = ca_cert_path {
+        if !is_https {
+            return Err(format!(
+                "--sequencer-ca-cert requires an https:// --sequencer URL (got '{sequencer_url}')"
+            ));
+        }
+        let ca_pem = read_bounded_regular_file(path, "--sequencer-ca-cert", MAX_CA_CERT_BYTES)?;
+        if ca_pem.trim().is_empty() {
+            return Err(format!(
+                "empty CA certificate in --sequencer-ca-cert {}",
+                path.display()
+            ));
+        }
+        let domain = explicit_domain.unwrap_or(derived_host);
+        SequencerTlsConfig::CustomCa {
+            ca_pem,
+            domain,
+            client_identity: None,
+        }
+    } else if let Some(domain) = explicit_domain {
+        if !is_https {
+            return Err(format!(
+                "--sequencer-tls-domain requires an https:// --sequencer URL (got '{sequencer_url}')"
+            ));
+        }
+        SequencerTlsConfig::PublicRoots {
+            domain: Some(domain),
+        }
+    } else {
+        SequencerTlsConfig::Auto
+    };
+
+    let config = SequencerTransportConfig {
+        tls,
+        ..SequencerTransportConfig::default()
+    };
+    config
+        .validate()
+        .map_err(|e| format!("invalid sequencer transport configuration: {e}"))?;
+    Ok(config)
+}
+
+#[cfg(all(test, feature = "protocol"))]
+mod tests {
+    use super::{build_sequencer_transport_config, ServeArgs};
+    use canton_participant::sequencer_connect::SequencerTlsConfig;
+    use clap::Parser;
+    use std::path::Path;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        serve: ServeArgs,
+    }
+
+    #[test]
+    fn parse_sequencer_tls_flags() {
+        let parsed = TestCli::try_parse_from([
+            "ledger-json-api",
+            "--sequencer",
+            "https://localhost:15501",
+            "--sequencer-ca-cert",
+            "/tmp/ca.pem",
+            "--sequencer-tls-domain",
+            "sequencer.local",
+        ])
+        .expect("parse ServeArgs with sequencer TLS flags");
+        assert_eq!(
+            parsed.serve.sequencer.as_deref(),
+            Some("https://localhost:15501")
+        );
+        assert_eq!(
+            parsed.serve.sequencer_ca_cert.as_deref(),
+            Some(Path::new("/tmp/ca.pem"))
+        );
+        assert_eq!(
+            parsed.serve.sequencer_tls_domain.as_deref(),
+            Some("sequencer.local")
+        );
+    }
+
+    #[test]
+    fn parse_rejects_sequencer_ca_cert_without_sequencer() {
+        let err =
+            TestCli::try_parse_from(["ledger-json-api", "--sequencer-ca-cert", "/tmp/ca.pem"])
+                .err()
+                .expect("clap must reject --sequencer-ca-cert without --sequencer");
+        assert!(
+            err.to_string().contains("--sequencer"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn build_transport_config_derives_domain_from_https_url() {
+        let tmp = tempfile::NamedTempFile::new().expect("create temp ca file");
+        std::fs::write(
+            tmp.path(),
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write ca pem");
+
+        let cfg =
+            build_sequencer_transport_config("https://localhost:15501", Some(tmp.path()), None)
+                .expect("valid custom CA config with derived domain");
+
+        match cfg.tls {
+            SequencerTlsConfig::CustomCa {
+                ca_pem,
+                domain,
+                client_identity,
+            } => {
+                assert!(ca_pem.contains("BEGIN CERTIFICATE"));
+                assert_eq!(domain, "localhost");
+                assert!(client_identity.is_none());
+            }
+            other => panic!("expected CustomCa, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_transport_config_uses_explicit_domain_override() {
+        let tmp = tempfile::NamedTempFile::new().expect("create temp ca file");
+        std::fs::write(
+            tmp.path(),
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write ca pem");
+
+        let cfg = build_sequencer_transport_config(
+            "https://127.0.0.1:15501",
+            Some(tmp.path()),
+            Some("sequencer.devnet.local"),
+        )
+        .expect("valid custom CA config with explicit domain");
+
+        match cfg.tls {
+            SequencerTlsConfig::CustomCa { domain, .. } => {
+                assert_eq!(domain, "sequencer.devnet.local");
+            }
+            other => panic!("expected CustomCa, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_transport_config_rejects_missing_ca_file() {
+        let missing = Path::new("/nonexistent/canton-rs-missing-ca.pem");
+        let err = build_sequencer_transport_config(
+            "https://localhost:15501",
+            Some(missing),
+            Some("localhost"),
+        )
+        .expect_err("missing CA file must fail loudly");
+        assert!(
+            err.contains("cannot read --sequencer-ca-cert"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn build_transport_config_rejects_http_with_ca_cert() {
+        let tmp = tempfile::NamedTempFile::new().expect("create temp ca file");
+        std::fs::write(
+            tmp.path(),
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write ca pem");
+
+        let err =
+            build_sequencer_transport_config("http://localhost:15501", Some(tmp.path()), None)
+                .expect_err("http:// with --sequencer-ca-cert must fail loudly");
+        assert!(
+            err.contains("requires an https://"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn build_transport_config_rejects_missing_host_when_deriving_domain() {
+        let tmp = tempfile::NamedTempFile::new().expect("create temp ca file");
+        std::fs::write(
+            tmp.path(),
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write ca pem");
+
+        let err = build_sequencer_transport_config("https://:15501", Some(tmp.path()), None)
+            .expect_err("missing host must fail loudly");
+        assert!(err.contains("missing host"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn build_transport_config_public_roots_domain_override_rejects_http() {
+        let err =
+            build_sequencer_transport_config("http://localhost:15501", None, Some("localhost"))
+                .expect_err("http:// with --sequencer-tls-domain must fail loudly");
+        assert!(
+            err.contains("requires an https://"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn build_transport_config_auto_for_default_flags() {
+        let cfg = build_sequencer_transport_config("https://sequencer.example:443", None, None)
+            .expect("default https config");
+        assert_eq!(cfg.tls, SequencerTlsConfig::Auto);
+    }
+
+    #[test]
+    fn build_transport_config_rejects_oversized_ca_cert() {
+        let tmp = tempfile::NamedTempFile::new().expect("create temp ca file");
+        let oversized = vec![b'A'; (super::MAX_CA_CERT_BYTES as usize) + 1];
+        std::fs::write(tmp.path(), &oversized).expect("write oversized ca file");
+
+        let err =
+            build_sequencer_transport_config("https://localhost:15501", Some(tmp.path()), None)
+                .expect_err("oversized CA cert must be rejected");
+        assert!(
+            err.contains("exceeds maximum allowed size"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn build_transport_config_rejects_directory_as_ca_cert() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let err =
+            build_sequencer_transport_config("https://localhost:15501", Some(dir.path()), None)
+                .expect_err("directory CA cert must be rejected");
+        assert!(
+            err.contains("must be a regular file"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_transport_config_rejects_symlink_ca_cert() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let target = dir.path().join("real-ca.pem");
+        std::fs::write(
+            &target,
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write target pem");
+        let link = dir.path().join("link-ca.pem");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+        let err = build_sequencer_transport_config("https://localhost:15501", Some(&link), None)
+            .expect_err("symlink CA cert must be rejected");
+        assert!(
+            err.contains("symlinks are not allowed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_admin_bind_policy_fails_closed_on_non_loopback() {
+        for host in ["0.0.0.0", "::", "10.0.0.5", "192.168.1.10", "example.com"] {
+            let err = super::validate_admin_bind_policy(host, false)
+                .expect_err("non-loopback without auth must fail closed");
+            assert!(
+                err.contains("refusing to expose unauthenticated Admin API"),
+                "unexpected error for {host}: {err}"
+            );
+            super::validate_admin_bind_policy(host, true)
+                .expect("non-loopback with admin auth must be allowed");
+        }
+        for host in ["127.0.0.1", "::1", "[::1]", "localhost", "127.0.0.42"] {
+            super::validate_admin_bind_policy(host, false)
+                .expect("loopback without auth must remain allowed for local dev");
+        }
+    }
+
+    #[test]
+    fn resolve_cli_admin_auth_propagates_cli_jwt_and_admin_token() {
+        assert!(super::resolve_cli_admin_auth(None, None, None)
+            .expect("no auth")
+            .is_none());
+        let err = super::resolve_cli_admin_auth(None, None, Some("   "))
+            .err()
+            .expect("empty --admin-token must fail");
+        assert!(err.contains("--admin-token"), "unexpected error: {err}");
+
+        let auth = super::resolve_cli_admin_auth(
+            None,
+            Some(crate::AuthConfig::hmac("secret")),
+            Some("fixed-admin"),
+        )
+        .expect("cli auth resolved")
+        .expect("AdminApiAuth present");
+        assert_eq!(auth.services.len(), 1);
+        assert!(auth.services[0].privileged);
+        assert_eq!(auth.fixed_admin_token.as_deref(), Some("fixed-admin"));
+        assert!(auth.admin_claim);
+        assert!(auth.check(Some("Bearer fixed-admin")).is_ok());
+        assert!(auth.check(None).is_err());
+    }
 }

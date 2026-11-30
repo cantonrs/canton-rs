@@ -735,21 +735,12 @@
       "In-Memory · " + state.scenarios.length + " Scenarios, " + sbxActive + " Contracts";
   }
 
-  function openWelcomeModal(force) {
-    let hiddenPref = false;
-    try { hiddenPref = localStorage.getItem(WELCOME_STORAGE_KEY) === "1"; } catch (_e) {}
-    if (!force && hiddenPref) return;
-    el("welcome-dont-show").checked = hiddenPref;
+  function openWelcomeModal() {
     refreshWelcomeModalStatus();
     el("welcome-modal-backdrop").classList.remove("hidden");
   }
 
   function closeWelcomeModal() {
-    const dontShow = el("welcome-dont-show").checked;
-    try {
-      if (dontShow) localStorage.setItem(WELCOME_STORAGE_KEY, "1");
-      else localStorage.removeItem(WELCOME_STORAGE_KEY);
-    } catch (_e) {}
     el("welcome-modal-backdrop").classList.add("hidden");
   }
 
@@ -2735,7 +2726,10 @@
 
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
-    el("theme-label").textContent = theme === "dark" ? "Light Mode" : "Dark Mode";
+    const lightBtn = el("btn-theme-light");
+    const darkBtn = el("btn-theme-dark");
+    if (lightBtn) lightBtn.classList.toggle("active", theme === "light");
+    if (darkBtn) darkBtn.classList.toggle("active", theme === "dark");
     try { localStorage.setItem("canton_rs_ui_theme", theme); } catch (_e) {}
   }
 
@@ -2769,8 +2763,8 @@
       });
     });
 
-    /* Welcome Status Modal */
-    el("btn-open-welcome").addEventListener("click", () => openWelcomeModal(true));
+    /* Status Modal */
+    el("btn-open-welcome").addEventListener("click", () => openWelcomeModal());
     el("btn-welcome-close").addEventListener("click", closeWelcomeModal);
     el("btn-welcome-start").addEventListener("click", closeWelcomeModal);
     el("welcome-modal-backdrop").addEventListener("click", (ev) => {
@@ -2974,10 +2968,8 @@
     el("btn-snippet-copy").addEventListener("click", (ev) => {
       copyText(el("snippet-code-text").textContent, ev.currentTarget);
     });
-    el("btn-theme").addEventListener("click", () => {
-      const cur = document.documentElement.getAttribute("data-theme") || "light";
-      applyTheme(cur === "dark" ? "light" : "dark");
-    });
+    el("btn-theme-light").addEventListener("click", () => applyTheme("light"));
+    el("btn-theme-dark").addEventListener("click", () => applyTheme("dark"));
 
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
@@ -3002,7 +2994,6 @@
     await loadHealthAndNodes();
     await loadParties();
     await Promise.all([loadAcs(), loadPackages(), loadScenarios(), loadSandbox()]);
-    openWelcomeModal(false);
   }
 
   init();

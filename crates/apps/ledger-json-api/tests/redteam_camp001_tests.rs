@@ -603,12 +603,21 @@ fn rt006_rejects_malformed_duplicate_content_length_and_transfer_encoding_before
         );
     }
 
-    // Transfer-Encoding: chunked alone must be rejected with 501 Not Implemented (or 400).
+    // Unknown Transfer-Encoding (e.g. gzip) must still be rejected with 501 Not Implemented.
+    let te_unknown =
+        "POST /v2/parties HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n";
+    let te_unknown_resp = send_raw_http(port, te_unknown.as_bytes());
+    assert!(
+        te_unknown_resp.starts_with("HTTP/1.1 501 "),
+        "RT-006 (unknown Transfer-Encoding): expected 501, got: {te_unknown_resp:?}"
+    );
+
+    // Empty chunked body reaches /v2/parties and fails JSON decoding with 400 (never creates party).
     let te_only = "POST /v2/parties HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
     let te_resp = send_raw_http(port, te_only.as_bytes());
     assert!(
-        te_resp.starts_with("HTTP/1.1 501 ") || te_resp.starts_with("HTTP/1.1 400 "),
-        "RT-006 (chunked Transfer-Encoding): expected 501 or 400, got: {te_resp:?}"
+        te_resp.starts_with("HTTP/1.1 400 "),
+        "RT-006 (empty chunked /v2/parties): expected 400, got: {te_resp:?}"
     );
 
     // None of the rejected requests may have reached the handler.

@@ -484,35 +484,5 @@ pub(super) fn cmd_env(args: EnvArgs) -> Result<(), String> {
 
 /// Audits the shared libraries linked by this binary (or `--binary`), matching `localnet audit`.
 pub(super) fn cmd_audit(args: DaemonAuditArgs) -> Result<(), String> {
-    let exe_path = match args.binary {
-        Some(path) => path,
-        None => std::env::current_exe().map_err(|e| e.to_string())?,
-    };
-    let report = crate::runtime_audit::audit_binary(&exe_path)?;
-    println!("Audit of {}", exe_path.display());
-    for lib in &report.libraries {
-        println!(
-            "  links {lib}: {}",
-            if report.foreign.contains(lib) {
-                "FOREIGN"
-            } else {
-                "system"
-            }
-        );
-    }
-    println!(
-        "  JVM processes on this host: {} (informational)",
-        report.jvm_processes
-    );
-    println!("  Not measured here: child processes it spawns, native code built into it, the roles it serves.");
-    println!("  Those are measured by scripts/audit-native.py (`make audit-native`), which also tests that it can fail.");
-    if report.foreign.is_empty() {
-        println!("Linked libraries: all system libraries");
-        Ok(())
-    } else {
-        Err(format!(
-            "links foreign libraries: {}",
-            report.foreign.join(", ")
-        ))
-    }
+    crate::commands::localnet::run_runtime_audit(args.binary)
 }

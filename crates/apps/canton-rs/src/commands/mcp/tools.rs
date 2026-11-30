@@ -433,24 +433,10 @@ fn build_wire_event_format(party: &str, tpl_filter: Option<&TemplateFilterSpec>)
     })
 }
 
-fn parse_u64_json(v: Option<&Json>) -> Option<u64> {
-    v.and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse::<u64>().ok()))
-}
+use crate::commands::util::parse_u64_json;
 
 fn canonical_template_id(val: Option<&Json>) -> String {
-    let Some(v) = val else {
-        return "<unknown>".to_string();
-    };
-    if let Some(s) = v.as_str() {
-        return s.to_string();
-    }
-    if let Some(obj) = v.as_object() {
-        let pkg = obj.get("packageId").and_then(Json::as_str).unwrap_or("");
-        let m = obj.get("moduleName").and_then(Json::as_str).unwrap_or("");
-        let e = obj.get("entityName").and_then(Json::as_str).unwrap_or("");
-        return format!("{pkg}:{m}:{e}");
-    }
-    "<unknown>".to_string()
+    crate::commands::util::canonical_template_id_or(val, "<unknown>")
 }
 
 pub(crate) async fn fetch_query_acs_data(
@@ -585,15 +571,11 @@ pub(crate) async fn fetch_query_acs_data(
     Ok((val, active_at, client))
 }
 
-pub(crate) async fn fetch_list_packages_data(
-    server: &McpServer,
-    package_id: Option<&str>,
-    limit: usize,
-) -> Result<(Json, ReadOnlyLedgerClient), String> {
-    let (client, _) = server.resolve_ledger_target(None).await?;
-    let ids_resp = client
-        .request_ok_async(ReadOnlyRoute::ListPackages, None, DEFAULT_BLOCKING_TIMEOUT)
-        .await?;
+/// Vetted package metadata indexed by `packageId`: `(name, version, validFrom, validUntil)`.
+pub(crate) type VettedMetaMap = BTreeMap<String, (String, String, Option<String>, Option<String>)>;
+
+/// Fetches vetted package metadata via `ListPackageVetting` (`GET/POST /v2/package-vetting`).
+pub(crate) async fn fetch_vetted_metadata(client: &ReadOnlyLedgerClient) -> VettedMetaMap {
     let vetting_resp = client
         .request_async(
             ReadOnlyRoute::ListPackageVetting,
@@ -604,8 +586,7 @@ pub(crate) async fn fetch_list_packages_data(
         .ok()
         .and_then(|(st, val)| (200..300).contains(&st).then_some(val));
 
-    let mut vetted_meta: BTreeMap<String, (String, String, Option<String>, Option<String>)> =
-        BTreeMap::new();
+    let mut vetted_meta: VettedMetaMap = BTreeMap::new();
     for pkg in vetting_resp
         .as_ref()
         .and_then(|v| v.get("vettedPackages"))
@@ -637,6 +618,19 @@ pub(crate) async fn fetch_list_packages_data(
             vetted_meta.insert(pid.to_string(), (name, ver, vf, vu));
         }
     }
+    vetted_meta
+}
+
+pub(crate) async fn fetch_list_packages_data(
+    server: &McpServer,
+    package_id: Option<&str>,
+    limit: usize,
+) -> Result<(Json, ReadOnlyLedgerClient), String> {
+    let (client, _) = server.resolve_ledger_target(None).await?;
+    let ids_resp = client
+        .request_ok_async(ReadOnlyRoute::ListPackages, None, DEFAULT_BLOCKING_TIMEOUT)
+        .await?;
+    let vetted_meta = fetch_vetted_metadata(&client).await;
 
     let mut ids: Vec<String> = ids_resp
         .get("packageIds")

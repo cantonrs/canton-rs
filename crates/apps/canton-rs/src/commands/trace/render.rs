@@ -14,21 +14,7 @@ use super::graph::{TraceEdge, TraceNode, TraceReport};
 
 /// Recursively canonicalizes JSON object keys in alphabetical `BTreeMap` order (`A1`).
 pub fn canonicalize_json(val: &Json) -> Json {
-    match val {
-        Json::Null | Json::Bool(_) | Json::Number(_) | Json::String(_) => val.clone(),
-        Json::Array(items) => Json::Array(items.iter().map(canonicalize_json).collect()),
-        Json::Object(map) => {
-            let mut sorted: BTreeMap<String, Json> = BTreeMap::new();
-            for (k, v) in map {
-                sorted.insert(k.clone(), canonicalize_json(v));
-            }
-            let mut out = serde_json::Map::new();
-            for (k, v) in sorted {
-                out.insert(k, v);
-            }
-            Json::Object(out)
-        }
-    }
+    crate::commands::util::canonicalize_json(val.clone())
 }
 
 /// Renders a [`TraceReport`] as deterministic canonical pretty-printed JSON (`A1`).

@@ -126,8 +126,11 @@ impl Drop for VettingLockContentionWaiter {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PackageRec {
     pub(crate) payload: Vec<u8>,
-    name: String,
-    version: String,
+    pub(crate) name: String,
+    pub(crate) version: String,
+    /// RFC 3339 timestamp when this package became known to the participant (`PackageDetails.known_since`).
+    #[serde(default)]
+    pub(crate) known_since: String,
     /// Vetted on the participant's synchronizer, with the optional validity window (RFC 3339 texts).
     pub(crate) vetted: bool,
     pub(crate) valid_from: Option<String>,
@@ -686,6 +689,7 @@ pub(super) fn register_stored_packages(
                 valid_from: None,
                 valid_until: None,
                 payload,
+                known_since: crate::v2_commands::now_rfc3339(),
                 name: meta
                     .and_then(|d| d.package_name.clone())
                     .unwrap_or_default(),
@@ -871,6 +875,69 @@ pub fn package_status(service: &ExecutionService, id: &str) -> HttpResponse {
         "PACKAGE_STATUS_UNSPECIFIED"
     };
     HttpResponse::json(200, &json!({ "packageStatus": status }))
+}
+
+/// `GET /v2/packages/details`: returns `PackageDetails` for every known/uploaded Daml-LF package.
+///
+/// [CANTON-NOTE: SEMANTICS] Mirrors Canton 3.7.2 `ApiPackageManagementService.listKnownPackages`
+/// (`ApiPackageManagementService.scala:57-78`): returns `packageId`, `packageSize` (DALF
+/// `ArchivePayload` byte length), `knownSince` (RFC 3339 timestamp), `name`, and `version` in
+/// deterministic `packageId` order.
+pub fn list_known_packages(service: &ExecutionService) -> HttpResponse {
+    vetting::hydrate_loaded_dars_into_packages(service, false);
+    let fallback_ts = crate::v2_commands::now_rfc3339();
+    let mut by_id: BTreeMap<String, Json> = BTreeMap::new();
+    let Ok(known) = service.v2_state().packages.lock() else {
+        return canton_error(
+            Kind::Request,
+            500,
+            "INTERNAL_ERROR",
+            "packages lock poisoned".to_string(),
+            4,
+            13,
+            json!([]),
+        );
+    };
+    for (id, rec) in known.iter() {
+        let (name, version) = if rec.name.is_empty() && rec.version.is_empty() {
+            service.package_name_and_version(id).unwrap_or_default()
+        } else {
+            (rec.name.clone(), rec.version.clone())
+        };
+        let known_since = if rec.known_since.is_empty() {
+            fallback_ts.clone()
+        } else {
+            rec.known_since.clone()
+        };
+        by_id.insert(
+            id.clone(),
+            json!({
+                "packageId": id,
+                "packageSize": rec.payload.len() as u64,
+                "knownSince": known_since,
+                "name": name,
+                "version": version,
+            }),
+        );
+    }
+    drop(known);
+    for id in service.package_ids() {
+        by_id.entry(id.clone()).or_insert_with(|| {
+            let (name, version) = service.package_name_and_version(&id).unwrap_or_default();
+            let size = find_dalf_archive_bytes(service, &id)
+                .map(|(_, payload)| payload.len() as u64)
+                .unwrap_or(0);
+            json!({
+                "packageId": id,
+                "packageSize": size,
+                "knownSince": fallback_ts,
+                "name": name,
+                "version": version,
+            })
+        });
+    }
+    let package_details: Vec<Json> = by_id.into_values().collect();
+    HttpResponse::json(200, &json!({ "packageDetails": package_details }))
 }
 
 fn vetted_json(id: &str, rec: &PackageRec) -> Json {
@@ -1260,5 +1327,43 @@ mod tests {
         .expect_err("corrupt stored bytes must fail");
         assert_eq!(admin_corrupt.0, 13);
         assert!(store.0.lock().expect("store").is_empty());
+    }
+
+    #[test]
+    fn list_known_packages_returns_uploaded_dar_details() {
+        let svc = ExecutionService::new();
+        let sample_bytes = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../contracts/target/sample-contract.dar"),
+        )
+        .expect("read sample-contract.dar");
+        let upload_resp = post_packages(&svc, "/v2/packages", sample_bytes);
+        assert_eq!(upload_resp.status, 200);
+
+        let req = HttpRequest {
+            method: "GET".into(),
+            path: "/v2/packages/details".into(),
+            query_params: Default::default(),
+            headers: Default::default(),
+            body: Vec::new(),
+        };
+        let resp = crate::v2::route(&svc, &req).expect("route /v2/packages/details");
+        assert_eq!(resp.status, 200);
+        let body: Json = serde_json::from_slice(&resp.body).expect("json");
+        let details = body["packageDetails"]
+            .as_array()
+            .expect("packageDetails array");
+        assert!(!details.is_empty());
+        let mut prev_id = "";
+        for entry in details {
+            let pkg_id = entry["packageId"].as_str().expect("packageId");
+            assert!(pkg_id >= prev_id, "deterministic packageId order");
+            prev_id = pkg_id;
+            assert!(entry["packageSize"].as_u64().expect("packageSize") > 0);
+            let known_since = entry["knownSince"].as_str().expect("knownSince");
+            assert!(known_since.ends_with('Z'), "RFC3339 UTC timestamp");
+            assert!(entry["name"].is_string());
+            assert!(entry["version"].is_string());
+        }
     }
 }

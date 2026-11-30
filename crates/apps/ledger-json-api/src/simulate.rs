@@ -299,7 +299,7 @@ pub fn handle_http(service: &ExecutionService, req: &HttpRequest) -> HttpRespons
     resp
 }
 
-fn logical_synchronizer(id: &str) -> &str {
+pub(crate) fn logical_synchronizer(id: &str) -> &str {
     match id.rsplit_once("::") {
         Some((prefix, tail)) if tail.contains('-') => prefix,
         _ => id,

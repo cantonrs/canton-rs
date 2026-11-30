@@ -7,19 +7,20 @@
 //! `Allow: GET` on any non-GET method), and drains active HTTP/SSE tasks cleanly within a bounded
 //! deadline on `Notify` shutdown (`AGENTS.md` §2.5, `NC-E4-3`..`NC-E4-7`).
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value as Json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::commands::mcp::http_transport::format_bind_addr;
+use crate::commands::mcp::http_transport::{
+    bind_labeled_http_listener, read_body_fixed_bounded, read_http_head_with_policy,
+    write_http_bytes, BodyReadError, HeadParsePolicy, HeadReadError,
+};
 use crate::commands::mcp::readonly_guard::{
-    check_host_and_origin, is_json_content_type, validate_bind_and_port, verify_http_bearer_auth,
+    check_host_and_origin, is_json_content_type, verify_http_bearer_auth,
 };
 
 use super::api_proxy::{
@@ -41,11 +42,14 @@ pub(crate) const STYLE_CSS: &str = include_str!("assets/style.css");
 /// Strict Content-Security-Policy header attached to every UI response (`NC-E4-5`).
 pub(crate) const UI_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
 
-const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
-const MAX_HTTP_HEADERS: usize = 128;
-const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+
+const UI_HEAD_POLICY: HeadParsePolicy = HeadParsePolicy {
+    allow_chunked: false,
+    allow_pseudo_authority: true,
+    duplicate_host_is_forbidden: true,
+    reject_te_message: "Transfer-Encoding is not supported by canton-rs ui (RFC 9112 §6.3)",
+};
 
 /// Validates bind/port against `E2`/`E3` and binds a [`TcpListener`] for `canton-rs ui`.
 pub(crate) async fn bind_ui_listener(
@@ -53,11 +57,7 @@ pub(crate) async fn bind_ui_listener(
     port: u16,
     allow_non_loopback: bool,
 ) -> Result<TcpListener, String> {
-    validate_bind_and_port(bind, port, allow_non_loopback)?;
-    let addr = format_bind_addr(bind, port);
-    TcpListener::bind(&addr)
-        .await
-        .map_err(|e| format!("failed to bind UI HTTP listener on {addr}: {e}"))
+    bind_labeled_http_listener(bind, port, allow_non_loopback, "UI").await
 }
 
 /// Runs the local UI HTTP/1.1 + SSE server until `shutdown` is notified, then broadcasts stop to
@@ -128,174 +128,10 @@ pub(crate) async fn serve_ui(
     Ok(())
 }
 
-struct ParsedHttpHead {
-    method: String,
-    target: String,
-    headers: BTreeMap<String, String>,
-    content_length: Option<usize>,
-    body_prefix: Vec<u8>,
-}
-
-enum HeadReadError {
-    EmptyEof,
-    BadRequest(String),
-    Forbidden(String),
-    HeadersTooLarge,
-    NotImplemented(String),
-}
-
-async fn read_http_head(stream: &mut TcpStream) -> Result<ParsedHttpHead, HeadReadError> {
-    let mut buf = Vec::with_capacity(2048);
-    let mut tmp = [0u8; 2048];
-    let header_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        if buf.len() >= MAX_HTTP_HEADER_BYTES {
-            return Err(HeadReadError::HeadersTooLarge);
-        }
-        let n = match tokio::time::timeout(HTTP_READ_TIMEOUT, stream.read(&mut tmp)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(HeadReadError::BadRequest(format!("read error: {e}"))),
-            Err(_) => {
-                return Err(HeadReadError::BadRequest(
-                    "request header timeout".to_string(),
-                ));
-            }
-        };
-        if n == 0 {
-            return if buf.is_empty() {
-                Err(HeadReadError::EmptyEof)
-            } else {
-                Err(HeadReadError::BadRequest(
-                    "truncated HTTP request headers".to_string(),
-                ))
-            };
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    };
-
-    let head_str = std::str::from_utf8(&buf[..header_end])
-        .map_err(|_| HeadReadError::BadRequest("HTTP headers must be valid UTF-8".to_string()))?;
-    let mut lines = head_str.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or_else(|| HeadReadError::BadRequest("missing HTTP request line".to_string()))?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or_else(|| HeadReadError::BadRequest("missing HTTP method".to_string()))?
-        .to_ascii_uppercase();
-    let target = parts
-        .next()
-        .ok_or_else(|| HeadReadError::BadRequest("missing HTTP request target".to_string()))?
-        .to_string();
-    let version = parts
-        .next()
-        .ok_or_else(|| HeadReadError::BadRequest("missing HTTP version".to_string()))?;
-    if !version.starts_with("HTTP/1.") || parts.next().is_some() {
-        return Err(HeadReadError::BadRequest(
-            "malformed HTTP/1.x request line".to_string(),
-        ));
-    }
-
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    let mut content_length: Option<usize> = None;
-    let mut has_transfer_encoding = false;
-    for (count, line) in lines.enumerate() {
-        if count >= MAX_HTTP_HEADERS {
-            return Err(HeadReadError::HeadersTooLarge);
-        }
-        if line.is_empty() {
-            continue;
-        }
-        let Some((raw_key, raw_val)) = (if let Some(rest) = line.strip_prefix(':') {
-            rest.split_once(':').map(|(k, v)| (format!(":{k}"), v))
-        } else {
-            line.split_once(':').map(|(k, v)| (k.to_string(), v))
-        }) else {
-            return Err(HeadReadError::BadRequest(
-                "malformed HTTP header line".to_string(),
-            ));
-        };
-        let key = raw_key.trim().to_ascii_lowercase();
-        if key.is_empty() || key == ":" {
-            return Err(HeadReadError::BadRequest(
-                "malformed empty HTTP header name".to_string(),
-            ));
-        }
-        let val = raw_val.trim().to_string();
-        if key == "host" && headers.contains_key("host") {
-            return Err(HeadReadError::Forbidden(
-                "duplicate Host header (DNS rebinding protection)".to_string(),
-            ));
-        }
-        if key == ":authority" && headers.contains_key(":authority") {
-            return Err(HeadReadError::Forbidden(
-                "duplicate :authority header (DNS rebinding protection)".to_string(),
-            ));
-        }
-        if key == "origin" && headers.contains_key("origin") {
-            return Err(HeadReadError::Forbidden(
-                "duplicate Origin header (DNS rebinding protection)".to_string(),
-            ));
-        }
-        // [CANTON-NOTE: DEFENSIVE] RFC 9112 §6.3 / RT-015: strictly validate Content-Length
-        // (ASCII digits only, reject conflicting duplicate values) and reject Transfer-Encoding.
-        if key == "content-length" {
-            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(HeadReadError::BadRequest(
-                    "invalid Content-Length header".to_string(),
-                ));
-            }
-            let parsed = val.parse::<usize>().map_err(|_| {
-                HeadReadError::BadRequest("invalid Content-Length header".to_string())
-            })?;
-            if let Some(prev) = content_length {
-                if prev != parsed {
-                    return Err(HeadReadError::BadRequest(
-                        "conflicting duplicate Content-Length headers".to_string(),
-                    ));
-                }
-            }
-            content_length = Some(parsed);
-        }
-        if key == "transfer-encoding" {
-            has_transfer_encoding = true;
-        }
-        headers.insert(key, val);
-    }
-
-    if has_transfer_encoding {
-        if content_length.is_some() {
-            return Err(HeadReadError::BadRequest(
-                "conflicting Transfer-Encoding and Content-Length headers (RFC 9112 §6.3)"
-                    .to_string(),
-            ));
-        }
-        return Err(HeadReadError::NotImplemented(
-            "Transfer-Encoding is not supported by canton-rs ui (RFC 9112 §6.3)".to_string(),
-        ));
-    }
-
-    let body_prefix = buf
-        .get(header_end + 4..)
-        .map(<[u8]>::to_vec)
-        .unwrap_or_default();
-
-    Ok(ParsedHttpHead {
-        method,
-        target,
-        headers,
-        content_length,
-        body_prefix,
-    })
-}
-
 async fn read_lab_json_body(
     stream: &mut TcpStream,
     content_length: Option<usize>,
-    mut body: Vec<u8>,
+    body: Vec<u8>,
 ) -> Result<Json, (u16, &'static str, String)> {
     let content_len = match content_length {
         Some(len) => len,
@@ -310,39 +146,16 @@ async fn read_lab_json_body(
             0
         }
     };
-    if content_len > MAX_LAB_BODY_BYTES {
-        return Err((
-            413,
-            "Payload Too Large",
-            format!("lab request body exceeds {MAX_LAB_BODY_BYTES} bytes"),
-        ));
-    }
-    if body.len() > content_len {
-        body.truncate(content_len);
-    }
-    let deadline = tokio::time::Instant::now() + HTTP_READ_TIMEOUT;
-    let mut tmp = [0u8; 2048];
-    while body.len() < content_len {
-        let remaining = content_len - body.len();
-        let to_read = remaining.min(tmp.len());
-        let n = match tokio::time::timeout_at(deadline, stream.read(&mut tmp[..to_read])).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => {
-                return Err((400, "Bad Request", format!("request body read error: {e}")));
-            }
-            Err(_) => {
-                return Err((400, "Bad Request", "request body read timeout".to_string()));
-            }
-        };
-        if n == 0 {
-            return Err((
-                400,
-                "Bad Request",
-                "truncated HTTP request body".to_string(),
-            ));
-        }
-        body.extend_from_slice(&tmp[..n]);
-    }
+    let body = read_body_fixed_bounded(stream, body, content_len, MAX_LAB_BODY_BYTES)
+        .await
+        .map_err(|e| match e {
+            BodyReadError::TooLarge => (
+                413,
+                "Payload Too Large",
+                format!("lab request body exceeds {MAX_LAB_BODY_BYTES} bytes"),
+            ),
+            BodyReadError::BadRequest(msg) => (400, "Bad Request", msg),
+        })?;
     if body.is_empty() {
         return Ok(json!({}));
     }
@@ -381,21 +194,7 @@ pub(crate) async fn write_http_response(
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-
-    let write_fut = async {
-        stream.write_all(head.as_bytes()).await?;
-        if !body.is_empty() {
-            stream.write_all(body).await?;
-        }
-        stream.flush().await
-    };
-    match tokio::time::timeout(HTTP_WRITE_TIMEOUT, write_fut).await {
-        Ok(res) => res,
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "HTTP response write timeout",
-        )),
-    }
+    write_http_bytes(stream, head.as_bytes(), body, "HTTP response write timeout").await
 }
 
 /// Writes an SSE (`text/event-stream`) HTTP/1.1 header block carrying all mandatory UI security headers.
@@ -409,17 +208,7 @@ pub(crate) async fn write_sse_head(stream: &mut TcpStream) -> Result<(), std::io
          {}\r\n",
         security_headers_block()
     );
-    let write_fut = async {
-        stream.write_all(head.as_bytes()).await?;
-        stream.flush().await
-    };
-    match tokio::time::timeout(HTTP_WRITE_TIMEOUT, write_fut).await {
-        Ok(res) => res,
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "SSE header write timeout",
-        )),
-    }
+    write_http_bytes(stream, head.as_bytes(), &[], "SSE header write timeout").await
 }
 
 /// Writes a JSON HTTP/1.1 response carrying all mandatory UI security headers.
@@ -449,7 +238,7 @@ async fn handle_connection(
     allow_non_loopback: bool,
     stop_rx: watch::Receiver<bool>,
 ) {
-    let parsed = match read_http_head(&mut stream).await {
+    let parsed = match read_http_head_with_policy(&mut stream, UI_HEAD_POLICY).await {
         Ok(h) => h,
         Err(HeadReadError::EmptyEof) => return,
         Err(HeadReadError::HeadersTooLarge) => {
@@ -539,9 +328,9 @@ async fn handle_connection(
         return;
     }
 
-    let (raw_path, raw_query) = match parsed.target.split_once('?') {
+    let (raw_path, raw_query) = match parsed.path.split_once('?') {
         Some((p, q)) => (p, Some(q)),
-        None => (parsed.target.as_str(), None),
+        None => (parsed.path.as_str(), None),
     };
 
     // [CANTON-NOTE: INVARIANT] Isolated In-Memory Lab routes (`/api/v1/lab/*`) never touch live
@@ -582,8 +371,7 @@ async fn handle_connection(
                 return;
             }
             let payload =
-                match read_lab_json_body(&mut stream, parsed.content_length, parsed.body_prefix)
-                    .await
+                match read_lab_json_body(&mut stream, parsed.content_length, parsed.leftover).await
                 {
                     Ok(v) => v,
                     Err((st, reason, msg)) => {

@@ -563,12 +563,16 @@ fn update(service: &ExecutionService, req: &HttpRequest, id: &str) -> HttpRespon
     if paths.is_empty() {
         return invalid_update("The update mask contains no entries");
     }
-    // `id` and `identity_provider_id` name fields that cannot change here; Canton accepts them (measured for `id`)
-    const KNOWN: [&str; 5] = [
+    // [CANTON-NOTE: SEMANTICS] Canton 3.7.2 `UpdateRequestsPaths.UserPaths.fullUpdateTrie` allows
+    // `metadata` as a valid subtree path (covering `metadata.annotations` and `metadata.resource_version`),
+    // matching `local_metadata` on party updates. `id` and `identity_provider_id` are accepted as no-ops.
+    const KNOWN: [&str; 7] = [
         "id",
         "primary_party",
         "is_deactivated",
+        "metadata",
         "metadata.annotations",
+        "metadata.resource_version",
         "identity_provider_id",
     ];
     if let Some(bad) = paths.iter().find(|p| !KNOWN.contains(p)) {
@@ -609,7 +613,7 @@ fn update(service: &ExecutionService, req: &HttpRequest, id: &str) -> HttpRespon
             }
             "is_deactivated" => rec.deactivated = user["isDeactivated"].as_bool().unwrap_or(false),
             // annotations merge: a key with an empty value is removed, the others are set; the rest stay
-            "metadata.annotations" => {
+            "metadata" | "metadata.annotations" => {
                 for (k, v) in user
                     .pointer("/metadata/annotations")
                     .and_then(Json::as_object)
@@ -643,21 +647,7 @@ fn scope(req: &HttpRequest) -> String {
 
 /// Canton hides whether a user exists in another provider: a scope mismatch is a generic "security-sensitive" 403.
 fn security_error() -> HttpResponse {
-    HttpResponse::json(
-        403,
-        &json!({
-            "code": "NA",
-            "cause": "A security-sensitive error has been received",
-            "correlationId": "00000000000000000000000000000000",
-            "traceId": "00000000000000000000000000000000",
-            "context": {},
-            "resources": [],
-            "errorCategory": -1,
-            "grpcCodeValue": 7,
-            "retryInfo": null,
-            "definiteAnswer": null
-        }),
-    )
+    crate::auth::security_error(403)
 }
 
 /// `PATCH /v2/users/{id}/identity-provider-id`: moves a user from one identity provider to another.

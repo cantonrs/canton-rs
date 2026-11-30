@@ -31,8 +31,7 @@ use super::external_party::{
 };
 use super::values::lapi_to_lf_and_json;
 use super::{
-    fail_execute, fail_max_record_time, invalid_arg, logical_synchronizer, party_abbrev,
-    synchronizer_matches,
+    fail_execute, fail_max_record_time, logical_synchronizer, party_abbrev, synchronizer_matches,
 };
 
 fn gc_from_v1_create(
@@ -516,7 +515,40 @@ pub fn execute(service: &ExecutionService, body: &Json, endpoint: &str) -> HttpR
     };
     let scheme = match parse_hashing_scheme(body.get("hashingSchemeVersion"), false) {
         Ok(s) => s,
-        Err(e) => return invalid_arg(e),
+        Err(super::external_party::HashingSchemeError::Missing) => {
+            return crate::v2_commands::canton_error(
+                crate::v2_commands::Kind::Ctx {
+                    submission: false,
+                    definite: false,
+                    field: Some("hashing_scheme_version"),
+                    retry: None,
+                },
+                400,
+                "MISSING_FIELD",
+                "The submitted command is missing a mandatory field: hashing_scheme_version".into(),
+                8,
+                3,
+                json!([]),
+            );
+        }
+        Err(super::external_party::HashingSchemeError::Invalid(reason)) => {
+            return crate::v2_commands::canton_error(
+                crate::v2_commands::Kind::Ctx {
+                    submission: false,
+                    definite: false,
+                    field: Some("hashing_scheme_version"),
+                    retry: None,
+                },
+                400,
+                "INVALID_FIELD",
+                format!(
+                    "The submitted command has a field with invalid value: Invalid field hashing_scheme_version: {reason}"
+                ),
+                8,
+                3,
+                json!([]),
+            );
+        }
     };
 
     let Some(tx) = prepared.transaction.as_ref() else {

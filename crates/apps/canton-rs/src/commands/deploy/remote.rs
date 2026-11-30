@@ -49,15 +49,7 @@ impl ParticipantRemoteState {
 
 /// Percent-encodes one URI path segment (`userId`, `packageId`, etc.).
 pub(crate) fn percent_encode_segment(raw: &str) -> String {
-    raw.bytes()
-        .flat_map(|b| {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                vec![b as char]
-            } else {
-                format!("%{b:02X}").chars().collect()
-            }
-        })
-        .collect()
+    crate::commands::util::percent_encode_rfc3986(raw)
 }
 
 /// Checks via read-only calls whether `pkg_id` is uploaded and vetted on `participant`.

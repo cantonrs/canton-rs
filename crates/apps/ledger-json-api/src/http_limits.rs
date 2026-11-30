@@ -148,15 +148,113 @@ impl Deadline {
         len: usize,
     ) -> Result<Vec<u8>, ReadError> {
         let mut body = Vec::with_capacity(len.min(64 * 1024));
-        while body.len() < len {
+        self.read_exact_into(reader, len, &mut body)?;
+        Ok(body)
+    }
+
+    fn read_exact_into<R: Read>(
+        &self,
+        reader: &mut BufReader<R>,
+        len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ReadError> {
+        let target = out.len().saturating_add(len);
+        while out.len() < target {
             self.check()?;
             let available = reader.fill_buf()?;
             if available.is_empty() {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "body cut short").into());
             }
-            let take = available.len().min(len - body.len());
-            body.extend_from_slice(&available[..take]);
+            let take = available.len().min(target - out.len());
+            out.extend_from_slice(&available[..take]);
             reader.consume(take);
+        }
+        Ok(())
+    }
+
+    /// Reads an RFC 9112 §7.1 `Transfer-Encoding: chunked` request body within the deadline,
+    /// enforcing `max_body_bytes` (413) and `max_headers` on trailing headers (431).
+    pub(crate) fn read_chunked_body<R: Read>(
+        &self,
+        reader: &mut BufReader<R>,
+    ) -> Result<Vec<u8>, ReadError> {
+        let mut body = Vec::new();
+        loop {
+            let line = self.read_line(reader)?;
+            if line.is_empty() {
+                return Err(
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "chunked body cut short").into(),
+                );
+            }
+            let Some(size_line) = line.strip_suffix("\r\n") else {
+                return Err(ReadError::Refused {
+                    status: 400,
+                    message: "Malformed chunked encoding: expected CRLF after chunk size"
+                        .to_string(),
+                });
+            };
+            // RFC 9112 §7.1.1: `chunk-size [ chunk-ext ]`, optional BWS before `;`.
+            let size_hex = size_line
+                .split_once(';')
+                .map_or(size_line, |(s, _)| s)
+                .trim_end_matches([' ', '\t']);
+            if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ReadError::Refused {
+                    status: 400,
+                    message: "Malformed chunked encoding: invalid chunk size".to_string(),
+                });
+            }
+            let chunk_size =
+                usize::from_str_radix(size_hex, 16).map_err(|_| ReadError::Refused {
+                    status: 400,
+                    message: "Malformed chunked encoding: chunk size overflow".to_string(),
+                })?;
+            if chunk_size == 0 {
+                // Consume optional trailer section terminated by an empty CRLF line.
+                for trailer_count in 0.. {
+                    let trailer = self.read_line(reader)?;
+                    if trailer == "\r\n" {
+                        break;
+                    }
+                    if trailer.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "chunked body missing terminating CRLF",
+                        )
+                        .into());
+                    }
+                    if !trailer.ends_with("\r\n") {
+                        return Err(ReadError::Refused {
+                            status: 400,
+                            message: "Malformed chunked encoding: invalid trailer line".to_string(),
+                        });
+                    }
+                    if trailer_count >= self.limits.max_headers {
+                        return Err(self.too_many_headers());
+                    }
+                }
+                break;
+            }
+            let Some(new_len) = body.len().checked_add(chunk_size) else {
+                return Err(ReadError::Refused {
+                    status: 413,
+                    message: format!(
+                        "Chunked request body exceeds the configured limit of {} bytes",
+                        self.limits.max_body_bytes
+                    ),
+                });
+            };
+            self.admit_body(new_len)?;
+            self.read_exact_into(reader, chunk_size, &mut body)?;
+            let mut crlf = Vec::with_capacity(2);
+            self.read_exact_into(reader, 2, &mut crlf)?;
+            if crlf != b"\r\n" {
+                return Err(ReadError::Refused {
+                    status: 400,
+                    message: "Malformed chunked encoding: expected CRLF after chunk data"
+                        .to_string(),
+                });
+            }
         }
         Ok(body)
     }

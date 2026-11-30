@@ -527,7 +527,7 @@ impl ExecutionService {
         if known.is_empty() {
             root_event_ids = child_event_ids;
         }
-        if created_contracts.is_empty() && known.is_empty() && tx.events.is_empty() {
+        if created_contracts.is_empty() && known.is_empty() {
             return Ok(());
         }
         // [CANTON-NOTE: SEMANTICS] R-13k: Canton Ledger API `updateId` is the transaction's

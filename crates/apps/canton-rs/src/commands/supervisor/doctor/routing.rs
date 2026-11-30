@@ -118,23 +118,7 @@ pub fn build_routing_request_body(
     })
 }
 
-fn canonicalize_json(value: Json) -> Json {
-    match value {
-        Json::Object(map) => {
-            let sorted: BTreeMap<String, Json> = map
-                .into_iter()
-                .map(|(k, v)| (k, canonicalize_json(v)))
-                .collect();
-            let mut out = serde_json::Map::new();
-            for (k, v) in sorted {
-                out.insert(k, v);
-            }
-            Json::Object(out)
-        }
-        Json::Array(items) => Json::Array(items.into_iter().map(canonicalize_json).collect()),
-        other => other,
-    }
-}
+use crate::commands::util::canonicalize_json;
 
 /// Normalizes collections and nested extension fields for byte-deterministic output (`DG4-05`).
 pub fn canonicalize_envelope(envelope: &mut RoutingDiagnosisEnvelope) {

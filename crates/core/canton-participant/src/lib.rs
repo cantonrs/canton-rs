@@ -13,6 +13,8 @@ pub mod acs_commitment;
 #[cfg(feature = "sequencer-grpc")]
 pub mod acs_commitment_runtime;
 pub mod audit_capsule;
+#[cfg(feature = "sequencer-grpc")]
+pub mod bft_sequencer_pool;
 pub mod cold_archive;
 #[cfg(feature = "sequencer-grpc")]
 pub mod confirmation_wire;

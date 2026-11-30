@@ -504,6 +504,18 @@ impl ConsensusNode {
 
     /// The view change finished with a `NewView` (`SegmentState.completeViewChange`): blocks the new view's certificates have completed are ordered, the others
     /// start over in the new view with the pre-prepare the new view carries.
+    ///
+    /// [CANTON-NOTE: SEMANTICS] Canton 3.7.2 `SegmentState.completeViewChange`
+    /// (`SegmentState.scala:887-955`) and `IssSegmentModule` (`IssSegmentModule.scala:819-860`):
+    /// `SegmentState` is bound to a single epoch and emits `ViewChangeCompleted` for that epoch
+    /// (`completeViewChangeResult ++ completedBlockResults ++ postViewChangeResults ++ futureMessageQueueResults`,
+    /// `SegmentState.scala:946-954`) before `CompletedBlock` results advance the epoch in
+    /// `IssConsensusModule.setNewEpochState` (`IssConsensusModule.scala:750-795`). Because
+    /// `ConsensusNode` advances `self.epoch` synchronously inside `order_with_commit_certificate`
+    /// (and `advance`), we update the segment's view-change state and emit `ViewChangeCompleted`
+    /// with the captured `epoch` before ordering blocks, and return immediately whenever
+    /// `self.epoch.info.number != epoch` so no stale `segment` index or old-epoch `slots` leak
+    /// into the newly started epoch.
     fn complete_view_change(
         &mut self,
         segment: usize,
@@ -527,7 +539,24 @@ impl ConsensusNode {
             })
             .collect();
         let certs = Self::certificate_per_block(&decoded);
+        let epoch = self.epoch.info.number;
         let slots = self.epoch.segments[segment].slots.clone();
+        let timeout = self.timeout_for_view(view);
+        let already_complete = self.segment_complete(segment);
+        let seg = &mut self.segments[segment];
+        seg.in_view_change = false;
+        seg.strong_quorum_seen = false;
+        seg.timer_deadline_ms = if already_complete {
+            None
+        } else {
+            Some(now_ms + timeout)
+        };
+        seg.view_changes.retain(|v, _| *v >= view);
+        self.push_event(Event::ViewChangeCompleted {
+            epoch,
+            first_block: slots[0],
+            view,
+        });
         // a block that is complete stays; the others begin the new view
         for block in &slots {
             if self.is_ordered(*block) {
@@ -537,6 +566,9 @@ impl ConsensusNode {
                 certs.get(block).and_then(|c| c.certificate.clone())
             {
                 self.order_with_commit_certificate(*block, c, now_ms, 0, out);
+                if self.epoch.info.number != epoch {
+                    return;
+                }
                 continue;
             }
             let state = self.blocks.entry(*block).or_default();
@@ -546,17 +578,6 @@ impl ConsensusNode {
             state.commits.clear();
             state.commit_sent = false;
         }
-        let timeout = self.timeout_for_view(view);
-        let seg = &mut self.segments[segment];
-        seg.in_view_change = false;
-        seg.strong_quorum_seen = false;
-        seg.timer_deadline_ms = Some(now_ms + timeout);
-        seg.view_changes.retain(|v, _| *v >= view);
-        self.push_event(Event::ViewChangeCompleted {
-            epoch: self.epoch.info.number,
-            first_block: slots[0],
-            view,
-        });
         // the proposals the new view carries, as pre-prepares of the blocks that are not complete
         for (block, signed) in slots.iter().zip(&nv.pre_prepares) {
             if self.is_ordered(*block) {
@@ -570,11 +591,17 @@ impl ConsensusNode {
         }
         for block in &slots {
             self.advance(*block, now_ms, now_ms as i64 * 1000, out);
+            if self.epoch.info.number != epoch {
+                return;
+            }
         }
         // the votes of this view that came while it was being installed
         let queued = self.segments[segment].future.drain();
         for message in queued {
             self.accept(message, now_ms, now_ms as i64 * 1000, out);
+            if self.epoch.info.number != epoch {
+                return;
+            }
         }
     }
 }

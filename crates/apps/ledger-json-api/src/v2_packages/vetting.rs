@@ -28,7 +28,7 @@ fn format_vetting_timestamp(micros: i64) -> String {
 /// Ensures every DAR loaded into `v2_state().loaded_dars` (e.g. boot `--dar` or restored DARs)
 /// has its constituent DALF packages registered in `v2_state().packages` so metadata lookup and
 /// vetting updates can resolve them.
-fn hydrate_loaded_dars_into_packages(service: &ExecutionService, default_vetted: bool) {
+pub(super) fn hydrate_loaded_dars_into_packages(service: &ExecutionService, default_vetted: bool) {
     let loaded_dars = service
         .v2_state()
         .loaded_dars
@@ -89,6 +89,7 @@ fn hydrate_loaded_dars_into_packages(service: &ExecutionService, default_vetted:
                     payload,
                     name,
                     version,
+                    known_since: crate::v2_commands::now_rfc3339(),
                     vetted: default_vetted,
                     valid_from: None,
                     valid_until: None,
@@ -147,6 +148,7 @@ pub(crate) fn sync_v2_packages_from_topology(
                     payload: Vec::new(),
                     name,
                     version,
+                    known_since: crate::v2_commands::now_rfc3339(),
                     vetted: true,
                     valid_from: vf.clone(),
                     valid_until: vu.clone(),
@@ -332,6 +334,7 @@ pub(crate) fn adopt_dar_packages(
                 version: meta
                     .and_then(|d| d.package_version.clone())
                     .unwrap_or_default(),
+                known_since: crate::v2_commands::now_rfc3339(),
                 vetted: true,
                 valid_from: None,
                 valid_until: None,

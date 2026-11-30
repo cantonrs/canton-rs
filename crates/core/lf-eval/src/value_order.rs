@@ -49,8 +49,9 @@ fn push_sequences<'v>(
     (x_len, y_len): (usize, usize),
 ) {
     stack.push(Pending::Lengths(x_len, y_len));
-    let pairs: Vec<Pending<'v>> = xs.zip(ys).map(|(x, y)| Pending::Pair(x, y)).collect();
-    stack.extend(pairs.into_iter().rev());
+    let start = stack.len();
+    stack.extend(xs.zip(ys).map(|(x, y)| Pending::Pair(x, y)));
+    stack[start..].reverse();
 }
 
 /// Pushes `pairs` so that they pop in order.
@@ -58,12 +59,42 @@ fn push_rev<'v>(
     stack: &mut Vec<(&'v Value, &'v Value)>,
     pairs: impl Iterator<Item = (&'v Value, &'v Value)>,
 ) {
-    let pairs: Vec<_> = pairs.collect();
-    stack.extend(pairs.into_iter().rev());
+    let start = stack.len();
+    stack.extend(pairs);
+    stack[start..].reverse();
 }
 
 fn map_items(entries: &[(Value, Value)]) -> impl Iterator<Item = &Value> {
     entries.iter().flat_map(|(k, v)| [k, v])
+}
+
+/// Fast-path comparison for leaf scalar values without allocating a traversal stack.
+#[inline]
+fn compare_scalar(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    Some(match (a, b) {
+        (Value::Int64(x), Value::Int64(y)) => x.cmp(y),
+        (Value::Text(x), Value::Text(y))
+        | (Value::Party(x), Value::Party(y))
+        | (Value::ContractId(x), Value::ContractId(y)) => x.cmp(y),
+        (
+            Value::Numeric {
+                coeff: x,
+                scale: sx,
+            },
+            Value::Numeric {
+                coeff: y,
+                scale: sy,
+            },
+        ) if sx == sy => x.cmp(y),
+        (Value::BigNumeric(x), Value::BigNumeric(y)) => x.cmp_value(y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Unit, Value::Unit) => Ordering::Equal,
+        (Value::Enum { constructor: x, .. }, Value::Enum { constructor: y, .. }) if x == y => {
+            Ordering::Equal
+        }
+        _ => return None,
+    })
 }
 
 /// Daml's total order on comparable values. Numerics compare only at the same scale. Different constructors of a
@@ -72,6 +103,9 @@ fn map_items(entries: &[(Value, Value)]) -> impl Iterator<Item = &Value> {
 /// [CANTON-NOTE: WHY] Like Speedy's `svalue.Ordering`, the walk keeps its own stack, so a deeply nested value cannot
 /// overflow the Rust stack.
 pub fn compare_values(a: &Value, b: &Value) -> Result<std::cmp::Ordering, EvalError> {
+    if let Some(ord) = compare_scalar(a, b) {
+        return Ok(ord);
+    }
     use std::cmp::Ordering;
     let mut stack = vec![Pending::Pair(a, b)];
     while let Some(next) = stack.pop() {
@@ -200,9 +234,57 @@ pub fn compare_values(a: &Value, b: &Value) -> Result<std::cmp::Ordering, EvalEr
 /// Structural equality (`EQUAL`). Unlike ordering, values of different variant or enum constructors are simply
 /// unequal. Walks with its own stack, like [`compare_values`].
 pub fn values_equal(a: &Value, b: &Value) -> Result<bool, EvalError> {
+    match (a, b) {
+        (Value::Int64(x), Value::Int64(y)) => return Ok(x == y),
+        (Value::Text(x), Value::Text(y))
+        | (Value::Party(x), Value::Party(y))
+        | (Value::ContractId(x), Value::ContractId(y)) => return Ok(x == y),
+        (
+            Value::Numeric {
+                coeff: x,
+                scale: sx,
+            },
+            Value::Numeric {
+                coeff: y,
+                scale: sy,
+            },
+        ) if sx == sy => return Ok(x == y),
+        (Value::BigNumeric(x), Value::BigNumeric(y)) => return Ok(x == y),
+        (Value::Bool(x), Value::Bool(y)) => return Ok(x == y),
+        (Value::Unit, Value::Unit) => return Ok(true),
+        (Value::Enum { constructor: x, .. }, Value::Enum { constructor: y, .. }) => {
+            return Ok(x == y)
+        }
+        (Value::List(x), Value::List(y)) if x.len() != y.len() => return Ok(false),
+        (Value::Record { fields: x, .. }, Value::Record { fields: y, .. })
+        | (Value::Struct(x), Value::Struct(y))
+            if x.len() != y.len() =>
+        {
+            return Ok(false)
+        }
+        (Value::Map(x), Value::Map(y)) if x.len() != y.len() => return Ok(false),
+        _ => {}
+    }
     let mut stack = vec![(a, b)];
     while let Some((a, b)) = stack.pop() {
         let equal = match (a, b) {
+            (Value::Int64(x), Value::Int64(y)) => x == y,
+            (Value::Text(x), Value::Text(y))
+            | (Value::Party(x), Value::Party(y))
+            | (Value::ContractId(x), Value::ContractId(y)) => x == y,
+            (
+                Value::Numeric {
+                    coeff: x,
+                    scale: sx,
+                },
+                Value::Numeric {
+                    coeff: y,
+                    scale: sy,
+                },
+            ) if sx == sy => x == y,
+            (Value::BigNumeric(x), Value::BigNumeric(y)) => x == y,
+            (Value::Bool(x), Value::Bool(y)) => x == y,
+            (Value::Unit, Value::Unit) => true,
             (Value::Enum { constructor: x, .. }, Value::Enum { constructor: y, .. }) => x == y,
             (
                 Value::Variant {
@@ -216,12 +298,18 @@ pub fn values_equal(a: &Value, b: &Value) -> Result<bool, EvalError> {
                     ..
                 },
             ) => {
+                if cx != cy {
+                    return Ok(false);
+                }
                 stack.push((x, y));
-                cx == cy
+                true
             }
             (Value::List(x), Value::List(y)) => {
+                if x.len() != y.len() {
+                    return Ok(false);
+                }
                 push_rev(&mut stack, x.iter().zip(y.iter()));
-                x.len() == y.len()
+                true
             }
             (Value::Optional(x), Value::Optional(y)) => match (x, y) {
                 (None, None) => true,
@@ -233,12 +321,18 @@ pub fn values_equal(a: &Value, b: &Value) -> Result<bool, EvalError> {
             },
             (Value::Record { fields: x, .. }, Value::Record { fields: y, .. })
             | (Value::Struct(x), Value::Struct(y)) => {
+                if x.len() != y.len() {
+                    return Ok(false);
+                }
                 push_rev(&mut stack, x.iter().zip(y).map(|((_, p), (_, q))| (p, q)));
-                x.len() == y.len()
+                true
             }
             (Value::Map(x), Value::Map(y)) => {
+                if x.len() != y.len() {
+                    return Ok(false);
+                }
                 push_rev(&mut stack, map_items(x).zip(map_items(y)));
-                x.len() == y.len()
+                true
             }
             (Value::TypeRep { key: x, .. }, Value::TypeRep { key: y, .. }) => {
                 CanonType::parse(x)? == CanonType::parse(y)?
@@ -253,11 +347,13 @@ pub fn values_equal(a: &Value, b: &Value) -> Result<bool, EvalError> {
                     payload: y,
                 },
             ) => {
+                if CanonType::parse(kx)? != CanonType::parse(ky)? {
+                    return Ok(false);
+                }
                 stack.push((x, y));
-                CanonType::parse(kx)? == CanonType::parse(ky)?
+                true
             }
-            (Value::BigNumeric(x), Value::BigNumeric(y)) => x == y,
-            _ => compare_values(a, b)?.is_eq(),
+            _ => return Err(EvalError::unsupported()),
         };
         if !equal {
             return Ok(false);

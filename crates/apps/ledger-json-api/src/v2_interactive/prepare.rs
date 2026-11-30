@@ -718,7 +718,10 @@ pub fn prepare(service: &ExecutionService, body: &Json) -> HttpResponse {
     };
     let scheme = match parse_hashing_scheme(body.get("hashingSchemeVersion"), true) {
         Ok(s) => s,
-        Err(e) => return invalid_arg(e),
+        Err(super::external_party::HashingSchemeError::Missing) => {
+            return invalid_arg("missing hashingSchemeVersion");
+        }
+        Err(super::external_party::HashingSchemeError::Invalid(e)) => return invalid_arg(e),
     };
     let max_record_time = body
         .get("maxRecordTime")
@@ -923,6 +926,32 @@ pub fn prepare(service: &ExecutionService, body: &Json) -> HttpResponse {
             },
         );
 
+    let verbose_hashing = body
+        .get("verboseHashing")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    let hashing_details = if verbose_hashing {
+        let tx = prepared.transaction.as_ref();
+        let meta = prepared.metadata.as_ref();
+        let tx_version = tx.map_or("", |t| t.version.as_str());
+        let root_count = tx.map_or(0, |t| t.roots.len());
+        let node_count = tx.map_or(0, |t| t.nodes.len());
+        let input_count = meta.map_or(0, |m| m.input_contracts.len());
+        let hash_hex = hex::encode(hash_bytes);
+        Json::String(format!(
+            "hashingSchemeVersion={}, txVersion={}, synchronizerId={}, commandId={}, roots={}, nodes={}, inputContracts={}, hash={hash_hex}",
+            hashing_scheme_name(scheme),
+            tx_version,
+            synchronizer_id,
+            command_id,
+            root_count,
+            node_count,
+            input_count,
+        ))
+    } else {
+        Json::Null
+    };
+
     let prepared_b64 = base64(&prepared.encode_to_vec());
     let hash_b64 = base64(&hash_bytes);
     HttpResponse::json(
@@ -931,7 +960,7 @@ pub fn prepare(service: &ExecutionService, body: &Json) -> HttpResponse {
             "preparedTransaction": prepared_b64,
             "preparedTransactionHash": hash_b64,
             "hashingSchemeVersion": hashing_scheme_name(scheme),
-            "hashingDetails": null,
+            "hashingDetails": hashing_details,
             "costEstimation": crate::cost_estimation::cost_estimation_json(&estimate)
         }),
     )

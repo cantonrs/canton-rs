@@ -136,24 +136,10 @@ pub(super) fn query_limit(
     Ok(parsed.min(MAX_UI_PAGE_LIMIT))
 }
 
-fn parse_u64_json(v: Option<&Json>) -> Option<u64> {
-    v.and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse::<u64>().ok()))
-}
+use crate::commands::util::parse_u64_json;
 
 fn canonical_template_id(val: Option<&Json>) -> String {
-    let Some(v) = val else {
-        return "<unknown>".to_string();
-    };
-    if let Some(s) = v.as_str() {
-        return s.to_string();
-    }
-    if let Some(obj) = v.as_object() {
-        let pkg = obj.get("packageId").and_then(Json::as_str).unwrap_or("");
-        let m = obj.get("moduleName").and_then(Json::as_str).unwrap_or("");
-        let e = obj.get("entityName").and_then(Json::as_str).unwrap_or("");
-        return format!("{pkg}:{m}:{e}");
-    }
-    "<unknown>".to_string()
+    crate::commands::util::canonical_template_id_or(val, "<unknown>")
 }
 
 pub(super) fn validate_path_param(raw: &str, label: &str) -> Result<String, String> {

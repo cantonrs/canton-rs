@@ -43,6 +43,10 @@ pub struct ParticipantRunArgs {
     #[arg(long, default_value = "da::default")]
     pub domain_id: String,
 
+    /// Bind host for Ledger API / gRPC / Admin API listeners.
+    #[arg(short = 'H', long, default_value = "127.0.0.1")]
+    pub host: String,
+
     /// Bind port for Ledger API.
     #[arg(short, long, default_value_t = 5011)]
     pub port: u16,
@@ -64,6 +68,50 @@ pub struct ParticipantRunArgs {
     /// The alias of the synchronizer of `--sequencer` when `--also-sequencer` is used.
     #[arg(long, default_value = "sync0")]
     pub sequencer_alias: String,
+
+    /// Custom PEM CA certificate file to verify the `--sequencer` TLS server certificate (requires an `https://` sequencer URL).
+    #[arg(long, requires = "sequencer")]
+    pub sequencer_ca_cert: Option<std::path::PathBuf>,
+
+    /// Optional SNI / certificate domain override for `--sequencer` TLS verification (defaults to the `--sequencer` URL host when `--sequencer-ca-cert` is set).
+    #[arg(long, requires = "sequencer")]
+    pub sequencer_tls_domain: Option<String>,
+
+    /// Also serve the Ledger API v2 gRPC server on this port alongside the HTTP JSON API.
+    #[arg(long)]
+    pub grpc_port: Option<u16>,
+
+    /// Also serve the participant Admin API (gRPC) on this port alongside the HTTP JSON API.
+    #[arg(long)]
+    pub admin_port: Option<u16>,
+
+    /// Fixed bearer token protecting the participant Admin API (`--admin-port`; prefer `CANTON_RS_ADMIN_TOKEN`).
+    #[arg(long, env = "CANTON_RS_ADMIN_TOKEN", hide_env_values = true)]
+    pub admin_token: Option<String>,
+
+    /// Require JWT bearer tokens signed with this HMAC-SHA256 secret (propagated to Ledger API and Admin API).
+    #[arg(long, group = "participant_jwt_auth")]
+    pub jwt_hmac_secret: Option<String>,
+
+    /// Read the HMAC-SHA256 secret from a private file (propagated to Ledger API and Admin API).
+    #[arg(
+        long,
+        group = "participant_jwt_auth",
+        conflicts_with_all = ["jwt_hmac_secret", "auth_cert"]
+    )]
+    pub jwt_hmac_secret_file: Option<std::path::PathBuf>,
+
+    /// Require RS256 bearer tokens checked against this PEM certificate (propagated to Ledger API and Admin API).
+    #[arg(
+        long,
+        group = "participant_jwt_auth",
+        conflicts_with = "jwt_hmac_secret"
+    )]
+    pub auth_cert: Option<std::path::PathBuf>,
+
+    /// Expected JWT `aud` claim when JWT auth flags are configured.
+    #[arg(long, requires = "participant_jwt_auth")]
+    pub jwt_audience: Option<String>,
 
     /// The package name of the DAR (what a contract's hash is computed with), for `--sequencer`;
     /// defaults to the loaded DAR's package name.
@@ -125,16 +173,29 @@ pub fn execute_participant(args: ParticipantArgs) -> Result<(), String> {
             Ok(())
         }
         Some(ParticipantAction::Run(run_args)) if run_args.sequencer.is_some() => {
+            if run_args.admin_port.is_some() {
+                let has_cli_admin_auth = run_args
+                    .admin_token
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty())
+                    || run_args.jwt_hmac_secret.is_some()
+                    || run_args.jwt_hmac_secret_file.is_some()
+                    || run_args.auth_cert.is_some();
+                ledger_json_api::cli::validate_admin_bind_policy(
+                    &run_args.host,
+                    has_cli_admin_auth,
+                )?;
+            }
             // [CANTON-NOTE: SEMANTICS] A participant that serves: it registers with the synchronizer, hosts the parties its clients allocate and
             // answers the Ledger API until the process is stopped. `--dar` is optional (M-001): without it, the participant starts with an empty
             // package store and accepts later DAR uploads via `/v2/packages`.
             ledger_json_api::cli::serve(ledger_json_api::cli::ServeArgs {
-                host: "127.0.0.1".into(),
+                host: run_args.host.clone(),
                 port: run_args.port,
-                jwt_hmac_secret: None,
-                jwt_hmac_secret_file: None,
-                auth_cert: None,
-                jwt_audience: None,
+                jwt_hmac_secret: run_args.jwt_hmac_secret.clone(),
+                jwt_hmac_secret_file: run_args.jwt_hmac_secret_file.clone(),
+                auth_cert: run_args.auth_cert.clone(),
+                jwt_audience: run_args.jwt_audience.clone(),
                 jwt_audience_self: false,
                 participant_id_file: None,
                 jwt_max_lifetime_seconds: None,
@@ -156,6 +217,8 @@ pub fn execute_participant(args: ParticipantArgs) -> Result<(), String> {
                 sequencer: run_args.sequencer.clone(),
                 also_sequencer: run_args.also_sequencer.clone(),
                 sequencer_alias: run_args.sequencer_alias.clone(),
+                sequencer_ca_cert: run_args.sequencer_ca_cert.clone(),
+                sequencer_tls_domain: run_args.sequencer_tls_domain.clone(),
                 participant_name: run_args.participant_id.clone(),
                 package_name: run_args.package_name.clone(),
                 state_dir: run_args.state_dir.clone(),
@@ -167,12 +230,36 @@ pub fn execute_participant(args: ParticipantArgs) -> Result<(), String> {
                 official_topology_url: Vec::new(),
                 log_encoder: ledger_json_api::canton_log::LogEncoder::Text,
                 host_adopted_parties: false,
-                grpc_port: None,
+                grpc_port: run_args.grpc_port,
                 with_grpc: false,
-                admin_port: None,
+                admin_port: run_args.admin_port,
+                admin_token: run_args.admin_token.clone(),
                 with_admin_api: false,
-                grpc_server: None,
-                admin_server: None,
+                grpc_server: Some(ledger_json_api::cli::GrpcServer(std::sync::Arc::new(
+                    |service, host, port| {
+                        ledger_grpc_api::cli::serve_in_background(
+                            service,
+                            host,
+                            port,
+                            ledger_json_api::cli::BannerSink(std::sync::Arc::new(|line| {
+                                eprintln!("{line}")
+                            })),
+                        )
+                    },
+                ))),
+                admin_server: Some(ledger_json_api::cli::AdminServer(std::sync::Arc::new(
+                    |service, host, port, auth| {
+                        ledger_grpc_api::cli::serve_admin_in_background(
+                            service,
+                            host,
+                            port,
+                            auth,
+                            ledger_json_api::cli::BannerSink(std::sync::Arc::new(|line| {
+                                eprintln!("{line}")
+                            })),
+                        )
+                    },
+                ))),
                 exex_jsonl: run_args.exex_jsonl.clone(),
                 exex_parties: run_args.exex_parties.clone(),
                 exex_zero_payload: run_args.exex_zero_payload,
@@ -235,5 +322,119 @@ pub fn execute_participant(args: ParticipantArgs) -> Result<(), String> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{execute_participant, ParticipantAction, ParticipantArgs};
+    use clap::Parser;
+    use std::path::Path;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        participant: ParticipantArgs,
+    }
+
+    #[test]
+    fn parse_participant_run_custom_ca_tls_and_ports() {
+        let parsed = TestCli::try_parse_from([
+            "participant",
+            "run",
+            "--sequencer",
+            "https://localhost:15501",
+            "--sequencer-ca-cert",
+            "/tmp/ca.pem",
+            "--sequencer-tls-domain",
+            "localhost",
+            "--port",
+            "15605",
+            "--grpc-port",
+            "15606",
+            "--admin-port",
+            "15607",
+        ])
+        .expect("parse participant run with TLS and gRPC/admin ports");
+
+        let Some(ParticipantAction::Run(run)) = parsed.participant.action else {
+            panic!("expected ParticipantAction::Run");
+        };
+        assert_eq!(run.sequencer.as_deref(), Some("https://localhost:15501"));
+        assert_eq!(
+            run.sequencer_ca_cert.as_deref(),
+            Some(Path::new("/tmp/ca.pem"))
+        );
+        assert_eq!(run.sequencer_tls_domain.as_deref(), Some("localhost"));
+        assert_eq!(run.port, 15605);
+        assert_eq!(run.grpc_port, Some(15606));
+        assert_eq!(run.admin_port, Some(15607));
+    }
+
+    #[test]
+    fn parse_participant_run_rejects_ca_cert_without_sequencer() {
+        let err =
+            TestCli::try_parse_from(["participant", "run", "--sequencer-ca-cert", "/tmp/ca.pem"])
+                .err()
+                .expect("clap must reject --sequencer-ca-cert without --sequencer");
+        assert!(
+            err.to_string().contains("--sequencer"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn execute_participant_rejects_missing_ca_cert_before_binding() {
+        let parsed = TestCli::try_parse_from([
+            "participant",
+            "run",
+            "--sequencer",
+            "https://localhost:15501",
+            "--sequencer-ca-cert",
+            "/nonexistent/canton-rs-missing-ca.pem",
+            "--port",
+            "0",
+        ])
+        .expect("parse participant run");
+
+        let err = execute_participant(parsed.participant)
+            .expect_err("missing CA cert must fail loudly upfront");
+        assert!(
+            err.contains("cannot read --sequencer-ca-cert"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn execute_participant_rejects_http_sequencer_with_ca_cert_before_binding() {
+        let dir =
+            std::env::temp_dir().join(format!("canton-rs-cli-wiring-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let ca_path = dir.join("ca.pem");
+        std::fs::write(
+            &ca_path,
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write dummy ca");
+
+        let parsed = TestCli::try_parse_from([
+            "participant",
+            "run",
+            "--sequencer",
+            "http://localhost:15501",
+            "--sequencer-ca-cert",
+            ca_path.to_str().expect("utf8 path"),
+            "--port",
+            "0",
+        ])
+        .expect("parse participant run");
+
+        let err = execute_participant(parsed.participant)
+            .expect_err("http:// sequencer with --sequencer-ca-cert must fail loudly upfront");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            err.contains("requires an https://"),
+            "unexpected error: {err}"
+        );
     }
 }

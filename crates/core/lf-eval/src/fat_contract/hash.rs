@@ -12,25 +12,30 @@ use super::{
     TAG_TIMESTAMP, TAG_UNIT, TAG_VARIANT, TYPED_NORMAL_FORM_VERSION,
 };
 
-fn big_int_to_java_bytes(n: i128) -> Vec<u8> {
+fn big_int_to_java_bytes_into(n: i128, buf: &mut [u8; 17]) -> usize {
     if n == 0 {
-        return vec![0];
+        buf[0] = 0;
+        return 1;
     }
     let raw = n.to_be_bytes();
     if n > 0 {
         let start = raw.iter().position(|&b| b != 0).unwrap_or(15);
-        let mut out = Vec::with_capacity(16 - start + 1);
+        let mut len = 0;
         if (raw[start] & 0x80) != 0 {
-            out.push(0);
+            buf[0] = 0;
+            len = 1;
         }
-        out.extend_from_slice(&raw[start..]);
-        out
+        let slice = &raw[start..];
+        buf[len..len + slice.len()].copy_from_slice(slice);
+        len + slice.len()
     } else {
         let mut start = 0;
         while start + 1 < 16 && raw[start] == 0xff && (raw[start + 1] & 0x80) != 0 {
             start += 1;
         }
-        raw[start..].to_vec()
+        let slice = &raw[start..];
+        buf[..slice.len()].copy_from_slice(slice);
+        slice.len()
     }
 }
 
@@ -66,9 +71,9 @@ fn hash_str(h: &mut Sha256, s: &str) {
 }
 
 fn hash_dotted_name(h: &mut Sha256, dotted: &str) {
-    let segs: Vec<&str> = dotted.split('.').collect();
-    h.update((segs.len() as i32).to_be_bytes());
-    for seg in segs {
+    let count = dotted.bytes().filter(|&b| b == b'.').count() + 1;
+    h.update((count as i32).to_be_bytes());
+    for seg in dotted.split('.') {
         hash_str(h, seg);
     }
 }
@@ -108,7 +113,9 @@ fn hash_typed_svalue(
                 None => *coeff,
             };
             h.update([TAG_NUMERIC]);
-            hash_bytes(h, &big_int_to_java_bytes(unscaled));
+            let mut buf = [0u8; 17];
+            let len = big_int_to_java_bytes_into(unscaled, &mut buf);
+            hash_bytes(h, &buf[..len]);
         }
         (LfType::Party, Value::Party(p)) => {
             h.update([TAG_PARTY]);
@@ -122,9 +129,18 @@ fn hash_typed_svalue(
             if !allow_cid {
                 return Err("Contract IDs are not supported in contract keys.".to_string());
             }
-            let bytes = hex::decode(cid).map_err(|e| format!("invalid contract id {cid}: {e}"))?;
             h.update([TAG_CONTRACT_ID]);
-            hash_bytes(h, &bytes);
+            let byte_len = cid.len() / 2;
+            if cid.len().is_multiple_of(2) && byte_len <= 128 {
+                let mut buf = [0u8; 128];
+                hex::decode_to_slice(cid, &mut buf[..byte_len])
+                    .map_err(|e| format!("invalid contract id {cid}: {e}"))?;
+                hash_bytes(h, &buf[..byte_len]);
+            } else {
+                let bytes =
+                    hex::decode(cid).map_err(|e| format!("invalid contract id {cid}: {e}"))?;
+                hash_bytes(h, &bytes);
+            }
         }
         (LfType::Optional(inner_ty), Value::Optional(opt)) => {
             h.update([TAG_OPTIONAL]);

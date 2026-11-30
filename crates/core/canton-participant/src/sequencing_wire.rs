@@ -734,19 +734,22 @@ pub fn signed_sequenced_event(event: &SequencedEvent, key: &Ed25519Key) -> Vec<u
 
 /// Peeks the `SequencedEvent.timestamp` of a `signed_sequenced_event` without decompressing its batch, so a caller can
 /// resolve the dynamic `max_request_size` in force at that timestamp before calling [`decode_delivered_within`].
+///
+/// [CANTON-NOTE: DEFENSIVE] Uses `canton_proto::depth::decode` so deeply nested unknown protobuf groups
+/// from an untrusted sequencer cannot trigger a stack overflow under `prost/no-recursion-limit` (`RT-049`).
 pub fn peek_delivered_timestamp(bytes: &[u8]) -> Option<i64> {
     let (data, version) = unversioned(bytes)?;
     if version != SIGNED_CONTENT_VERSION {
         return None;
     }
-    let signed = SignedContent::decode(data.as_slice()).ok()?;
+    let signed = canton_proto::depth::decode::<SignedContent>(data.as_slice()).ok()?;
     let content = signed.content?;
     let (event_bytes, event_version) = unversioned(&content)?;
     if event_version != SEQUENCED_EVENT_VERSION {
         return None;
     }
     Some(
-        SequencedEvent::decode(event_bytes.as_slice())
+        canton_proto::depth::decode::<SequencedEvent>(event_bytes.as_slice())
             .ok()?
             .timestamp,
     )
@@ -766,7 +769,7 @@ pub fn decode_delivered_within(bytes: &[u8], max_request_size: usize) -> Option<
     if version != SIGNED_CONTENT_VERSION {
         return None;
     }
-    let signed = SignedContent::decode(data.as_slice()).ok()?;
+    let signed = canton_proto::depth::decode::<SignedContent>(data.as_slice()).ok()?;
     // `SignedContent.fromProtoV30` requires a signature (`parseRequiredNonEmpty`)
     if signed.signatures.is_empty() {
         return None;
@@ -776,7 +779,7 @@ pub fn decode_delivered_within(bytes: &[u8], max_request_size: usize) -> Option<
     if event_version != SEQUENCED_EVENT_VERSION {
         return None;
     }
-    let event = SequencedEvent::decode(event_bytes.as_slice()).ok()?;
+    let event = canton_proto::depth::decode::<SequencedEvent>(event_bytes.as_slice()).ok()?;
     let batch = event.batch.unwrap_or_default();
     let recipients = if batch.compressed_recipients.is_empty() {
         Vec::new()
@@ -802,7 +805,8 @@ pub fn decode_delivered_within(bytes: &[u8], max_request_size: usize) -> Option<
     for compressed in &batch.compressed_envelopes {
         let raw = decompress_within(compressed, budget).ok()?;
         budget -= raw.len();
-        decoded.push(EnvelopeWithoutRecipients::decode(raw.as_slice()).ok()?);
+        decoded
+            .push(canton_proto::depth::decode::<EnvelopeWithoutRecipients>(raw.as_slice()).ok()?);
     }
     let envelope_signatures = decoded.iter().map(|e| e.signatures.clone()).collect();
     let envelopes = decoded.into_iter().map(|e| e.content).collect();
@@ -837,9 +841,9 @@ pub fn decode_recipient_trees_within(
     if version != SIGNED_CONTENT_VERSION {
         return None;
     }
-    let signed = SignedContent::decode(data.as_slice()).ok()?;
+    let signed = canton_proto::depth::decode::<SignedContent>(data.as_slice()).ok()?;
     let (event_bytes, _) = unversioned(&signed.content?)?;
-    let event = SequencedEvent::decode(event_bytes.as_slice()).ok()?;
+    let event = canton_proto::depth::decode::<SequencedEvent>(event_bytes.as_slice()).ok()?;
     let batch = event.batch.unwrap_or_default();
     let decompressed = decompress_within(&batch.compressed_recipients, max_request_size)
         .ok()

@@ -23,16 +23,16 @@ use std::path::{Path, PathBuf};
 use clap::{Args, ValueEnum};
 use serde_json::Value as Json;
 
-use crate::commands::exit_code::{exit_with_message, EXIT_INTERNAL, EXIT_MISMATCH, EXIT_PREFLIGHT};
+use crate::commands::exit_code::{exit_with_message, EXIT_INTERNAL, EXIT_PREFLIGHT};
 use crate::commands::json_http;
 use crate::commands::simulate::{
     attach_visibility_matrix_with_endpoint, ensure_exit_code, inject_trace_option,
-    load_commands_payload, scrub_and_truncate, SimulationReport,
+    load_commands_payload, SimulationReport,
 };
 use crate::commands::simulate_record::rerun::{current_canton_rs_commit, extract_traffic_params};
 use crate::commands::simulate_record::store::{
-    load_and_verify_simrun, strip_trailing_separators, BaseStateRef, PayloadMode, SimRunError,
-    SimRunManifest, VerifiedSimRun, SIMRUN_FORMAT_VERSION,
+    load_and_verify_simrun, strip_trailing_separators, BaseStateRef, PayloadMode, SimRunManifest,
+    VerifiedSimRun, SIMRUN_FORMAT_VERSION,
 };
 use crate::commands::simulate_record::{record_simulation_run, resolve_record_dir, RecordRunSpec};
 use crate::commands::supervisor::creds::ExplicitTokenArgs;
@@ -298,15 +298,7 @@ impl SimViewRun {
     }
 }
 
-fn map_simrun_err(err: SimRunError, token: Option<&str>) -> String {
-    let code = match err {
-        SimRunError::Integrity(_) => EXIT_MISMATCH,
-        SimRunError::Preflight(_) => EXIT_PREFLIGHT,
-        SimRunError::Io(_) => EXIT_INTERNAL,
-    };
-    let clean = scrub_and_truncate(&err.to_string(), token);
-    exit_with_message(code, clean)
-}
+use crate::commands::simulate_record::map_simrun_err;
 
 fn run_live_simulation_in_memory(
     args: &SimulateTuiArgs,

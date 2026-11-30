@@ -531,6 +531,61 @@ pub fn load_builtin_ping_dar(
     Ok(())
 }
 
+/// Looks up a loaded DAR by `main_package_id`, returning Canton's `DAR_NOT_FOUND` on miss.
+pub(super) fn lookup_loaded_dar(
+    service: &ExecutionService,
+    main_package_id: &str,
+    op_desc: &str,
+) -> Result<crate::v2::LoadedDarEntry, (i32, String)> {
+    let dars = service
+        .v2_state()
+        .loaded_dars
+        .lock()
+        .map_err(|_| (13, "loaded_dars lock poisoned".to_string()))?;
+    dars.iter()
+        .find(|d| d.main_package_id == main_package_id)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                5,
+                format!(
+                    "DAR_NOT_FOUND(11,00000000): {op_desc} failed due to non-existent DAR archive with main package-id {main_package_id}"
+                ),
+            )
+        })
+}
+
+/// Looks up a loaded DAR and returns both the matched entry and all remaining loaded DARs.
+pub(super) fn lookup_loaded_dar_with_remaining(
+    service: &ExecutionService,
+    main_package_id: &str,
+    op_desc: &str,
+) -> Result<(crate::v2::LoadedDarEntry, Vec<crate::v2::LoadedDarEntry>), (i32, String)> {
+    let dars = service
+        .v2_state()
+        .loaded_dars
+        .lock()
+        .map_err(|_| (13, "loaded_dars lock poisoned".to_string()))?;
+    let Some(entry) = dars
+        .iter()
+        .find(|d| d.main_package_id == main_package_id)
+        .cloned()
+    else {
+        return Err((
+            5,
+            format!(
+                "DAR_NOT_FOUND(11,00000000): {op_desc} failed due to non-existent DAR archive with main package-id {main_package_id}"
+            ),
+        ));
+    };
+    let remaining = dars
+        .iter()
+        .filter(|d| d.main_package_id != main_package_id)
+        .cloned()
+        .collect();
+    Ok((entry, remaining))
+}
+
 /// Returns `(bytes, name, version, description)` of a loaded DAR for Admin `PackageService/GetDar`.
 pub fn admin_get_dar(
     service: &ExecutionService,
@@ -539,29 +594,8 @@ pub fn admin_get_dar(
     if !is_valid_package_id(main_package_id) {
         return Err((3, format!("Invalid DAR main package-id: {main_package_id}")));
     }
-    let dars = service
-        .v2_state()
-        .loaded_dars
-        .lock()
-        .map_err(|_| (13, "loaded_dars lock poisoned".to_string()))?;
-    dars.iter()
-        .find(|d| d.main_package_id == main_package_id)
-        .map(|d| {
-            (
-                d.bytes.to_vec(),
-                d.name.clone(),
-                d.version.clone(),
-                d.description.clone(),
-            )
-        })
-        .ok_or_else(|| {
-            (
-                5,
-                format!(
-                    "DAR_NOT_FOUND(11,00000000): getDar operation failed due to non-existent DAR archive with main package-id {main_package_id}"
-                ),
-            )
-        })
+    let d = lookup_loaded_dar(service, main_package_id, "getDar operation")?;
+    Ok((d.bytes.to_vec(), d.name, d.version, d.description))
 }
 
 /// Enables vetting for all packages belonging to `main_package_id` (`PackageService/VetDar`).
@@ -575,24 +609,7 @@ pub fn admin_vet_dar(
     }
     let update_guard = lock_vetting_update(service);
     let target_sync_id = check_vetting_synchronizer(service, synchronizer_id)?;
-    let entry = {
-        let dars = service
-            .v2_state()
-            .loaded_dars
-            .lock()
-            .map_err(|_| (13, "loaded_dars lock poisoned".to_string()))?;
-        dars.iter()
-            .find(|d| d.main_package_id == main_package_id)
-            .cloned()
-            .ok_or_else(|| {
-                (
-                    5,
-                    format!(
-                        "DAR_NOT_FOUND(11,00000000): DAR archive vetting operation failed due to non-existent DAR archive with main package-id {main_package_id}"
-                    ),
-                )
-            })?
-    };
+    let entry = lookup_loaded_dar(service, main_package_id, "DAR archive vetting operation")?;
     service
         .vet_dar_on(synchronizer_id, &entry.bytes)
         .map_err(|e| map_vet_api_error(e, 9, "PACKAGE_VETTING_FAILED", 9))?;
@@ -626,6 +643,7 @@ pub fn admin_vet_dar(
                     payload: payload_map.get(id).cloned().unwrap_or_default(),
                     name,
                     version,
+                    known_since: crate::v2_commands::now_rfc3339(),
                     vetted: vetted_on_primary,
                     valid_from: None,
                     valid_until: None,
@@ -684,31 +702,11 @@ pub fn admin_remove_dar(
         return Err((3, format!("Invalid DAR main package-id: {main_package_id}")));
     }
     let _update_guard = lock_vetting_update(service);
-    let (entry, remaining) = {
-        let dars = service
-            .v2_state()
-            .loaded_dars
-            .lock()
-            .map_err(|_| (13, "loaded_dars lock poisoned".to_string()))?;
-        let Some(entry) = dars
-            .iter()
-            .find(|d| d.main_package_id == main_package_id)
-            .cloned()
-        else {
-            return Err((
-                5,
-                format!(
-                    "DAR_NOT_FOUND(11,00000000): DAR archive removal operation failed due to non-existent DAR archive with main package-id {main_package_id}"
-                ),
-            ));
-        };
-        let remaining: Vec<_> = dars
-            .iter()
-            .filter(|d| d.main_package_id != main_package_id)
-            .cloned()
-            .collect();
-        (entry, remaining)
-    };
+    let (entry, remaining) = lookup_loaded_dar_with_remaining(
+        service,
+        main_package_id,
+        "DAR archive removal operation",
+    )?;
     if main_package_id == ADMIN_PING_PACKAGE_ID {
         return Err((
             9,
@@ -1050,6 +1048,7 @@ mod tests {
                     payload: vec![1, 2, 3],
                     name: "unreferenced".to_string(),
                     version: "1.0.0".to_string(),
+                    known_since: String::new(),
                     vetted: false,
                     valid_from: None,
                     valid_until: None,

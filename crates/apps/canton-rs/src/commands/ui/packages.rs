@@ -24,53 +24,7 @@ use super::api_proxy::{
 use super::snippets::redact_snippets;
 use super::{UiServer, MAX_UI_PAGE_LIMIT};
 
-type VettedMetaMap = BTreeMap<String, (String, String, Option<String>, Option<String>)>;
-
-async fn fetch_vetted_metadata(client: &ReadOnlyLedgerClient) -> VettedMetaMap {
-    let vetting_resp = client
-        .request_async(
-            ReadOnlyRoute::ListPackageVetting,
-            Some(json!({})),
-            DEFAULT_BLOCKING_TIMEOUT,
-        )
-        .await
-        .ok()
-        .and_then(|(st, val)| (200..300).contains(&st).then_some(val));
-
-    let mut vetted_meta: VettedMetaMap = BTreeMap::new();
-    for pkg in vetting_resp
-        .as_ref()
-        .and_then(|v| v.get("vettedPackages"))
-        .and_then(Json::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|vp| vp.get("packages").and_then(Json::as_array))
-        .flatten()
-    {
-        if let Some(pid) = pkg.get("packageId").and_then(Json::as_str) {
-            let name = pkg
-                .get("packageName")
-                .and_then(Json::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let ver = pkg
-                .get("packageVersion")
-                .and_then(Json::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let vf = pkg
-                .get("validFromInclusive")
-                .and_then(Json::as_str)
-                .map(String::from);
-            let vu = pkg
-                .get("validUntilExclusive")
-                .and_then(Json::as_str)
-                .map(String::from);
-            vetted_meta.insert(pid.to_string(), (name, ver, vf, vu));
-        }
-    }
-    vetted_meta
-}
+use crate::commands::mcp::tools::fetch_vetted_metadata;
 
 /// `GET /api/v1/packages`
 pub(crate) async fn handle_packages(

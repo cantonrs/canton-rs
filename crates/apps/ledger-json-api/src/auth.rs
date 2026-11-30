@@ -245,24 +245,7 @@ pub(crate) fn base64url_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn base64url_encode(data: &[u8]) -> String {
-    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        out.push(B64[(n >> 18) as usize & 63] as char);
-        out.push(B64[(n >> 12) as usize & 63] as char);
-        if chunk.len() > 1 {
-            out.push(B64[(n >> 6) as usize & 63] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(B64[n as usize & 63] as char);
-        }
-    }
-    out
-}
+use crate::auth_jwks::base64url_encode;
 
 /// The DER `RSAPublicKey` inside the PEM certificate `pem`: the `subjectPublicKey` of its `SubjectPublicKeyInfo` (read with a minimal DER walk:
 /// `Certificate ::= SEQUENCE { tbsCertificate SEQUENCE { [0] version?, serial, signature, issuer, validity, subject, subjectPublicKeyInfo, .. } .. }`).
@@ -312,22 +295,7 @@ pub fn rsa_public_key_of_certificate(pem: &str) -> Result<Vec<u8>, String> {
     bits.get(1..).map(<[u8]>::to_vec).ok_or_else(bad)
 }
 
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::new();
-    let (mut acc, mut bits) = (0u32, 0);
-    for c in text.bytes().filter(|c| *c != b'=') {
-        let v = B64.iter().position(|x| *x == c)? as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
-}
+use crate::v2::unbase64 as base64_decode;
 
 /// A signed HS256 token for `claims` (for tests and tools; the server only verifies).
 pub fn sign_token(secret: &str, claims: &Json) -> String {
@@ -496,16 +464,26 @@ fn validate_claims(
     audience: Option<&str>,
     target_scope: Option<&str>,
 ) -> Result<(), u16> {
-    let exp = claims["exp"].as_i64().ok_or(401u16)?;
     let t = now();
     let exp_leeway = expires_at_leeway_secs.unwrap_or(leeway_secs);
     let nbf_leeway = leeway_secs;
     let iat_leeway = issued_at_leeway_secs.unwrap_or(leeway_secs);
     // [CANTON-NOTE: SEMANTICS] Measured on the node (AT-R02, leeway 10): an `exp` up to the leeway in the past, an `nbf` and an
-    // `iat` up to the leeway in the future are accepted; 30 seconds off is not. The maximum lifetime is checked on `exp` as before.
-    let remaining = exp - t;
-    if remaining <= -exp_leeway || remaining > max_lifetime_secs {
-        return Err(401);
+    // `iat` up to the leeway in the future are accepted; 30 seconds off is not. When `max_lifetime_secs == 0`
+    // (`--jwt-max-lifetime-seconds 0` / Canton `max-token-lifetime = Inf` dev mode), `exp`-less shared-secret tokens
+    // (e.g. `cn-quickstart`) are accepted, while any present `exp` is still checked for expiration.
+    if max_lifetime_secs == 0 {
+        if let Some(exp) = claims.get("exp").and_then(Json::as_i64) {
+            if exp - t <= -exp_leeway {
+                return Err(401);
+            }
+        }
+    } else {
+        let exp = claims["exp"].as_i64().ok_or(401u16)?;
+        let remaining = exp - t;
+        if remaining <= -exp_leeway || remaining > max_lifetime_secs {
+            return Err(401);
+        }
     }
     if let Some(v) = claims.get("nbf").and_then(Json::as_i64) {
         if v - t > nbf_leeway {
@@ -1027,9 +1005,11 @@ fn allowed(p: &Principal, req: &HttpRequest) -> bool {
         "/docs/openapi",
         "/docs/asyncapi",
     ];
+    // [CANTON-NOTE: SEMANTICS] `/v2/packages/{id}` and `/v2/packages/{id}/status` are PackageService (any authenticated user),
+    // whereas `/v2/packages/details` backs `admin.PackageManagementService/ListKnownPackages` and requires `ParticipantAdmin`.
     if method == "GET"
         && (public.contains(&path)
-            || path.starts_with("/v2/packages/")
+            || (path.starts_with("/v2/packages/") && path != "/v2/packages/details")
             || path.starts_with("/v2/jose/jwks/synchronizer/"))
     {
         return true;
@@ -1179,7 +1159,71 @@ fn allowed(p: &Principal, req: &HttpRequest) -> bool {
     if method == "POST" && reads.contains(&path) {
         return may_read(p, path, &body);
     }
+    if method == "POST" && matches!(path, "/v1/query" | "/v1/contracts") {
+        // [CANTON-NOTE: SEMANTICS] JSON API v1 `/v1/query` authorizes authenticated non-admin
+        // users based on their `CanReadAs`/`CanActAs` party rights (or `CanReadAsAnyParty` /
+        // `ParticipantAdmin`), never requiring `ParticipantAdmin` when party rights are held.
+        let explicit_parties = explicit_v1_query_parties(req);
+        if !explicit_parties.is_empty() {
+            return explicit_parties.iter().all(|party| p.can_read(party));
+        }
+        return p.admin || p.read_any || !p.read_as.is_empty() || !p.act_as.is_empty();
+    }
     p.admin
+}
+
+/// Extracts explicitly requested parties from v1 headers/query params (`x-daml-read-as`,
+/// `x-daml-act-as`, `?party=`).
+fn explicit_v1_query_parties(req: &HttpRequest) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["x-daml-read-as", "x-daml-act-as"] {
+        if let Some(hdr) = req.headers.get(key) {
+            for p in hdr.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !out.iter().any(|x| x == p) {
+                    out.push(p.to_string());
+                }
+            }
+        }
+    }
+    if let Some(param) = req.query_params.get("party") {
+        for p in param.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !out.iter().any(|x| x == p) {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Resolves the authorized `read_as` party scope for `POST /v1/query` when authentication is active.
+/// Returns `Some(parties)` for non-admin/non-read-any users so they only see contracts visible to
+/// their `CanActAs`/`CanReadAs` parties, or `None` when unrestricted (no auth, admin, or read-any).
+pub(crate) fn v1_query_parties(
+    service: &ExecutionService,
+    req: &HttpRequest,
+) -> Option<Vec<String>> {
+    let cfg = service.auth_config()?;
+    let verified = verify_with_state(&cfg, req, Some(service.v2_state())).ok()?;
+    let p = principal(
+        service,
+        &verified.claims,
+        verified.matched_idp.as_deref(),
+        verified.is_wildcard,
+    )?;
+    let explicit = explicit_v1_query_parties(req);
+    if !explicit.is_empty() {
+        return Some(explicit);
+    }
+    if p.any_party || p.admin || p.read_any {
+        return None;
+    }
+    let mut parties = p.act_as;
+    for r in p.read_as {
+        if !parties.contains(&r) {
+            parties.push(r);
+        }
+    }
+    Some(parties)
 }
 
 /// Checks permission of the initial JSON message received on a WebSocket subscription channel: `Ok(Some(_))` is the message

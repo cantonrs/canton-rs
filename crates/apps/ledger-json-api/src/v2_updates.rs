@@ -22,30 +22,7 @@ use crate::v2_queries::{
     UpdateSelection,
 };
 
-fn ctx_error(
-    status: u16,
-    code: &str,
-    cause: String,
-    category: u64,
-    grpc: u64,
-    retry: Option<&'static str>,
-    resources: Json,
-) -> HttpResponse {
-    canton_error(
-        Kind::Ctx {
-            submission: false,
-            definite: true,
-            field: None,
-            retry,
-        },
-        status,
-        code,
-        cause,
-        category,
-        grpc,
-        resources,
-    )
-}
+use crate::v2_commands::ctx_error;
 
 thread_local! {
     static UNBOUNDED_STREAM_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -149,6 +126,36 @@ fn offset_of(v: &Json) -> Option<u64> {
     v.as_u64().or_else(|| v.as_str()?.parse().ok())
 }
 
+/// Parses an optional non-negative offset field, rejecting negative integers with Canton's
+/// `NEGATIVE_OFFSET` (`INVALID_ARGUMENT` / HTTP 400) instead of silently defaulting to `0`.
+pub(crate) fn parse_non_negative_offset(
+    body: &Json,
+    field: &str,
+) -> Result<Option<u64>, HttpResponse> {
+    let Some(v) = body.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(neg) = v
+        .as_i64()
+        .or_else(|| v.as_str()?.parse::<i64>().ok())
+        .filter(|n| *n < 0)
+    {
+        return Err(canton_error(
+            Kind::BadOffset,
+            400,
+            "NEGATIVE_OFFSET",
+            format!("Offset {neg} in {field} is a negative integer: the offset has to be a non-negative integer and not {neg}"),
+            8,
+            3,
+            json!([]),
+        ));
+    }
+    Ok(offset_of(v))
+}
+
 /// `POST /v2/updates`: the updates in `(beginExclusive, endInclusive]` the parties can see.
 pub fn updates(service: &ExecutionService, req: &HttpRequest) -> HttpResponse {
     let body = match body_of(req) {
@@ -161,8 +168,14 @@ pub fn updates(service: &ExecutionService, req: &HttpRequest) -> HttpResponse {
     };
     let state = service.v2_state();
     let ledger_end = state.ledger_end.load(Ordering::SeqCst);
-    let begin = body.get("beginExclusive").and_then(offset_of).unwrap_or(0);
-    let end = body.get("endInclusive").and_then(offset_of);
+    let begin = match parse_non_negative_offset(&body, "beginExclusive") {
+        Ok(v) => v.unwrap_or(0),
+        Err(r) => return r,
+    };
+    let end = match parse_non_negative_offset(&body, "endInclusive") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     if begin > ledger_end {
         return offset_after_end("Begin offset", begin, ledger_end);
     }
@@ -484,10 +497,11 @@ pub fn active_contracts_page(service: &ExecutionService, req: &HttpRequest) -> H
     };
     let parties: Vec<String> = filters.keys().cloned().collect();
     let end = service.v2_state().ledger_end.load(Ordering::SeqCst);
-    let at = body
-        .get("activeAtOffset")
-        .and_then(offset_of)
-        .unwrap_or(end);
+    let at = match parse_non_negative_offset(&body, "activeAtOffset") {
+        Ok(Some(v)) => v,
+        Ok(None) => end,
+        Err(resp) => return resp,
+    };
     if at > end {
         return offset_after_ledger_end_error(at, end, &parties, Some(size));
     }
@@ -627,7 +641,10 @@ pub fn updates_with_default_shape(
 
     let state = service.v2_state();
     let end = state.ledger_end.load(Ordering::SeqCst);
-    let begin = body.get("beginExclusive").and_then(offset_of).unwrap_or(0);
+    let begin = match parse_non_negative_offset(&body, "beginExclusive") {
+        Ok(v) => v.unwrap_or(0),
+        Err(r) => return r,
+    };
     if begin > end {
         return offset_after_end("Begin", begin, end);
     }
@@ -642,10 +659,11 @@ pub fn updates_with_default_shape(
             None,
         );
     }
-    let end_limit = match body.get("endInclusive").and_then(offset_of) {
-        Some(inclusive) if inclusive > end => return offset_after_end("End", inclusive, end),
-        Some(inclusive) => Some(inclusive),
-        None => None,
+    let end_limit = match parse_non_negative_offset(&body, "endInclusive") {
+        Ok(Some(inclusive)) if inclusive > end => return offset_after_end("End", inclusive, end),
+        Ok(Some(inclusive)) => Some(inclusive),
+        Ok(None) => None,
+        Err(r) => return r,
     };
     let event_format = body
         .pointer("/updateFormat/includeTransactions/eventFormat")

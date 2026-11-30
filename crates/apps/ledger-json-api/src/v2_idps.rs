@@ -362,13 +362,22 @@ fn update(service: &ExecutionService, req: &HttpRequest, id: &str) -> HttpRespon
 
 /// Whether a provider id names a configured provider (the default provider, the empty id, always exists).
 pub(crate) fn exists(service: &ExecutionService, id: &str) -> bool {
-    id.is_empty()
-        || service
-            .v2_state()
-            .idps
-            .lock()
-            .expect("idps lock")
-            .contains_key(id)
+    status(service, id).is_some()
+}
+
+/// Returns `Some(true)` if `id` is the default provider (`""`) or a configured active provider,
+/// `Some(false)` if configured and deactivated, or `None` if unknown.
+pub(crate) fn status(service: &ExecutionService, id: &str) -> Option<bool> {
+    if id.is_empty() {
+        return Some(true);
+    }
+    service
+        .v2_state()
+        .idps
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .map(|rec| !rec.deactivated)
 }
 
 pub(crate) type Idps = BTreeMap<String, IdpRec>;

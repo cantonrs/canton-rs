@@ -12,8 +12,60 @@ use crate::EvalError;
 /// 10^38: an unscaled Numeric value must stay strictly below it in absolute value.
 pub(crate) const NUMERIC_BOUND: u128 = 10u128.pow(38);
 
+const fn make_pow10_i128() -> [i128; 39] {
+    let mut table = [1i128; 39];
+    let mut i = 1;
+    while i < 39 {
+        table[i] = table[i - 1] * 10;
+        i += 1;
+    }
+    table
+}
+
+const POW10_I128: [i128; 39] = make_pow10_i128();
+
 fn err(name: &str) -> EvalError {
     EvalError::Arithmetic(name.to_string())
+}
+
+#[inline]
+fn check_numeric_bound(coeff: i128, name: &str) -> Result<i128, EvalError> {
+    if coeff.unsigned_abs() < NUMERIC_BOUND {
+        Ok(coeff)
+    } else {
+        Err(err(name))
+    }
+}
+
+/// Exact `n / d` rounded half-even in `i128` without heap allocation; returns `None` only on
+/// `i128::MIN / -1` or quotient overflow.
+#[inline]
+fn div_half_even_i128(n: i128, d: i128) -> Option<i128> {
+    if d == 0 || (n == i128::MIN && d == -1) {
+        return None;
+    }
+    let q = n / d;
+    let r = n % d;
+    if r == 0 {
+        return Some(q);
+    }
+    let abs_r = r.unsigned_abs();
+    let abs_d = d.unsigned_abs();
+    let other = abs_d - abs_r;
+    let round_away = match abs_r.cmp(&other) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => q % 2 != 0,
+        std::cmp::Ordering::Less => false,
+    };
+    if round_away {
+        if (n < 0) ^ (d < 0) {
+            q.checked_sub(1)
+        } else {
+            q.checked_add(1)
+        }
+    } else {
+        Some(q)
+    }
 }
 
 fn pow10(n: u32) -> BigInt {
@@ -58,9 +110,34 @@ fn to_numeric(value: BigInt, name: &str) -> Result<i128, EvalError> {
 
 /// `MUL_NUMERIC @s1 @s2 @s3`: exact product at scale `s1 + s2`, rounded half-even to `s3`.
 pub(crate) fn mul_numeric(a: i128, s1: u8, b: i128, s2: u8, s3: u8) -> Result<i128, EvalError> {
-    let product = BigInt::from(a) * BigInt::from(b);
     let from = u32::from(s1) + u32::from(s2);
     let to = u32::from(s3);
+    if let Some(prod) = a.checked_mul(b) {
+        if from >= to {
+            let diff = (from - to) as usize;
+            if diff < POW10_I128.len() {
+                if let Some(q) = div_half_even_i128(prod, POW10_I128[diff]) {
+                    return check_numeric_bound(q, "MUL_NUMERIC");
+                }
+            } else {
+                // |prod| <= i128::MAX < 2 * 10^38, while divisor >= 10^39, so 2*|prod| < divisor.
+                return Ok(0);
+            }
+        } else {
+            let diff = (to - from) as usize;
+            if prod == 0 {
+                return Ok(0);
+            }
+            if diff >= POW10_I128.len() {
+                return Err(err("MUL_NUMERIC"));
+            }
+            let scaled = prod
+                .checked_mul(POW10_I128[diff])
+                .ok_or_else(|| err("MUL_NUMERIC"))?;
+            return check_numeric_bound(scaled, "MUL_NUMERIC");
+        }
+    }
+    let product = BigInt::from(a) * BigInt::from(b);
     let value = if from >= to {
         div_half_even(product, pow10(from - to))
     } else {
@@ -75,6 +152,25 @@ pub(crate) fn div_numeric(a: i128, s1: u8, b: i128, s2: u8, s3: u8) -> Result<i1
         return Err(err("DIV_NUMERIC"));
     }
     let shift = i64::from(s3) + i64::from(s2) - i64::from(s1);
+    if shift >= 0 {
+        let s = shift as usize;
+        if s < POW10_I128.len() {
+            if let Some(n) = a.checked_mul(POW10_I128[s]) {
+                if let Some(q) = div_half_even_i128(n, b) {
+                    return check_numeric_bound(q, "DIV_NUMERIC");
+                }
+            }
+        }
+    } else {
+        let s = (-shift) as usize;
+        if s < POW10_I128.len() {
+            if let Some(d) = b.checked_mul(POW10_I128[s]) {
+                if let Some(q) = div_half_even_i128(a, d) {
+                    return check_numeric_bound(q, "DIV_NUMERIC");
+                }
+            }
+        }
+    }
     let (n, d) = if shift >= 0 {
         (BigInt::from(a) * pow10(shift as u32), BigInt::from(b))
     } else {
@@ -85,6 +181,16 @@ pub(crate) fn div_numeric(a: i128, s1: u8, b: i128, s2: u8, s3: u8) -> Result<i1
 
 /// `INT64_TO_NUMERIC @s`: `x * 10^s`, an error when it needs more than 38 digits.
 pub(crate) fn int64_to_numeric(x: i64, scale: u8) -> Result<i128, EvalError> {
+    if x == 0 {
+        return Ok(0);
+    }
+    let s = usize::from(scale);
+    if s < POW10_I128.len() {
+        let scaled = i128::from(x)
+            .checked_mul(POW10_I128[s])
+            .ok_or_else(|| err("INT64_TO_NUMERIC"))?;
+        return check_numeric_bound(scaled, "INT64_TO_NUMERIC");
+    }
     to_numeric(
         BigInt::from(x) * pow10(u32::from(scale)),
         "INT64_TO_NUMERIC",
@@ -136,9 +242,20 @@ pub(crate) fn round_numeric(prec: i64, coeff: i128, scale: u8) -> Result<i128, E
         return Err(err("ROUND_NUMERIC"));
     }
     let drop = i64::from(scale) - prec;
+    if drop == 0 {
+        return check_numeric_bound(coeff, "ROUND_NUMERIC");
+    }
     if drop > 40 {
         // |coeff| < 10^38 is below half of 10^39, so every such value rounds to zero
         return Ok(0);
+    }
+    let drop_usize = drop as usize;
+    if drop_usize < POW10_I128.len() {
+        let unit = POW10_I128[drop_usize];
+        if let Some(q) = div_half_even_i128(coeff, unit) {
+            let scaled = q.checked_mul(unit).ok_or_else(|| err("ROUND_NUMERIC"))?;
+            return check_numeric_bound(scaled, "ROUND_NUMERIC");
+        }
     }
     let unit = pow10(drop as u32);
     let q = div_half_even(BigInt::from(coeff), unit.clone());
@@ -148,9 +265,29 @@ pub(crate) fn round_numeric(prec: i64, coeff: i128, scale: u8) -> Result<i128, E
 /// `CAST_NUMERIC @in @out x`: the same value at another scale; an error when digits would be lost or the result
 /// needs more than 38 digits (`DA.Numeric.cast`).
 pub(crate) fn cast_numeric(coeff: i128, s_in: u8, s_out: u8) -> Result<i128, EvalError> {
-    if s_out >= s_in {
-        let widened = BigInt::from(coeff) * pow10(u32::from(s_out - s_in));
-        return to_numeric(widened, "CAST_NUMERIC");
+    if s_out == s_in {
+        return check_numeric_bound(coeff, "CAST_NUMERIC");
+    }
+    if s_out > s_in {
+        let diff = usize::from(s_out - s_in);
+        if coeff == 0 {
+            return Ok(0);
+        }
+        if diff < POW10_I128.len() {
+            let widened = coeff
+                .checked_mul(POW10_I128[diff])
+                .ok_or_else(|| err("CAST_NUMERIC"))?;
+            return check_numeric_bound(widened, "CAST_NUMERIC");
+        }
+        return Err(err("CAST_NUMERIC"));
+    }
+    let diff = usize::from(s_in - s_out);
+    if diff < POW10_I128.len() {
+        let unit = POW10_I128[diff];
+        if coeff % unit != 0 {
+            return Err(err("CAST_NUMERIC"));
+        }
+        return check_numeric_bound(coeff / unit, "CAST_NUMERIC");
     }
     let unit = pow10(u32::from(s_in - s_out));
     let value = BigInt::from(coeff);
@@ -168,29 +305,28 @@ pub(crate) fn text_to_numeric(text: &str, scale: u8) -> Option<i128> {
         Some(rest) => (text.starts_with('-'), rest),
         None => (false, text),
     };
-    let (int_part, frac_part) = match body.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (body, ""),
+    let (int_part, frac_part, has_dot) = match body.split_once('.') {
+        Some((i, f)) => (i, f, true),
+        None => (body, "", false),
     };
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if !digits(int_part) || (body.contains('.') && !digits(frac_part)) {
+    if !digits(int_part) || (has_dot && !digits(frac_part)) {
         return None;
     }
     let int_sig = int_part.trim_start_matches('0');
     let frac_sig = frac_part.trim_end_matches('0');
-    if int_sig.len() > 38usize.saturating_sub(usize::from(scale))
-        || frac_sig.len() > usize::from(scale)
-    {
+    let scale_usize = usize::from(scale);
+    if int_sig.len() > 38usize.saturating_sub(scale_usize) || frac_sig.len() > scale_usize {
         return None;
     }
-    let mut digits_str = String::from(int_sig);
-    digits_str.push_str(frac_sig);
-    digits_str.push_str(&"0".repeat(usize::from(scale) - frac_sig.len()));
-    let coeff: i128 = if digits_str.is_empty() {
-        0
-    } else {
-        digits_str.parse().ok()?
-    };
+    let mut coeff: i128 = 0;
+    for &b in int_sig.as_bytes().iter().chain(frac_sig.as_bytes()) {
+        coeff = coeff.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
+    }
+    let trailing = scale_usize - frac_sig.len();
+    if trailing > 0 && coeff != 0 {
+        coeff = coeff.checked_mul(*POW10_I128.get(trailing)?)?;
+    }
     Some(if negative { -coeff } else { coeff })
 }
 

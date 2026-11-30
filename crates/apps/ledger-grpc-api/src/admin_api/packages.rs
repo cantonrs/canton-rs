@@ -12,7 +12,7 @@ use ledger_json_api::{
 use prost_reflect::{DynamicMessage, MethodDescriptor};
 use tonic::Status;
 
-use super::{decode_typed, encode_typed, map_admin_err};
+use super::{boot_proto_timestamp, decode_typed, encode_typed, map_admin_err};
 
 fn pkg_desc(
     package_id: String,
@@ -24,7 +24,7 @@ fn pkg_desc(
         package_id,
         name,
         version,
-        uploaded_at: None,
+        uploaded_at: Some(boot_proto_timestamp()),
         size: u32::try_from(size).unwrap_or(u32::MAX),
     }
 }
