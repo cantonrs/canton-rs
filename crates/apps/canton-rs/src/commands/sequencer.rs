@@ -39,9 +39,33 @@ pub enum SequencerAction {
     /// Run a BFT synchronizer sequencer launched by `daemon` (public API, optional admin API, P2P BFT consensus, and optional `ord_*` persistence).
     #[command(hide = true)]
     RunBft(Box<SequencerRunBftArgs>),
+    /// Generates deterministic BFT synchronizer genesis identities, topology transactions, and namespace for multi-node or Docker clusters.
+    BftGenesis(SequencerBftGenesisArgs),
     /// Sends the same aggregated request twice to an official sequencer as this node's own member and prints the events it gets back (what the second one is answered
     /// with): how the official nodes build an error event, to copy it.
     ProbeDedup(SequencerProbeArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SequencerBftGenesisArgs {
+    /// Logical synchronizer name for the generated genesis.
+    #[arg(long, default_value = "rustsync")]
+    pub synchronizer: String,
+    /// Sequencer entry formatted as `NAME=STATE_DIR` (repeatable).
+    #[arg(long = "seq", value_name = "NAME=DIR", required = true)]
+    pub sequencers: Vec<String>,
+    /// Mediator entry formatted as `NAME=STATE_DIR` (repeatable).
+    #[arg(long = "med", value_name = "NAME=DIR")]
+    pub mediators: Vec<String>,
+    /// Destination path for serialized genesis onboarding transactions (`bft-genesis.tx`).
+    #[arg(long)]
+    pub out_genesis: std::path::PathBuf,
+    /// Destination path for the computed synchronizer namespace fingerprint.
+    #[arg(long)]
+    pub out_namespace: std::path::PathBuf,
+    /// Optional BFT threshold override; defaults to `N - floor((N - 1) / 3)`.
+    #[arg(long)]
+    pub threshold: Option<i32>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -50,8 +74,10 @@ pub struct SequencerRunBftArgs {
     pub name: String,
     #[arg(long)]
     pub synchronizer: String,
-    #[arg(long)]
-    pub namespace: String,
+    #[arg(long, conflicts_with = "namespace_file")]
+    pub namespace: Option<String>,
+    #[arg(long, conflicts_with = "namespace")]
+    pub namespace_file: Option<std::path::PathBuf>,
     #[arg(long)]
     pub genesis_file: std::path::PathBuf,
     #[arg(long)]
@@ -76,6 +102,10 @@ pub struct SequencerRunBftArgs {
     pub state_name: String,
     #[arg(long, env = "CANTON_RS_ORD_PG_URL", hide = true)]
     pub ord_pg_url: Option<String>,
+    /// How many completed epochs the node keeps beside its state file to answer a peer's state transfer (default 600: about an hour at the
+    /// empty-block pace). A peer further behind gets the older epochs as pruned and skips them.
+    #[arg(long)]
+    pub retained_epochs: Option<usize>,
     #[arg(long)]
     pub p2p_tls_cert: Option<std::path::PathBuf>,
     #[arg(long)]
@@ -175,6 +205,11 @@ pub struct SequencerBftPeerArgs {
     /// A file the node keeps what it signed in (proposals and votes), so that a restart does not sign anything different for a block it already signed.
     #[arg(long)]
     pub state_file: Option<std::path::PathBuf>,
+
+    /// How many completed epochs the node keeps beside its state file to answer a peer's state transfer (default 600: about an hour at the
+    /// empty-block pace). A peer further behind gets the older epochs as pruned and skips them.
+    #[arg(long)]
+    pub retained_epochs: Option<usize>,
 
     /// PostgreSQL URL for `ord_*` BFT persistence (`ord_epochs`, `ord_availability_batch`, `ord_pbft_messages_*`, `ord_leader_selection_state`, `ord_metadata_output_*`).
     #[arg(long, env = "CANTON_RS_ORD_PG_URL", hide = true)]
@@ -593,6 +628,9 @@ pub fn execute_sequencer(args: SequencerArgs) -> Result<(), String> {
                         eprintln!("CONSENSUS ord_* database: {n} earlier message(s)");
                         ord_store = Some(store);
                     } else if let Some(path) = &args.state_file {
+                        if let Some(epochs) = args.retained_epochs {
+                            c.set_retained_epochs(epochs);
+                        }
                         let n = c.persist_to(path)?;
                         eprintln!("CONSENSUS state file {}: {n} earlier message(s)", path.display());
                     }
@@ -619,6 +657,7 @@ pub fn execute_sequencer(args: SequencerArgs) -> Result<(), String> {
             })
         }
         SequencerAction::RunBft(args) => run_bft_sequencer(*args),
+        SequencerAction::BftGenesis(args) => run_bft_genesis(args),
         SequencerAction::Prune(_) => Err(
             "the Rust sequencer does not prune on request: what every member acknowledged is forgotten at the start and while it runs (RUST_SEQUENCER_COMPACT_SECONDS)".into(),
         ),
@@ -632,7 +671,115 @@ fn resolve_socket(spec: &str, label: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("{label} ({spec}) names no socket address"))
 }
 
+fn parse_named_dir<'a>(
+    spec: &'a str,
+    flag: &str,
+) -> Result<(&'a str, &'a std::path::Path), String> {
+    let (name, dir) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("{flag} must be NAME=DIR, got '{spec}'"))?;
+    let name = name.trim();
+    let dir = dir.trim();
+    if name.is_empty() || dir.is_empty() {
+        return Err(format!("{flag} NAME and DIR cannot be empty: '{spec}'"));
+    }
+    Ok((name, std::path::Path::new(dir)))
+}
+
+fn ensure_parent_dir(path: &std::path::Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+fn run_bft_genesis(args: SequencerBftGenesisArgs) -> Result<(), String> {
+    if args.sequencers.is_empty() {
+        return Err("at least one --seq NAME=DIR entry is required".into());
+    }
+    let mut seq_identities = Vec::with_capacity(args.sequencers.len());
+    let mut owners = Vec::with_capacity(args.sequencers.len());
+    for entry in &args.sequencers {
+        let (name, dir) = parse_named_dir(entry, "--seq")?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create sequencer state {}: {e}", dir.display()))?;
+        let store = canton_participant::state_store::FileStore::new(dir)
+            .map_err(|e| format!("cannot open sequencer state {}: {e}", dir.display()))?;
+        let id = canton_sequencer_server::sequencer_identity::SequencerIdentity::load_or_create_in(
+            store.as_ref(),
+            name,
+        )?;
+        owners.push(name.to_string());
+        seq_identities.push(id);
+    }
+
+    let mut med_identities = Vec::with_capacity(args.mediators.len());
+    for entry in &args.mediators {
+        let (name, dir) = parse_named_dir(entry, "--med")?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create mediator state {}: {e}", dir.display()))?;
+        let store = canton_participant::state_store::FileStore::new(dir)
+            .map_err(|e| format!("cannot open mediator state {}: {e}", dir.display()))?;
+        let id = canton_sequencer_server::mediator_identity::MediatorIdentity::load_or_create(
+            store.as_ref(),
+            name,
+        )?;
+        med_identities.push(id);
+    }
+
+    let n = seq_identities.len();
+    let f = n.saturating_sub(1) / 3;
+    let default_threshold = i32::try_from(n.saturating_sub(f).max(1)).unwrap_or(1);
+    let threshold = args.threshold.unwrap_or(default_threshold);
+    if threshold < 1 {
+        return Err(format!("--threshold must be >= 1, got {threshold}"));
+    }
+
+    let seq_refs: Vec<_> = seq_identities.iter().collect();
+    let med_refs: Vec<_> = med_identities.iter().collect();
+    let (namespace, genesis_txs) = canton_sequencer_server::synchronizer_state::build_bft_genesis(
+        &args.synchronizer,
+        &seq_refs,
+        &med_refs,
+        &owners,
+        threshold,
+    )?;
+
+    ensure_parent_dir(&args.out_genesis)?;
+    std::fs::write(
+        &args.out_genesis,
+        canton_sequencer_server::mediator_identity::onboarding_file(&genesis_txs),
+    )
+    .map_err(|e| format!("cannot write {}: {e}", args.out_genesis.display()))?;
+
+    ensure_parent_dir(&args.out_namespace)?;
+    std::fs::write(&args.out_namespace, format!("{namespace}\n"))
+        .map_err(|e| format!("cannot write {}: {e}", args.out_namespace.display()))?;
+
+    println!(
+        "READY bft_genesis={} sequencers={} mediators={}",
+        namespace,
+        seq_identities.len(),
+        med_identities.len()
+    );
+    Ok(())
+}
+
 fn run_bft_sequencer(args: SequencerRunBftArgs) -> Result<(), String> {
+    let namespace = match (&args.namespace, &args.namespace_file) {
+        (Some(ns), _) => ns.trim().to_string(),
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .trim()
+            .to_string(),
+        (None, None) => {
+            return Err("either --namespace or --namespace-file is required".into());
+        }
+    };
+    if namespace.is_empty() {
+        return Err("synchronizer namespace cannot be empty".into());
+    }
     let public_bind = resolve_socket(&args.public_bind, "--public-bind")?;
     let admin_bind = args
         .admin_bind
@@ -686,7 +833,7 @@ fn run_bft_sequencer(args: SequencerRunBftArgs) -> Result<(), String> {
     );
     let config = canton_sequencer_server::SynchronizerConfig {
         name: args.synchronizer.clone(),
-        namespace_fingerprint: args.namespace.clone(),
+        namespace_fingerprint: namespace,
         sequencer_name: identity.name.clone(),
         sequencer_fingerprint: identity.namespace().to_string(),
         keys,
@@ -767,6 +914,9 @@ fn run_bft_sequencer(args: SequencerRunBftArgs) -> Result<(), String> {
             c.persist_ord(std::sync::Arc::clone(&store))?;
             ord_store = Some(store);
         } else if let Some(dir) = &args.state_dir {
+            if let Some(epochs) = args.retained_epochs {
+                c.set_retained_epochs(epochs);
+            }
             c.persist_to(&dir.join("bft.state"))?;
         }
         if let Some(ts) = c.restored_last_bft_time() {
@@ -961,5 +1111,71 @@ fn mempool(
             "Mempool received client request but the queue is full ({}), rejecting",
             canton_sequencer_server::bft_p2p::MAX_MEMPOOL_QUEUE_SIZE
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_named_dir, run_bft_genesis, SequencerBftGenesisArgs};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn temp_root(label: &str) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "canton_rs_seq_cmd_{label}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn bft_genesis_generates_idempotent_namespace_and_onboarding_file() {
+        let root = temp_root("bft_genesis");
+        let out_genesis = root.join("genesis/bft-genesis.tx");
+        let out_namespace = root.join("genesis/namespace.txt");
+        let args = SequencerBftGenesisArgs {
+            synchronizer: "hub-sync".into(),
+            sequencers: (1..=4)
+                .map(|i| format!("sv{i}={}", root.join(format!("sv{i}")).display()))
+                .collect(),
+            mediators: vec![format!("med1={}", root.join("med1").display())],
+            out_genesis: out_genesis.clone(),
+            out_namespace: out_namespace.clone(),
+            threshold: None,
+        };
+        run_bft_genesis(SequencerBftGenesisArgs {
+            synchronizer: args.synchronizer.clone(),
+            sequencers: args.sequencers.clone(),
+            mediators: args.mediators.clone(),
+            out_genesis: args.out_genesis.clone(),
+            out_namespace: args.out_namespace.clone(),
+            threshold: None,
+        })
+        .expect("first genesis build");
+
+        let ns1 = std::fs::read_to_string(&out_namespace).expect("namespace file");
+        let tx1 = std::fs::read_to_string(&out_genesis).expect("genesis file");
+        assert!(!ns1.trim().is_empty());
+        assert!(tx1.lines().count() >= 4);
+
+        run_bft_genesis(args).expect("idempotent re-run");
+        let ns2 = std::fs::read_to_string(&out_namespace).expect("namespace file after re-run");
+        assert_eq!(ns1, ns2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_named_dir_rejects_malformed_specs() {
+        assert!(parse_named_dir("missing-equals", "--seq").is_err());
+        assert!(parse_named_dir("=dir", "--seq").is_err());
+        assert!(parse_named_dir("sv1=", "--seq").is_err());
+        let (name, dir) = parse_named_dir("sv1=/data/sv1", "--seq").expect("valid");
+        assert_eq!(name, "sv1");
+        assert_eq!(dir.to_string_lossy(), "/data/sv1");
     }
 }

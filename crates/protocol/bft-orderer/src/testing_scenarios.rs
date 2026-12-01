@@ -316,3 +316,187 @@ fn a_seed_gives_the_same_run() {
     let (c, _) = faulty_then_healed(6);
     assert_ne!(a.fingerprint_of_run(), c.fingerprint_of_run());
 }
+
+/// U-71: what a node keeps to answer a state transfer is the certificate it ordered the block with (`Event::BlockCertified`). Every one of them, of
+/// every node and every block, holds for a requester's check (`verify_certificate`, as `on_block_transfer_response` runs it) and names its block;
+/// with a commit taken out it no longer does (negative control).
+#[test]
+fn every_certified_block_carries_a_commit_certificate_that_verifies() {
+    use prost::Message as _;
+    let mut sim = Sim::new(NODES, EPOCH_LENGTH, 11);
+    sim.run_for(12_000);
+    assert_safe(&sim);
+    let names = sim.names().to_vec();
+    let membership = crate::verify::Membership {
+        nodes: &names,
+        strong_quorum: crate::topology::strong_quorum_size(names.len()),
+    };
+    let keys = sim.keys();
+    let mut checked = 0usize;
+    for i in 0..sim.len() {
+        assert!(
+            sim.certified[i].len() as i64 >= 2 * EPOCH_LENGTH,
+            "{} certified only {} blocks",
+            sim.name(i),
+            sim.certified[i].len()
+        );
+        for (block, raw) in &sim.certified[i] {
+            let cert = bft::CommitCertificate::decode(raw.as_slice()).expect("certificate decodes");
+            let named = cert
+                .pre_prepare
+                .as_ref()
+                .and_then(|pp| crate::wire::unwrap_versioned(&pp.message, 30).ok())
+                .and_then(|inner| bft::ConsensusMessage::decode(inner.as_slice()).ok())
+                .and_then(|m| m.block_metadata)
+                .map(|m| m.block_number);
+            assert_eq!(named, Some(*block), "the certificate is of its own block");
+            let wrap = |c: bft::CommitCertificate| bft::ConsensusCertificate {
+                certificate: Some(bft::consensus_certificate::Certificate::CommitCertificate(
+                    c,
+                )),
+            };
+            crate::verify::verify_certificate(&wrap(cert.clone()), &membership, &keys, None)
+                .unwrap_or_else(|e| panic!("{} block {block}: {e}", sim.name(i)));
+            let mut short = cert;
+            short.commits.pop();
+            assert!(
+                crate::verify::verify_certificate(&wrap(short), &membership, &keys, None).is_err(),
+                "a certificate short of a strong quorum must not hold"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+}
+
+fn status_of(epoch: &crate::epoch::Epoch, complete: impl Fn(i64) -> bool) -> bft::EpochStatus {
+    use bft::{block_status, segment_status};
+    bft::EpochStatus {
+        epoch_number: epoch.info.number,
+        segments: epoch
+            .segments
+            .iter()
+            .map(|segment| bft::SegmentStatus {
+                status: Some(segment_status::Status::InProgress(bft::SegmentInProgress {
+                    view_number: 0,
+                    block_statuses: segment
+                        .slots
+                        .iter()
+                        .map(|b| bft::BlockStatus {
+                            status: Some(if complete(*b) {
+                                block_status::Status::Complete(())
+                            } else {
+                                block_status::Status::InProgress(bft::BlockInProgress::default())
+                            }),
+                        })
+                        .collect(),
+                })),
+            })
+            .collect(),
+    }
+}
+
+/// U-71: a running node answers a peer's status of its epoch with the commit certificates of exactly the blocks it ordered that the status reports
+/// as not complete, each one holding for the peer's check; a status that has every block gets nothing (negative control).
+#[test]
+fn a_status_of_the_current_epoch_is_answered_with_the_certificates_it_lacks() {
+    let mut sim = Sim::new(NODES, EPOCH_LENGTH, 13);
+    sim.run_for(2_500);
+    // a moment when node 0 ordered some, not all, of its epoch's blocks
+    let ordered_now = |sim: &Sim| {
+        let node = sim.node(0).expect("node 0 runs");
+        let epoch = node.epoch().clone();
+        let ordered: Vec<i64> = (epoch.info.start_block_number..=epoch.info.last_block_number())
+            .filter(|b| node.is_ordered(*b))
+            .collect();
+        (epoch, ordered)
+    };
+    let mut steps = 0;
+    while ordered_now(&sim).1.is_empty() && steps < 1_000 {
+        sim.run_for(TICK_MS);
+        steps += 1;
+    }
+    let (epoch, ordered) = ordered_now(&sim);
+    let node = sim.node(0).expect("node 0 runs");
+    assert!(
+        !ordered.is_empty(),
+        "node 0 ordered blocks of epoch {}",
+        epoch.info.number
+    );
+    let lacking = ordered[0];
+    let answer = node.certificates_missing_from(&status_of(&epoch, |b| b != lacking));
+    assert_eq!(answer.len(), 1, "only the block the status lacks");
+    let names = sim.names().to_vec();
+    let membership = crate::verify::Membership {
+        nodes: &names,
+        strong_quorum: crate::topology::strong_quorum_size(names.len()),
+    };
+    let wrapped = bft::ConsensusCertificate {
+        certificate: Some(bft::consensus_certificate::Certificate::CommitCertificate(
+            answer[0].clone(),
+        )),
+    };
+    crate::verify::verify_certificate(&wrapped, &membership, &sim.keys(), None).expect("holds");
+    let all = node.certificates_missing_from(&status_of(&epoch, |_| false));
+    assert_eq!(
+        all.len(),
+        ordered.len(),
+        "every ordered block for a status with none"
+    );
+    assert!(node
+        .certificates_missing_from(&status_of(&epoch, |_| true))
+        .is_empty());
+    let mut other_epoch = status_of(&epoch, |_| false);
+    other_epoch.epoch_number += 1;
+    assert!(
+        node.certificates_missing_from(&other_epoch).is_empty(),
+        "another epoch is not answered from the consensus"
+    );
+}
+
+/// `PreviousEpochsRetransmissionsTracker`: the k-th block of a past epoch is slot k / n of segment k % n.
+#[test]
+fn a_status_of_a_past_epoch_picks_the_certificates_by_segment_and_slot() {
+    use bft::{block_status, segment_status};
+    let certs: Vec<bft::CommitCertificate> = (0..6)
+        .map(|k| bft::CommitCertificate {
+            pre_prepare: Some(bft::SignedMessage {
+                message: vec![k],
+                from: String::new(),
+                signature: None,
+            }),
+            commits: Vec::new(),
+        })
+        .collect();
+    let in_progress = |complete: &[bool]| bft::SegmentStatus {
+        status: Some(segment_status::Status::InProgress(bft::SegmentInProgress {
+            view_number: 0,
+            block_statuses: complete
+                .iter()
+                .map(|c| bft::BlockStatus {
+                    status: Some(if *c {
+                        block_status::Status::Complete(())
+                    } else {
+                        block_status::Status::InProgress(bft::BlockInProgress::default())
+                    }),
+                })
+                .collect(),
+        })),
+    };
+    // three segments: segment 0 has blocks 0 and 3, segment 1 has 1 and 4, segment 2 (complete) has 2 and 5
+    let status = bft::EpochStatus {
+        epoch_number: 4,
+        segments: vec![
+            in_progress(&[true, false]),
+            in_progress(&[false, false]),
+            bft::SegmentStatus {
+                status: Some(segment_status::Status::Complete(())),
+            },
+        ],
+    };
+    let picked: Vec<u8> = crate::node::past_certificates_missing_from(&status, &certs)
+        .iter()
+        .map(|c| c.pre_prepare.as_ref().expect("pp").message[0])
+        .collect();
+    assert_eq!(picked, vec![1, 3, 4]);
+}

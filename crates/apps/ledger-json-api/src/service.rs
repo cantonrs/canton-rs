@@ -35,6 +35,8 @@ mod submit;
 mod types;
 mod v1_json;
 
+#[cfg(feature = "protocol")]
+pub(crate) use batch::current_command_ledger_time;
 pub(crate) use commit::standalone_envelopes_for_commits;
 pub use context::{arrival, set_arrival, CommandIdentity, REQUEST_TIME_OUT};
 pub(crate) use context::{

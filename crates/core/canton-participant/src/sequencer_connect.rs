@@ -250,6 +250,43 @@ pub const DEFAULT_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(20
 pub const DEFAULT_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Default jitter percentage (`0..=100`) applied to reconnect backoff.
 pub const DEFAULT_RECONNECT_JITTER_PERCENT: u8 = 20;
+/// Bounded minimum wall-clock floor given to proactive or first-attempt `UNAUTHENTICATED`
+/// re-authentication inside short subscription polling slices (`READ_SLICE = 2 ms`, `M-017`).
+const REAUTH_MIN_DEADLINE: Duration = Duration::from_millis(500);
+
+fn current_unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Returns `true` when a token with a finite, known lifetime has reached `>= 75%` elapsed TTL so
+/// callers refresh before hitting sequencer `UNAUTHENTICATED` rejections (`M-017`).
+fn should_proactively_refresh(
+    token: &Token,
+    issued_at_seconds: Option<i64>,
+    now_seconds: i64,
+) -> bool {
+    if token.expires_at_seconds <= 0 || token.expires_at_seconds == i64::MAX {
+        return false;
+    }
+    let Some(issued) = issued_at_seconds else {
+        return false;
+    };
+    let ttl = token.expires_at_seconds.saturating_sub(issued);
+    if ttl <= 0 {
+        return false;
+    }
+    let threshold_offset = i64::try_from(((i128::from(ttl) * 3) / 4).max(1)).unwrap_or(i64::MAX);
+    now_seconds >= issued.saturating_add(threshold_offset)
+}
+
+fn compute_bounded_reauth_deadline(
+    unary_timeout: Duration,
+    deadline: Option<Instant>,
+) -> Option<Instant> {
+    deadline.map(|d| d.max(Instant::now() + unary_timeout.min(REAUTH_MIN_DEADLINE)))
+}
 
 /// Exponential-backoff retry policy for resilient sequencer reconnection and subscription resume (`S-DEVNET-005`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -876,6 +913,8 @@ pub struct SequencerConnect {
     reauth: Option<Reauth>,
     /// The token this client got for itself after the sequencer refused the one it was given; it takes the given one's place.
     refreshed: Option<Token>,
+    /// `(expires_at_seconds, issued_at_seconds)` of the most recently authenticated token on this client.
+    token_issued_at: Option<(i64, i64)>,
     /// Optional reconnect policy used automatically by [`SequencerConnect::subscribe`] (`S-DEVNET-005`).
     reconnect_policy: Option<ReconnectPolicy>,
 }
@@ -980,6 +1019,7 @@ impl SequencerConnect {
             unary_timeout,
             reauth: None,
             refreshed: None,
+            token_issued_at: None,
             reconnect_policy: None,
         })
     }
@@ -1064,6 +1104,7 @@ impl SequencerConnect {
     ) -> Result<Token, ConnectError> {
         // a token the caller asks for is the one it will use: the one this client got for itself is no longer wanted
         self.refreshed = None;
+        self.token_issued_at = None;
         self.authenticate_for_reuse(member, nonce, signature)
     }
 
@@ -1083,9 +1124,11 @@ impl SequencerConnect {
             self.unary_timeout,
             self.authentication.authenticate(request),
         )?;
+        let expires_at_seconds = r.expires_at.map_or(0, |t| t.seconds);
+        self.token_issued_at = Some((expires_at_seconds, current_unix_seconds()));
         Ok(Token {
             token: r.token,
-            expires_at_seconds: r.expires_at.map_or(0, |t| t.seconds),
+            expires_at_seconds,
         })
     }
 
@@ -1636,6 +1679,7 @@ impl SequencerConnect {
                     token: r.token,
                     expires_at_seconds: r.expires_at.map_or(0, |t| t.seconds),
                 };
+                self.token_issued_at = Some((token.expires_at_seconds, current_unix_seconds()));
                 self.refreshed = Some(token.clone());
                 CancelWait::Completed(Ok(token))
             }
@@ -1645,14 +1689,41 @@ impl SequencerConnect {
         }
     }
 
-    /// Runs `call` with the token that is good now (the one this client got for itself, else the caller's), and once more with a new one when the
-    /// sequencer answers as unauthenticated.
+    fn bounded_reauth_deadline(&self, deadline: Option<Instant>) -> Option<Instant> {
+        compute_bounded_reauth_deadline(self.unary_timeout, deadline)
+    }
+
+    /// Proactively refreshes the active token once `>= 75%` of its known lifetime has elapsed so
+    /// polling and unary RPCs avoid transient `UNAUTHENTICATED` rejections (`M-017`).
+    fn maybe_proactive_refresh(
+        &mut self,
+        token: &Token,
+        cancel: Option<&Arc<AtomicBool>>,
+        deadline: Option<Instant>,
+    ) -> Token {
+        let current = self.refreshed.clone().unwrap_or_else(|| token.clone());
+        let issued_at = self
+            .token_issued_at
+            .and_then(|(exp, issued)| (exp == current.expires_at_seconds).then_some(issued));
+        if self.reauth.is_some()
+            && should_proactively_refresh(&current, issued_at, current_unix_seconds())
+        {
+            let bounded = self.bounded_reauth_deadline(deadline);
+            if let CancelWait::Completed(Ok(fresh)) = self.refresh_cancellable(cancel, bounded) {
+                return fresh;
+            }
+        }
+        current
+    }
+
+    /// Runs `call` with the token that is good now (the one this client got for itself, else the caller's),
+    /// proactively refreshing near expiry and retrying once on `UNAUTHENTICATED`.
     fn authed<T>(
         &mut self,
         token: &Token,
         mut call: impl FnMut(&mut Self, &Token) -> Result<T, ConnectError>,
     ) -> Result<T, ConnectError> {
-        let current = self.refreshed.clone().unwrap_or_else(|| token.clone());
+        let current = self.maybe_proactive_refresh(token, None, None);
         match call(self, &current) {
             Err(e) if self.reauth.is_some() && e.is_unauthenticated() => {
                 let fresh = self.refresh()?;
@@ -1795,6 +1866,9 @@ impl SequencerConnect {
                     cancelled: false,
                 });
             }
+
+            current_token =
+                self.maybe_proactive_refresh(&current_token, cancel_flag.as_ref(), deadline);
 
             let request = Self::with_auth(
                 SubscriptionRequest {
@@ -1957,38 +2031,45 @@ impl SequencerConnect {
                     if !recoverable || consecutive_failures >= req.policy.max_retries {
                         return Err(err);
                     }
+                    // [CANTON-NOTE: SEMANTICS] A single `UNAUTHENTICATED` (token expiry or
+                    // sequencer restart) must re-authenticate immediately without sleeping so short
+                    // `READ_SLICE` polls recover before setting `board.poll_error` / `/readyz` 503 (`M-017`).
+                    // Subsequent failures keep exponential backoff to avoid retry storms.
+                    let skip_backoff = err.is_unauthenticated() && consecutive_failures == 0;
                     let delay = req.policy.backoff_for_attempt(consecutive_failures);
                     consecutive_failures += 1;
-                    let sleep_until = Instant::now() + delay;
-                    while Instant::now() < sleep_until {
-                        if is_cancelled() {
-                            return Ok(ResilientSubscribeOutcome {
-                                events_delivered,
-                                reconnects,
-                                next_cursor,
-                                cancelled: true,
-                            });
-                        }
-                        if deadline.is_some_and(|d| Instant::now() >= d) {
-                            if events_delivered > 0 {
+                    if !skip_backoff {
+                        let sleep_until = Instant::now() + delay;
+                        while Instant::now() < sleep_until {
+                            if is_cancelled() {
                                 return Ok(ResilientSubscribeOutcome {
                                     events_delivered,
                                     reconnects,
                                     next_cursor,
-                                    cancelled: false,
+                                    cancelled: true,
                                 });
                             }
-                            return Err(err);
-                        }
-                        let mut step_sleep = sleep_until
-                            .saturating_duration_since(Instant::now())
-                            .min(Duration::from_millis(25));
-                        if let Some(d) = deadline {
-                            step_sleep =
-                                step_sleep.min(d.saturating_duration_since(Instant::now()));
-                        }
-                        if !step_sleep.is_zero() {
-                            std::thread::sleep(step_sleep);
+                            if deadline.is_some_and(|d| Instant::now() >= d) {
+                                if events_delivered > 0 {
+                                    return Ok(ResilientSubscribeOutcome {
+                                        events_delivered,
+                                        reconnects,
+                                        next_cursor,
+                                        cancelled: false,
+                                    });
+                                }
+                                return Err(err);
+                            }
+                            let mut step_sleep = sleep_until
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(25));
+                            if let Some(d) = deadline {
+                                step_sleep =
+                                    step_sleep.min(d.saturating_duration_since(Instant::now()));
+                            }
+                            if !step_sleep.is_zero() {
+                                std::thread::sleep(step_sleep);
+                            }
                         }
                     }
 
@@ -2021,7 +2102,12 @@ impl SequencerConnect {
                         }
                     }
                     if self.reauth.is_some() {
-                        match self.refresh_cancellable(cancel_flag.as_ref(), deadline) {
+                        let auth_deadline = if skip_backoff {
+                            self.bounded_reauth_deadline(deadline)
+                        } else {
+                            deadline
+                        };
+                        match self.refresh_cancellable(cancel_flag.as_ref(), auth_deadline) {
                             CancelWait::Completed(Ok(fresh)) => current_token = fresh,
                             CancelWait::Completed(Err(auth_err)) => {
                                 if auth_err.is_reconnectable() {
@@ -2137,6 +2223,7 @@ fn served(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::topology_wire::Ed25519Key;
     use std::time::Instant;
 
     /// T-6: a rejected transaction of a downloaded state is not part of it.
@@ -2458,5 +2545,399 @@ mod tests {
                 .is_reconnectable()
         );
         assert!(!ConnectError::Unexpected("bad response".into()).is_reconnectable());
+    }
+
+    #[test]
+    fn proactive_refresh_triggers_at_75_percent_and_skips_sentinels_and_unknown_issuance() {
+        let sentinel_zero = Token {
+            token: vec![1],
+            expires_at_seconds: 0,
+        };
+        let sentinel_neg = Token {
+            token: vec![1],
+            expires_at_seconds: -5,
+        };
+        let sentinel_max = Token {
+            token: vec![1],
+            expires_at_seconds: i64::MAX,
+        };
+        assert!(!should_proactively_refresh(&sentinel_zero, Some(0), 1000));
+        assert!(!should_proactively_refresh(&sentinel_neg, Some(-10), 1000));
+        assert!(!should_proactively_refresh(
+            &sentinel_max,
+            Some(100),
+            1_000_000
+        ));
+
+        // Caller-supplied external/mock tokens with unknown issuance do not pre-refresh.
+        let tok_100 = Token {
+            token: vec![1],
+            expires_at_seconds: 1100,
+        };
+        assert!(!should_proactively_refresh(&tok_100, None, 1090));
+        assert!(!should_proactively_refresh(&tok_100, None, 2000));
+
+        // Known 100s lifetime refreshes at >= 75% elapsed (1075s).
+        assert!(!should_proactively_refresh(&tok_100, Some(1000), 1000));
+        assert!(!should_proactively_refresh(&tok_100, Some(1000), 1074));
+        assert!(should_proactively_refresh(&tok_100, Some(1000), 1075));
+        assert!(should_proactively_refresh(&tok_100, Some(1000), 1099));
+        assert!(should_proactively_refresh(&tok_100, Some(1000), 1200));
+
+        // Short 2s TTL refreshes at >= 1s; 1s TTL does not self-trigger at issuance second.
+        let tok_2 = Token {
+            token: vec![1],
+            expires_at_seconds: 1002,
+        };
+        assert!(!should_proactively_refresh(&tok_2, Some(1000), 1000));
+        assert!(should_proactively_refresh(&tok_2, Some(1000), 1001));
+
+        let tok_1 = Token {
+            token: vec![1],
+            expires_at_seconds: 1001,
+        };
+        assert!(!should_proactively_refresh(&tok_1, Some(1000), 1000));
+        assert!(should_proactively_refresh(&tok_1, Some(1000), 1001));
+
+        // Zero or inverted TTL does not trigger.
+        assert!(!should_proactively_refresh(&tok_1, Some(1001), 1001));
+        assert!(!should_proactively_refresh(&tok_1, Some(1005), 1005));
+    }
+
+    #[test]
+    fn bounded_reauth_deadline_extends_short_poll_slice_without_changing_long_or_none() {
+        assert!(compute_bounded_reauth_deadline(Duration::from_secs(30), None).is_none());
+
+        let now = Instant::now();
+        let short = compute_bounded_reauth_deadline(
+            Duration::from_secs(30),
+            Some(now + Duration::from_millis(2)),
+        )
+        .expect("bounded short deadline");
+        let delta = short.saturating_duration_since(now);
+        assert!(
+            delta >= Duration::from_millis(450) && delta <= Duration::from_millis(650),
+            "expected ~500ms floor for 2ms poll slice, got {delta:?}"
+        );
+
+        let long_in = now + Duration::from_secs(5);
+        let long_out = compute_bounded_reauth_deadline(Duration::from_secs(30), Some(long_in))
+            .expect("long deadline");
+        assert_eq!(long_out, long_in);
+    }
+
+    #[derive(Clone)]
+    struct MockAuthSeqState {
+        valid_token: Arc<std::sync::Mutex<Vec<u8>>>,
+        next_token_seq: Arc<std::sync::atomic::AtomicUsize>,
+        ttl_seconds: i64,
+        auth_calls: Arc<std::sync::atomic::AtomicUsize>,
+        unauth_rejections: Arc<std::sync::atomic::AtomicUsize>,
+        subscribe_calls: Arc<std::sync::atomic::AtomicUsize>,
+        reject_first_subscribe: Arc<AtomicBool>,
+        reject_all_subscribes_unauth: Arc<AtomicBool>,
+    }
+
+    #[tonic::async_trait]
+    impl canton_proto::com::digitalasset::canton::sequencer::api::v30::sequencer_authentication_service_server::SequencerAuthenticationService for MockAuthSeqState {
+        async fn challenge(
+            &self,
+            _request: tonic::Request<ChallengeRequest>,
+        ) -> Result<tonic::Response<canton_proto::com::digitalasset::canton::sequencer::api::v30::sequencer_authentication::ChallengeResponse>, tonic::Status> {
+            Ok(tonic::Response::new(
+                canton_proto::com::digitalasset::canton::sequencer::api::v30::sequencer_authentication::ChallengeResponse {
+                    nonce: vec![9, 9, 9, 9],
+                    fingerprints: vec!["fp-test".to_string()],
+                },
+            ))
+        }
+
+        async fn authenticate(
+            &self,
+            _request: tonic::Request<AuthenticateRequest>,
+        ) -> Result<tonic::Response<canton_proto::com::digitalasset::canton::sequencer::api::v30::sequencer_authentication::AuthenticateResponse>, tonic::Status> {
+            self.auth_calls.fetch_add(1, Ordering::SeqCst);
+            let seq = self.next_token_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let new_tok = vec![u8::try_from(seq).unwrap_or(255); 4];
+            *self
+                .valid_token
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = new_tok.clone();
+            let exp = current_unix_seconds().saturating_add(self.ttl_seconds);
+            Ok(tonic::Response::new(
+                canton_proto::com::digitalasset::canton::sequencer::api::v30::sequencer_authentication::AuthenticateResponse {
+                    token: new_tok,
+                    expires_at: Some(prost_types::Timestamp {
+                        seconds: exp,
+                        nanos: 0,
+                    }),
+                },
+            ))
+        }
+
+        async fn logout(
+            &self,
+            _request: tonic::Request<canton_proto::com::digitalasset::canton::sequencer::api::v30::sequencer_authentication::LogoutRequest>,
+        ) -> Result<tonic::Response<canton_proto::com::digitalasset::canton::sequencer::api::v30::sequencer_authentication::LogoutResponse>, tonic::Status> {
+            Ok(tonic::Response::new(
+                canton_proto::com::digitalasset::canton::sequencer::api::v30::sequencer_authentication::LogoutResponse {},
+            ))
+        }
+    }
+
+    type MockSubStream = std::pin::Pin<
+        Box<
+            dyn tokio_stream::Stream<
+                    Item = Result<
+                        canton_proto::com::digitalasset::canton::sequencer::api::v30::SubscriptionResponse,
+                        tonic::Status,
+                    >,
+                > + Send,
+        >,
+    >;
+
+    #[tonic::async_trait]
+    impl canton_proto::com::digitalasset::canton::sequencer::api::v30::sequencer_service_server::SequencerService for MockAuthSeqState {
+        async fn get_time(
+            &self,
+            request: tonic::Request<GetTimeRequest>,
+        ) -> Result<tonic::Response<canton_proto::com::digitalasset::canton::sequencer::api::v30::GetTimeResponse>, tonic::Status> {
+            let got = request
+                .metadata()
+                .get_bin("authtoken-bin")
+                .and_then(|v| v.to_bytes().ok())
+                .map(|b| b.to_vec())
+                .unwrap_or_default();
+            let expected = self
+                .valid_token
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if got != expected {
+                self.unauth_rejections.fetch_add(1, Ordering::SeqCst);
+                return Err(tonic::Status::unauthenticated(
+                    "The request does not have valid authentication credentials",
+                ));
+            }
+            Ok(tonic::Response::new(
+                canton_proto::com::digitalasset::canton::sequencer::api::v30::GetTimeResponse {
+                    sequencing_timestamp: Some(42_000),
+                },
+            ))
+        }
+
+        async fn get_traffic_state_for_member(
+            &self,
+            _request: tonic::Request<canton_proto::com::digitalasset::canton::sequencer::api::v30::GetTrafficStateForMemberRequest>,
+        ) -> Result<tonic::Response<canton_proto::com::digitalasset::canton::sequencer::api::v30::GetTrafficStateForMemberResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn send_async(
+            &self,
+            _request: tonic::Request<SendAsyncRequest>,
+        ) -> Result<tonic::Response<canton_proto::com::digitalasset::canton::sequencer::api::v30::SendAsyncResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        type SubscribeStream = MockSubStream;
+
+        async fn subscribe(
+            &self,
+            _request: tonic::Request<SubscriptionRequest>,
+        ) -> Result<tonic::Response<Self::SubscribeStream>, tonic::Status> {
+            self.subscribe_calls.fetch_add(1, Ordering::SeqCst);
+            if self.reject_all_subscribes_unauth.load(Ordering::SeqCst)
+                || self.reject_first_subscribe.swap(false, Ordering::SeqCst)
+            {
+                self.unauth_rejections.fetch_add(1, Ordering::SeqCst);
+                return Err(tonic::Status::unauthenticated(
+                    "The request does not have valid authentication credentials",
+                ));
+            }
+            let stream = tokio_stream::pending();
+            Ok(tonic::Response::new(Box::pin(stream)))
+        }
+
+        async fn acknowledge_signed(
+            &self,
+            _request: tonic::Request<canton_proto::com::digitalasset::canton::sequencer::api::v30::AcknowledgeSignedRequest>,
+        ) -> Result<tonic::Response<canton_proto::com::digitalasset::canton::sequencer::api::v30::AcknowledgeSignedResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        type DownloadTopologyStateForInitStream = std::pin::Pin<
+            Box<
+                dyn tokio_stream::Stream<
+                        Item = Result<
+                            canton_proto::com::digitalasset::canton::sequencer::api::v30::DownloadTopologyStateForInitResponse,
+                            tonic::Status,
+                        >,
+                    > + Send,
+            >,
+        >;
+
+        async fn download_topology_state_for_init(
+            &self,
+            _request: tonic::Request<DownloadTopologyStateForInitRequest>,
+        ) -> Result<tonic::Response<Self::DownloadTopologyStateForInitStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn download_topology_state_for_init_hash(
+            &self,
+            _request: tonic::Request<canton_proto::com::digitalasset::canton::sequencer::api::v30::DownloadTopologyStateForInitHashRequest>,
+        ) -> Result<tonic::Response<canton_proto::com::digitalasset::canton::sequencer::api::v30::DownloadTopologyStateForInitHashResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+    }
+
+    fn spawn_mock_auth_seq(
+        state: MockAuthSeqState,
+    ) -> (u16, Arc<tokio::sync::Notify>, std::thread::JoinHandle<()>) {
+        use canton_proto::com::digitalasset::canton::sequencer::api::v30::{
+            sequencer_authentication_service_server::SequencerAuthenticationServiceServer,
+            sequencer_service_server::SequencerServiceServer,
+        };
+        let shutdown = Arc::new(tokio::sync::Notify::new());
+        let shutdown_bg = Arc::clone(&shutdown);
+        let (port_tx, port_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build mock tokio rt");
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind mock sequencer");
+                let port = listener.local_addr().expect("mock addr").port();
+                let _ = port_tx.send(port);
+                let _ = tonic::transport::Server::builder()
+                    .add_service(SequencerAuthenticationServiceServer::new(state.clone()))
+                    .add_service(SequencerServiceServer::new(state))
+                    .serve_with_incoming_shutdown(
+                        tokio_stream::wrappers::TcpListenerStream::new(listener),
+                        async move { shutdown_bg.notified().await },
+                    )
+                    .await;
+            });
+        });
+        let port = port_rx.recv().expect("mock port");
+        (port, shutdown, handle)
+    }
+
+    #[test]
+    fn proactive_refresh_and_first_attempt_unauth_skip_backoff_preserve_readiness() {
+        let state = MockAuthSeqState {
+            valid_token: Arc::new(std::sync::Mutex::new(Vec::new())),
+            next_token_seq: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            ttl_seconds: 3,
+            auth_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            unauth_rejections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            subscribe_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            reject_first_subscribe: Arc::new(AtomicBool::new(false)),
+            reject_all_subscribes_unauth: Arc::new(AtomicBool::new(false)),
+        };
+        let (port, shutdown, handle) = spawn_mock_auth_seq(state.clone());
+
+        let url = format!("http://127.0.0.1:{port}");
+        let mut client = SequencerConnect::connect(&url).expect("connect mock sequencer");
+        let auth_key = Ed25519Key::from_seed([7u8; 32]);
+        let seed = auth_key.seed();
+        client.set_reauth(
+            "PAR::p1::1220test",
+            "mysync::1220test::37-0",
+            Box::new(move |hash| Ed25519Key::from_seed(seed).sign_bytes(hash)),
+        );
+
+        let challenge = client
+            .challenge("PAR::p1::1220test", &[37])
+            .expect("challenge");
+        let hash = AuthKey::challenge_hash(&challenge.nonce, "mysync::1220test::37-0")
+            .expect("challenge hash");
+        let sig = auth_key.sign_bytes(&hash);
+        let token = client
+            .authenticate("PAR::p1::1220test", &challenge.nonce, sig)
+            .expect("authenticate");
+        assert_eq!(state.auth_calls.load(Ordering::SeqCst), 1);
+
+        // 1. Before 75% TTL, RPC uses existing token without extra reauth.
+        let t1 = client
+            .sequencer_time("PAR::p1::1220test", "mysync::1220test::37-0", Some(&token))
+            .expect("get_time with fresh token");
+        assert_eq!(t1, Some(42_000));
+        assert_eq!(state.auth_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Sleep past 75% of 3s TTL -> client proactively refreshes BEFORE hitting server rejection.
+        std::thread::sleep(Duration::from_millis(2150));
+        let t2 = client
+            .sequencer_time("PAR::p1::1220test", "mysync::1220test::37-0", Some(&token))
+            .expect("get_time triggers proactive refresh");
+        assert_eq!(t2, Some(42_000));
+        assert_eq!(state.auth_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(state.unauth_rejections.load(Ordering::SeqCst), 0);
+
+        // 3. First-attempt UNAUTHENTICATED in subscribe_resilient skips long backoff and
+        // completes re-auth inside a short 5ms READ_SLICE without returning Err (keeping /readyz 200).
+        state.reject_first_subscribe.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        let outcome = client
+            .subscribe_resilient(
+                ResilientSubscribeRequest {
+                    member: "PAR::p1::1220test",
+                    synchronizer_id: "mysync::1220test::37-0",
+                    token: &token,
+                    after_micros: Some(0),
+                    max_events: Some(1),
+                    wait: Some(Duration::from_millis(5)),
+                    policy: ReconnectPolicy {
+                        max_retries: 3,
+                        initial_backoff: Duration::from_millis(400),
+                        max_backoff: Duration::from_millis(800),
+                        jitter_percent: 0,
+                    },
+                    cancel: None,
+                },
+                |_| true,
+            )
+            .expect("1st UNAUTHENTICATED must re-auth immediately without poisoning poll_error");
+        let elapsed = started.elapsed();
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.reconnects, 1);
+        assert_eq!(state.auth_calls.load(Ordering::SeqCst), 3);
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "1st-attempt UNAUTHENTICATED must skip 400ms backoff, took {elapsed:?}"
+        );
+
+        // 4. Negative control: persistent UNAUTHENTICATED on 2nd+ attempts respects backoff and returns Err.
+        state
+            .reject_all_subscribes_unauth
+            .store(true, Ordering::SeqCst);
+        let err = client
+            .subscribe_resilient(
+                ResilientSubscribeRequest {
+                    member: "PAR::p1::1220test",
+                    synchronizer_id: "mysync::1220test::37-0",
+                    token: &token,
+                    after_micros: Some(0),
+                    max_events: Some(1),
+                    wait: Some(Duration::from_millis(250)),
+                    policy: ReconnectPolicy {
+                        max_retries: 2,
+                        initial_backoff: Duration::from_millis(50),
+                        max_backoff: Duration::from_millis(50),
+                        jitter_percent: 0,
+                    },
+                    cancel: None,
+                },
+                |_| true,
+            )
+            .expect_err("persistent UNAUTHENTICATED must fail so /readyz reports 503");
+        assert!(err.is_unauthenticated());
+
+        shutdown.notify_one();
+        let _ = handle.join();
     }
 }

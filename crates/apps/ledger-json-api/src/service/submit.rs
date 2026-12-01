@@ -155,10 +155,11 @@ impl ExecutionService {
                             self.contract_counter
                                 .fetch_max(working_ledger.contracts.len() as u64, Ordering::SeqCst);
 
+                            let (ledger_time, _lt_guard) = self.enter_command_ledger_time();
                             let mut engine = Engine::new(&package.world);
-                            // [CANTON-NOTE: SEMANTICS] `getTime` of a choice is the ledger time of the command (the clock of the service), not 0: the rounds
+                            // [CANTON-NOTE: SEMANTICS] `getTime` of a choice is the ledger time of the command (the clock of the service or pinned synchronizer time), not 0: the rounds
                             // of the official Splice DARs open at the bootstrap time and their `opensAt` checks compare with it.
-                            engine.set_time_micros(crate::clock::now_micros());
+                            engine.set_time_micros(ledger_time);
                             engine.set_contract_id_allocator(self.contract_id_allocator());
 
                             let created = engine
@@ -208,7 +209,7 @@ impl ExecutionService {
                                 witness_parties: witness.clone(),
                                 active: true,
                                 key_value: created.key.clone(),
-                                created_at_micros: crate::clock::now_micros(),
+                                created_at_micros: ledger_time,
                                 created_event_blob: String::new(),
                                 contract_key_hash,
                                 key_maintainers: Vec::new(),
@@ -329,10 +330,11 @@ impl ExecutionService {
                             if iface_exec.is_none() && staged_root_package_id.is_none() {
                                 staged_root_package_id = Some(package.main_package_id.clone());
                             }
+                            let (ledger_time, _lt_guard) = self.enter_command_ledger_time();
                             let mut engine = Engine::new(&package.world);
-                            // [CANTON-NOTE: SEMANTICS] `getTime` of a choice is the ledger time of the command (the clock of the service), not 0: the rounds
+                            // [CANTON-NOTE: SEMANTICS] `getTime` of a choice is the ledger time of the command (the clock of the service or pinned synchronizer time), not 0: the rounds
                             // of the official Splice DARs open at the bootstrap time and their `opensAt` checks compare with it.
-                            engine.set_time_micros(crate::clock::now_micros());
+                            engine.set_time_micros(ledger_time);
                             engine.set_contract_id_allocator(self.contract_id_allocator());
 
                             // Seed target contract
@@ -487,7 +489,7 @@ impl ExecutionService {
                                     witness_parties: witness.clone(),
                                     active: created.active,
                                     key_value: created.key.clone(),
-                                    created_at_micros: crate::clock::now_micros(),
+                                    created_at_micros: ledger_time,
                                     created_event_blob: String::new(),
                                     contract_key_hash,
                                     key_maintainers: Vec::new(),

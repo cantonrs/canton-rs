@@ -16,7 +16,14 @@ impl Consensus {
         use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::{
             block_status, segment_status, BlockInProgress, BlockStatus, EpochStatus, SegmentInProgress, SegmentStatus,
         };
+        // a running node answers with the certificates the peer lacks (U-71); one that has not started asks for the same in turn
         if self.is_started() {
+            if let Err(err) = self.answer_retransmission(signed) {
+                crate::diag::diag_eprintln!(
+                    "RETRANSMISSION halted on poisoned state answering {}: {err}",
+                    signed.from
+                );
+            }
             return;
         }
         let Some(theirs) = canton_bft_orderer::wire::unwrap_versioned(&signed.message, 30)
@@ -376,23 +383,37 @@ impl Consensus {
                 // [CANTON-NOTE: STATE-TRANSFER] The state this node kept is for an earlier epoch than the one it joins (or this is a fresh join at epoch > 0 with no persisted policy):
                 // fetch the epochs between from peers to rebuild leader selection state (U-52).
                 let kept = lock_critical(&self.persisted_policy, "persisted_policy")?.clone();
+                // [CANTON-NOTE: STATE-TRANSFER] A transfer that ended before the epoch the peers are in now (they moved on while it ran, U-71) goes on
+                // from the state it reached instead of joining that epoch with the leader selection state of an earlier one.
+                let behind_result = {
+                    let mut ready = self.lock_ready_policy()?;
+                    if ready.as_ref().is_some_and(|p| p.epoch_number < epoch) {
+                        ready.take()
+                    } else {
+                        None
+                    }
+                };
                 let no_result_yet = self.lock_ready_policy()?.is_none();
-                let transfer_from = kept
-                    .clone()
-                    .filter(|p| p.epoch_number < epoch && no_result_yet)
-                    .or_else(|| {
-                        (kept.is_none() && epoch > 0 && no_result_yet).then(|| {
-                            canton_bft_orderer::blacklist::PolicyState::first(&nodes, length)
+                let transfer_from = behind_result.or_else(|| {
+                    kept.clone()
+                        .filter(|p| p.epoch_number < epoch && no_result_yet)
+                        .or_else(|| {
+                            (kept.is_none() && epoch > 0 && no_result_yet).then(|| {
+                                canton_bft_orderer::blacklist::PolicyState::first(&nodes, length)
+                            })
                         })
-                    });
+                });
                 if let Some(base_policy) = transfer_from {
                     crate::diag::diag_eprintln!(
                             "CONSENSUS state transfer: this node's state is for epoch {}, the peers are in epoch {epoch}",
                             base_policy.epoch_number
                         );
+                    // the last block the sequencer got: in this run if any, else before the restart
                     let output_after = {
                         let o = self.lock_output()?;
-                        o.restored_last_output_block.zip(o.restored_last_bft_time)
+                        o.latest_output
+                            .map(|(_, block, time)| (block, time))
+                            .or(o.restored_last_output_block.zip(o.restored_last_bft_time))
                     };
                     *self.lock_catchup()? =
                         Some(CatchUp::new(base_policy, epoch, signed, output_after));
@@ -855,6 +876,7 @@ pub(super) fn report(events: Vec<canton_bft_orderer::node::Event>) {
                 "CONSENSUS view change of the segment starting at block {first_block} of epoch {epoch} completed in view {view}"
             ),
             canton_bft_orderer::node::Event::Dropped(why) => crate::diag::diag_eprintln!("CONSENSUS dropped: {why}"),
+            canton_bft_orderer::node::Event::BlockCertified { .. } => {}
         }
     }
 }

@@ -551,12 +551,14 @@ fn emit_node_gauge<F>(
 pub struct ExporterState {
     pub snapshot: Arc<RwLock<Option<ClusterSnapshot>>>,
     pub api_telemetry: Arc<RwLock<BTreeMap<String, NodeApiTelemetry>>>,
+    pub log_hub: Option<super::log_rotate::LogHub>,
 }
 
 /// One parsed HTTP/1.x request passed to [`serve_tiny_http`] handlers (`RT-025`, `RT-028`).
 pub struct TinyRequest<'a> {
     pub method: &'a str,
     pub path: &'a str,
+    pub query: Option<&'a str>,
     pub authorization: Option<&'a str>,
     pub peer_is_loopback: bool,
     pub bind_is_loopback: bool,
@@ -740,7 +742,9 @@ fn serve_connection(
         {
             TinyResponse::text("400 Bad Request", "malformed HTTP request line\n")
         } else {
-            let path = raw_target.split('?').next().unwrap_or(raw_target);
+            let (path, query) = raw_target
+                .split_once('?')
+                .map_or((raw_target, None), |(p, q)| (p, Some(q)));
             let mut authorization: Option<String> = None;
             for line in lines {
                 if let Some((k, v)) = line.split_once(':') {
@@ -752,6 +756,7 @@ fn serve_connection(
             let req = TinyRequest {
                 method,
                 path,
+                query,
                 authorization: authorization.as_deref(),
                 peer_is_loopback,
                 bind_is_loopback,
@@ -781,7 +786,22 @@ fn serve_connection(
     let _ = stream.flush();
 }
 
-/// Binds `--metrics-bind:metrics-port` and serves `/metrics`, `/livez`, `/readyz` until stopped.
+/// Builds a startup warning when the supervisor exporter binds a non-loopback address without
+/// `CANTON_RS_METRICS_TOKEN`, explaining that protected endpoints remain fail-closed `401` (`M-017`).
+pub(crate) fn non_loopback_missing_token_warning(
+    addr: SocketAddr,
+    token_configured: bool,
+) -> Option<String> {
+    if addr.ip().is_loopback() || token_configured {
+        return None;
+    }
+    Some(format!(
+        "WARN: supervisor metrics server bound on non-loopback address {addr} without {ENV_SUPERVISOR_METRICS_TOKEN}; /metrics, /snapshot, and /logs will return 401 Unauthorized to remote/Docker bridge callers"
+    ))
+}
+
+/// Binds `--metrics-bind:metrics-port` and serves `/metrics`, `/healthz`, `/livez`, `/readyz`,
+/// `/snapshot`, and `/logs` until stopped.
 pub fn spawn_metrics_server(
     bind: &str,
     port: u16,
@@ -793,6 +813,12 @@ pub fn spawn_metrics_server(
         .map_err(|e| format!("invalid metrics bind address {bind}:{port}: {e}"))?;
     let listener = TcpListener::bind(addr)
         .map_err(|e| format!("cannot bind supervisor metrics on {addr}: {e}"))?;
+    let token_configured = std::env::var(ENV_SUPERVISOR_METRICS_TOKEN)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    if let Some(warn) = non_loopback_missing_token_warning(addr, token_configured) {
+        eprintln!("{warn}");
+    }
     serve_tiny_http(listener, shutdown, move |req| {
         exporter_response(&state, req)
     })
@@ -815,7 +841,7 @@ fn exporter_response(state: &ExporterState, req: &TinyRequest<'_>) -> TinyRespon
             .clone()
     };
     match req.path {
-        "/livez" => TinyResponse::text("200 OK", "ok\n"),
+        "/livez" | "/healthz" => TinyResponse::text("200 OK", "ok\n"),
         "/readyz" => match snapshot() {
             Some(s)
                 if !s.nodes.is_empty()
@@ -886,6 +912,28 @@ fn exporter_response(state: &ExporterState, req: &TinyRequest<'_>) -> TinyRespon
                     .and_then(|s| serde_json::to_string_pretty(&s).ok())
                     .unwrap_or_else(|| "null".to_string()),
             )
+        }
+        // [CANTON-NOTE: DEFENSIVE] M-017: `/logs` exposes bounded in-memory node logs strictly behind
+        // mandatory `CANTON_RS_METRICS_TOKEN` Bearer auth (no loopback bypass) with secret redaction.
+        "/logs" => {
+            let authorized = matches!(
+                bearer_matches_env(req.authorization, ENV_SUPERVISOR_METRICS_TOKEN),
+                Some(true)
+            );
+            if !authorized {
+                return TinyResponse::text(
+                    "401 Unauthorized",
+                    "unauthorized: /logs requires CANTON_RS_METRICS_TOKEN Bearer auth\n",
+                )
+                .with_header("WWW-Authenticate", "Bearer realm=\"canton-rs-metrics\"");
+            }
+            match super::log_rotate::parse_http_logs_query(req.query) {
+                Ok(parsed) => TinyResponse::json(
+                    "200 OK",
+                    super::log_rotate::render_http_logs_json(state.log_hub.as_ref(), &parsed),
+                ),
+                Err(msg) => TinyResponse::text("400 Bad Request", msg),
+            }
         }
         _ => TinyResponse::text("404 Not Found", "not found\n"),
     }
@@ -1449,9 +1497,31 @@ mod tests {
         out
     }
 
+    static METRICS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct MetricsEnvGuard<'a> {
+        _lock: std::sync::MutexGuard<'a, ()>,
+    }
+
+    impl<'a> MetricsEnvGuard<'a> {
+        fn clear() -> Self {
+            let lock = METRICS_ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::env::remove_var(ENV_SUPERVISOR_METRICS_TOKEN);
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for MetricsEnvGuard<'_> {
+        fn drop(&mut self) {
+            std::env::remove_var(ENV_SUPERVISOR_METRICS_TOKEN);
+        }
+    }
+
     #[test]
     fn rt028_metrics_blocks_unauth_snapshot_non_get_and_non_loopback_without_token() {
-        std::env::remove_var(ENV_SUPERVISOR_METRICS_TOKEN);
+        let _env = MetricsEnvGuard::clear();
 
         // 1. Loopback listener: /metrics allowed, /snapshot -> 401, POST /metrics -> 405.
         let port = free_port();
@@ -1528,7 +1598,145 @@ mod tests {
         );
         assert!(r_ok_s.starts_with("HTTP/1.1 200"), "{r_ok_s}");
 
-        std::env::remove_var(ENV_SUPERVISOR_METRICS_TOKEN);
+        nl_shutdown.store(true, Ordering::SeqCst);
+        let _ = nl_handle.join();
+    }
+
+    #[test]
+    fn healthz_alias_and_non_loopback_missing_token_warning() {
+        let _env = MetricsEnvGuard::clear();
+        let loopback: SocketAddr = "127.0.0.1:9465".parse().expect("loopback addr");
+        let any: SocketAddr = "0.0.0.0:9465".parse().expect("any addr");
+
+        assert!(non_loopback_missing_token_warning(loopback, false).is_none());
+        assert!(non_loopback_missing_token_warning(loopback, true).is_none());
+        assert!(non_loopback_missing_token_warning(any, true).is_none());
+        let warn = non_loopback_missing_token_warning(any, false)
+            .expect("non-loopback without token must warn");
+        assert!(warn.contains("CANTON_RS_METRICS_TOKEN"), "{warn}");
+        assert!(warn.contains("401"), "{warn}");
+
+        let port = free_port();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let handle = spawn_metrics_server(
+            "127.0.0.1",
+            port,
+            ExporterState::default(),
+            Arc::clone(&shutdown),
+        )
+        .expect("spawn exporter");
+
+        let livez = get(port, "/livez");
+        let healthz = get(port, "/healthz");
+        assert!(livez.starts_with("HTTP/1.1 200"), "{livez}");
+        assert!(healthz.starts_with("HTTP/1.1 200"), "{healthz}");
+        assert!(healthz.ends_with("\r\n\r\nok\n"), "{healthz}");
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn logs_endpoint_requires_bearer_masks_secrets_and_filters_query() {
+        let _env = MetricsEnvGuard::clear();
+        let hub = super::super::log_rotate::LogHub::new();
+        hub.push("p1", "2026-11-30 DEBUG verbose trace");
+        hub.push(
+            "p1",
+            "2026-11-30 INFO connected postgres://user:supersecret@db:5432/app",
+        );
+        hub.push(
+            "p1",
+            "2026-11-30 WARN Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhIn0.sig1234",
+        );
+        hub.push("p2", "2026-11-30 ERROR auth password=mysecret failed");
+
+        let state = ExporterState {
+            log_hub: Some(hub),
+            ..ExporterState::default()
+        };
+
+        // 1. Fail closed 401 on loopback and non-loopback without CANTON_RS_METRICS_TOKEN.
+        let lb_port = free_port();
+        let lb_shutdown = Arc::new(AtomicBool::new(false));
+        let lb_handle = spawn_metrics_server(
+            "127.0.0.1",
+            lb_port,
+            state.clone(),
+            Arc::clone(&lb_shutdown),
+        )
+        .expect("spawn loopback exporter");
+        let unauth_lb = send_req(lb_port, "GET /logs HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(
+            unauth_lb.starts_with("HTTP/1.1 401"),
+            "loopback GET /logs without token must return 401: {unauth_lb}"
+        );
+        lb_shutdown.store(true, Ordering::SeqCst);
+        let _ = lb_handle.join();
+
+        let nl_port = free_port();
+        let nl_shutdown = Arc::new(AtomicBool::new(false));
+        let nl_handle = spawn_metrics_server("0.0.0.0", nl_port, state, Arc::clone(&nl_shutdown))
+            .expect("spawn non-loopback exporter");
+        let unauth_nl = send_req(nl_port, "GET /logs HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(
+            unauth_nl.starts_with("HTTP/1.1 401"),
+            "non-loopback GET /logs without token must return 401: {unauth_nl}"
+        );
+
+        // 2. Wrong Bearer -> 401.
+        std::env::set_var(ENV_SUPERVISOR_METRICS_TOKEN, "m017-logs-secret");
+        let wrong_tok = send_req(
+            nl_port,
+            "GET /logs HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\n\r\n",
+        );
+        assert!(
+            wrong_tok.starts_with("HTTP/1.1 401"),
+            "wrong Bearer must return 401: {wrong_tok}"
+        );
+
+        // 3. Valid Bearer + filtering + limit clamping + redaction proof.
+        let ok_p1 = send_req(
+            nl_port,
+            "GET /logs?node=p1&level=info&limit=5000 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer m017-logs-secret\r\n\r\n",
+        );
+        assert!(ok_p1.starts_with("HTTP/1.1 200"), "{ok_p1}");
+        let body = ok_p1
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .expect("HTTP body");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("JSON logs body");
+        assert_eq!(parsed["count"], 2);
+        let logs = parsed["logs"].as_array().expect("logs array");
+        assert!(logs.iter().all(|e| e["node"] == "p1"));
+        assert!(!body.contains("supersecret"), "URL password leaked: {body}");
+        assert!(!body.contains("sig1234"), "JWT sig leaked: {body}");
+        assert!(!body.contains("eyJhbGciOiJIUzI1NiJ9"), "JWT leaked: {body}");
+        assert!(body.contains("postgres://user:****@db:5432/app"), "{body}");
+        assert!(body.contains("Bearer ****"), "{body}");
+
+        let ok_p2 = send_req(
+            nl_port,
+            "GET /logs?node=p2&level=error&limit=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer m017-logs-secret\r\n\r\n",
+        );
+        assert!(ok_p2.starts_with("HTTP/1.1 200"), "{ok_p2}");
+        assert!(!ok_p2.contains("mysecret"), "kv password leaked: {ok_p2}");
+        assert!(ok_p2.contains("password=****"), "{ok_p2}");
+
+        // 4. Invalid query parameters -> 400 Bad Request.
+        for bad_path in ["/logs?level=bogus", "/logs?limit=0", "/logs?limit=abc"] {
+            let bad = send_req(
+                nl_port,
+                &format!(
+                    "GET {bad_path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer m017-logs-secret\r\n\r\n"
+                ),
+            );
+            assert!(
+                bad.starts_with("HTTP/1.1 400"),
+                "{bad_path} must return 400: {bad}"
+            );
+        }
+
         nl_shutdown.store(true, Ordering::SeqCst);
         let _ = nl_handle.join();
     }

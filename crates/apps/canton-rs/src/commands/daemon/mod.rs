@@ -99,7 +99,7 @@ pub struct DaemonArgs {
     /// Disable automatic backoff restart on child failure (`Daemon` fails fast so container orchestrators can restart it).
     #[arg(long)]
     pub no_restart: bool,
-    /// Bind supervisor Prometheus HTTP exporter (`GET /metrics`, `GET /healthz`, `GET /readyz`, `GET /snapshot`).
+    /// Bind supervisor Prometheus & diagnostics HTTP exporter (`GET /metrics`, `GET /healthz`, `GET /livez`, `GET /readyz`, `GET /snapshot`, `GET /logs`).
     #[arg(long)]
     pub metrics_port: Option<u16>,
     /// Bind address for supervisor Prometheus exporter (`--metrics-port`).

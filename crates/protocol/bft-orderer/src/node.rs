@@ -42,6 +42,8 @@ impl std::fmt::Display for ProofQueueFull {
 impl std::error::Error for ProofQueueFull {}
 
 mod ordering;
+mod retransmission;
+pub use retransmission::past_certificates_missing_from;
 mod view_change;
 
 /// The ordering topology in force for an epoch: its nodes and its length in blocks.
@@ -78,6 +80,13 @@ pub enum Event {
         epoch: i64,
         block: i64,
         empty: bool,
+    },
+    /// The commit certificate a block was ordered with (`CommitCertificate`, encoded): its proposal and the strong quorum of commits for it. Comes just
+    /// before the block's [`Event::BlockOrdered`]; a node keeps the certificates of completed epochs to answer a state transfer (`EpochStore.loadCompleteBlocks`).
+    BlockCertified {
+        epoch: i64,
+        block: i64,
+        certificate: Vec<u8>,
     },
     EpochStarted {
         epoch: i64,

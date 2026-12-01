@@ -595,10 +595,14 @@ impl ProtocolCommitter for NodeCommitter {
         } else {
             new.template_id.to_string()
         };
+        let pinned_now = crate::service::current_command_ledger_time();
         let (now, prepared) = self
             .node
             .with(|node| {
-                let now = node.current_time()?;
+                let now = match pinned_now {
+                    Some(t) => t,
+                    None => node.current_time()?,
+                };
                 let prepared = node.prepare_create_for_allocation(
                     &self.package_name,
                     &qualified,
@@ -900,6 +904,17 @@ impl ProtocolCommitter for NodeCommitter {
 
     fn abort_transaction(&self, transaction: u64) {
         self.abort(transaction);
+    }
+
+    fn current_ledger_time(&self) -> Option<i64> {
+        self.node
+            .with(|n| n.current_time())
+            .ok()
+            .and_then(Result::ok)
+    }
+
+    fn transaction_ledger_time(&self, transaction: u64) -> Option<i64> {
+        self.ledger_time_of(transaction)
     }
 
     fn load_loaded_dar(&self, loaded: &lf_archive::LoadedDar) -> Result<(), ApiError> {

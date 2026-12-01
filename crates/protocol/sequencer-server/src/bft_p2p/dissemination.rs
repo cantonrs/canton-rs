@@ -316,27 +316,30 @@ impl Consensus {
                         }
                     }
                     canton_bft_orderer::node::Event::BlockOrdered { epoch, block, .. } => {
-                        let mut cache = lock_or_recover(&self.recent_pbft, "recent_pbft");
-                        if let Some(msgs) = cache.get(block) {
-                            for m in msgs {
-                                if let Some((_, _, _, disc)) = pbft_discriminator(m) {
-                                    if matches!(disc, 0 | 2) {
-                                        store.save_pbft_completed(
-                                            *block,
-                                            *epoch,
-                                            disc,
-                                            m.from.clone(),
-                                            m.encode_to_vec(),
-                                        );
-                                    }
+                        let cache = lock_or_recover(&self.recent_pbft, "recent_pbft");
+                        for m in cache.block(*epoch, *block) {
+                            if let Some((_, _, _, disc)) = pbft_discriminator(m) {
+                                if matches!(disc, 0 | 2) {
+                                    store.save_pbft_completed(
+                                        *block,
+                                        *epoch,
+                                        disc,
+                                        m.from.clone(),
+                                        m.encode_to_vec(),
+                                    );
                                 }
                             }
                         }
-                        let keep_from = block.saturating_sub(200);
-                        cache.retain(|b, _| *b >= keep_from);
                     }
                     _ => {}
                 }
+            }
+        }
+        self.keep_certified(&events);
+        // after the promotion above, and whatever the persistence backend (see `pbft_cache::RecentPbft`)
+        for e in &events {
+            if let canton_bft_orderer::node::Event::BlockOrdered { epoch, .. } = e {
+                lock_or_recover(&self.recent_pbft, "recent_pbft").on_block_ordered(*epoch);
             }
         }
         report(events);
@@ -415,7 +418,14 @@ impl Consensus {
                 }
                 return Ok(());
             }
-            self.lock_output()?.waiting.pop_front();
+            {
+                let mut o = self.lock_output()?;
+                o.waiting.pop_front();
+                // [CANTON-NOTE: DEFENSIVE] The block is out: its batches will not be asked for again, so their retry timestamps go (they were never removed before).
+                for b in &batches {
+                    o.asked.remove(&b.id);
+                }
+            }
             // the block's batches are ordered: they no longer count against the quota of the peers that had them stored
             {
                 let mut quota = lock_or_recover(&self.store_quota, "store_quota");
@@ -555,13 +565,14 @@ impl Consensus {
                         let _ = std::fs::rename(&out_tmp, path.with_extension("output"));
                     }
                     if is_last_in_epoch {
-                        use std::io::Write as _;
-                        if let Ok(mut bf) = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(path.with_extension("output_boundary"))
-                        {
-                            let _ = writeln!(bf, "{block} {block_time}");
+                        if let Err(e) = super::storage::append_output_boundary(
+                            &path.with_extension("output_boundary"),
+                            block,
+                            block_time,
+                        ) {
+                            crate::diag::diag_eprintln!(
+                                "OUTPUT could not record the boundary of block {block}: {e}"
+                            );
                         }
                     }
                     if is_last_in_epoch || block_alters_topology {

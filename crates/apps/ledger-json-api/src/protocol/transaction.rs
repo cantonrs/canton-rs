@@ -264,6 +264,17 @@ impl NodeCommitter {
         })
     }
 
+    /// Ledger timestamp drawn for `transaction` when its plans were initialized.
+    pub(super) fn ledger_time_of(&self, transaction: u64) -> Option<i64> {
+        self.transactions
+            .lock()
+            .ok()?
+            .get(&transaction)?
+            .plans
+            .first()
+            .map(|p| p.now)
+    }
+
     pub(super) fn abort(&self, transaction: u64) {
         if let Ok(mut transactions) = self.transactions.lock() {
             transactions.remove(&transaction);

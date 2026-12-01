@@ -210,6 +210,14 @@ impl ConsensusNode {
             .take(strong)
             .map(|(_, c)| c.2.clone())
             .collect();
+        let certified = state.pre_prepare.as_ref().map(|pp| {
+            use prost::Message as _;
+            bft::CommitCertificate {
+                pre_prepare: Some(pp.signed.clone()),
+                commits: certificate.clone(),
+            }
+            .encode_to_vec()
+        });
         state.ordered = Some(certificate);
         // a block ordered in a view other than the first (its proposal is the one of a new view): its original leader is punished in the next epoch
         let proposal_view = state
@@ -222,6 +230,13 @@ impl ConsensusNode {
             if let Some(leader) = self.epoch.leader_of(block) {
                 self.punished.insert(leader.to_string());
             }
+        }
+        if let Some(certificate) = certified {
+            self.push_event(Event::BlockCertified {
+                epoch,
+                block,
+                certificate,
+            });
         }
         self.push_event(Event::BlockOrdered {
             epoch,

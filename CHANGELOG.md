@@ -3,6 +3,21 @@
 All notable changes to `canton-rs` are documented in this file.
 Versions follow Semantic Versioning (`vX.Y.Z` Git tags, `X.Y.Z` Cargo versions).
 
+## [v0.9.2] - 2026-12-01
+
+### Security & Integrity
+- **BFT Sequencer Memory Leak (file-backed state)**: Pruned `recent_pbft` caches on every ordered block for all persistence backends (including `--state-dir` / `--state-file` without PostgreSQL), bounded batch retry timestamps, and bounded `.output_boundary` state files.
+- **Supervisor Log Redaction & Authenticated `GET /logs`**: Added secret redaction (URL passwords, `Bearer`/`Basic` tokens, JWTs, sensitive key-value fields) to the supervisor in-memory log ring and exposed `GET /logs` on `:9465` gated by `CANTON_RS_METRICS_TOKEN` (`401` without token, no loopback bypass).
+
+### Added
+- **Lagging BFT Sequencer Catch-Up & State Transfer (`U-71`)**: Implemented `CatchupDetector` (switches to state transfer when `f+1` peers are 2+ epochs ahead), SHA-256-checked atomic completed epoch certificate storage (`bft.epochs/<epoch>.certs`, `--retained-epochs` default `600`, PG reconstruction from `ord_pbft_messages_completed`), v31/v30 `BlockRequest` state-transfer server, and rate-limited retransmission responses.
+- **Multi-Container BFT Cluster Bootstrap**: Added `canton-rs node sequencer bft-genesis` and `--namespace-file` for deterministic multi-container / Docker BFT synchronizer setup.
+- **Supervisor `/healthz`**: Added `GET /healthz` as an alias of `/livez` on `:9465` and a startup `WARN` when binding metrics to a non-loopback address without `CANTON_RS_METRICS_TOKEN`.
+
+### Fixed
+- **Participant `/readyz` Transient `503`**: Added proactive sequencer token refresh at 75% TTL and immediate first-`UNAUTHENTICATED` re-authentication with a 500 ms deadline floor.
+- **JSON Ledger API Ledger Time Consistency**: Pinned the ledger time observed by Daml `getTime` across Phase 1 execution and Phase 2 protocol plan allocation.
+
 ## [v0.9.1] - 2026-11-30
 
 ### Security & Integrity

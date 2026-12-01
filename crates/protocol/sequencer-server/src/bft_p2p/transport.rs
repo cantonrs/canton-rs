@@ -325,6 +325,14 @@ async fn dispatch(
                             c.set_nodes(r.members());
                         }
                     }
+                    // the epoch the requester is in (`EpochStatus`): a running node that peers left behind catches up (U-71)
+                    if let Some(epoch) = super::catchup_detector::status_epoch_of(&signed) {
+                        if let Err(err) = c.observe_peer_epoch(&signed.from, epoch) {
+                            crate::diag::diag_eprintln!(
+                                "P2P {sent_by}: catch-up detection halted on poisoned state: {err}"
+                            );
+                        }
+                    }
                     c.on_status(&signed);
                 }
                 crate::diag::diag_eprintln!(
@@ -402,6 +410,16 @@ async fn dispatch(
                                 c.set_nodes(r.members());
                             }
                         }
+                        // `IssConsensusModule`: only a message its signer sent itself tells that node's epoch (`from == actualSender`)
+                        if signed.from == sent_by {
+                            if let Some((epoch, ..)) = super::pbft_discriminator(&signed) {
+                                if let Err(err) = c.observe_peer_epoch(&signed.from, epoch) {
+                                    crate::diag::diag_eprintln!(
+                                        "P2P {sent_by}: catch-up detection halted on poisoned state: {err}"
+                                    );
+                                }
+                            }
+                        }
                         if let Err(err) = c.on_message(signed) {
                             crate::diag::diag_eprintln!(
                                 "P2P {sent_by}: consensus halted on poisoned state: {err}"
@@ -418,6 +436,35 @@ async fn dispatch(
         }
         Some(Message::StateTransferMessage(signed)) => {
             use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::{v30, v31};
+            // a peer catching up asks for the blocks of an epoch: this node answers from what it kept (U-71); the files or the database are read off
+            // the async workers
+            if let Some((epoch, version)) = super::block_transfer_request_of(&signed) {
+                let verified = verify_signed_message(
+                    registry,
+                    canton_bft_orderer::wire::AuthenticatedMessageType::BftSignedStateTransferMessage,
+                    &signed,
+                );
+                match (consensus.as_ref(), verified) {
+                    (Some(c), Ok(())) => {
+                        let c = Arc::clone(c);
+                        let from = signed.from.clone();
+                        let served = tokio::task::spawn_blocking(move || {
+                            c.on_block_transfer_request(&from, epoch, version)
+                        })
+                        .await;
+                        if let Ok(Err(err)) | Err(err) = served.map_err(|e| e.to_string()) {
+                            crate::diag::diag_eprintln!(
+                                "P2P {sent_by}: a block transfer request for epoch {epoch} failed: {err}"
+                            );
+                        }
+                    }
+                    (_, Err(e)) => crate::diag::diag_eprintln!(
+                        "P2P {sent_by}: a block transfer request NOT verified: {e}"
+                    ),
+                    (None, Ok(())) => {}
+                }
+                return;
+            }
             // the answer to a block transfer request: commit certificates of the blocks of an epoch (version 31: a list; version 30: one certificate at a time)
             let mut certificates: Vec<v30::CommitCertificate> = Vec::new();
             if let Ok(inner) = canton_bft_orderer::wire::unwrap_versioned(&signed.message, 31) {

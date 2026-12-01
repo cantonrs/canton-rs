@@ -111,6 +111,8 @@ pub struct Sim {
     /// Why each node dropped what it dropped (`Event::Dropped`, refused certificates, signatures the transport refused).
     pub dropped: Vec<Vec<String>>,
     pub delivered: u64,
+    /// The commit certificates each node ordered its blocks with (`Event::BlockCertified`), by block.
+    pub certified: Vec<BTreeMap<i64, Vec<u8>>>,
 }
 
 fn sign_key(i: usize) -> ed25519_dalek::SigningKey {
@@ -215,6 +217,7 @@ impl Sim {
             conflicts: Vec::new(),
             dropped: vec![Vec::new(); n],
             delivered: 0,
+            certified: vec![BTreeMap::new(); n],
             names,
         };
         for i in 0..n {
@@ -231,6 +234,16 @@ impl Sim {
             sim.collect(i);
         }
         sim
+    }
+
+    /// The keys the cluster's nodes sign with, as a node looks them up.
+    pub fn keys(&self) -> KeyLookup {
+        keys_of(&self.names)
+    }
+
+    /// The names of the cluster's nodes.
+    pub fn names(&self) -> &[String] {
+        &self.names
     }
 
     pub fn name(&self, i: usize) -> &str {
@@ -488,6 +501,11 @@ impl Sim {
                     self.outputs[i].insert(block, output);
                 }
                 Event::Dropped(why) => self.dropped[i].push(why),
+                Event::BlockCertified {
+                    block, certificate, ..
+                } => {
+                    self.certified[i].insert(block, certificate);
+                }
                 _ => {}
             }
         }

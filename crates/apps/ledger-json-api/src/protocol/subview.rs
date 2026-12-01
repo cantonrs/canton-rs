@@ -26,7 +26,10 @@ impl NodeCommitter {
         let plan = match known {
             Some(plan) => plan,
             None => {
-                let now = self.node.with(|n| n.current_time()).ok()?.ok()?;
+                let now = match crate::service::current_command_ledger_time() {
+                    Some(t) => t,
+                    None => self.node.with(|n| n.current_time()).ok()?.ok()?,
+                };
                 ExercisePlan::draw(&mut Os, now)
             }
         };

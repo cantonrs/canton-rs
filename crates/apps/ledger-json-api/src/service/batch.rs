@@ -14,6 +14,25 @@ struct Batch {
 
 thread_local! {
     static BATCH: std::cell::RefCell<Option<Batch>> = const { std::cell::RefCell::new(None) };
+    // [CANTON-NOTE: INVARIANT] Pins the synchronizer ledger timestamp from Phase 1 `lf_eval::Engine`
+    // (`getTime`) through Phase 2 protocol plan allocation so Phase 3 conformance replay sees the exact same `now`.
+    static COMMAND_LEDGER_TIME: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Authoritative ledger timestamp pinned for the current command or batch on this thread, if any.
+pub(crate) fn current_command_ledger_time() -> Option<i64> {
+    COMMAND_LEDGER_TIME.with(|cell| cell.get())
+}
+
+/// RAII guard restoring the previous thread-local ledger timestamp when a command completes or unwinds.
+pub(crate) struct LedgerTimeGuard {
+    prev: Option<i64>,
+}
+
+impl Drop for LedgerTimeGuard {
+    fn drop(&mut self) {
+        COMMAND_LEDGER_TIME.with(|cell| cell.set(self.prev));
+    }
 }
 
 /// An open batch; dropping it without [`ExecutionService::finish_protocol_batch`] abandons it.
@@ -21,10 +40,14 @@ pub(crate) struct BatchGuard {
     committer: Arc<dyn ProtocolCommitter>,
     id: u64,
     finished: bool,
+    prev_ledger_time: Option<Option<i64>>,
 }
 
 impl Drop for BatchGuard {
     fn drop(&mut self) {
+        if let Some(prev) = self.prev_ledger_time.take() {
+            COMMAND_LEDGER_TIME.with(|cell| cell.set(prev));
+        }
         if !self.finished {
             BATCH.with(|b| b.borrow_mut().take());
             self.committer.abort_transaction(self.id);
@@ -33,6 +56,25 @@ impl Drop for BatchGuard {
 }
 
 impl ExecutionService {
+    /// Pins a single ledger timestamp across Phase 1 `Engine::set_time_micros` and Phase 2 protocol allocation.
+    pub(crate) fn enter_command_ledger_time(&self) -> (i64, LedgerTimeGuard) {
+        if let Some(pinned) = current_command_ledger_time() {
+            return (pinned, LedgerTimeGuard { prev: Some(pinned) });
+        }
+        let ledger_time = self
+            .committer
+            .read()
+            .ok()
+            .and_then(|c| c.as_ref().and_then(|c| c.current_ledger_time()))
+            .unwrap_or_else(crate::clock::now_micros);
+        let prev = COMMAND_LEDGER_TIME.with(|cell| {
+            let prev = cell.get();
+            cell.set(Some(ledger_time));
+            prev
+        });
+        (ledger_time, LedgerTimeGuard { prev })
+    }
+
     /// Opens a batch for a submission whose commands make `roots` roots, when a committer judges them and there is more than one root.
     pub(crate) fn begin_protocol_batch(
         &self,
@@ -48,6 +90,13 @@ impl ExecutionService {
             return Ok(None);
         };
         let id = id?;
+        let prev_ledger_time = committer.transaction_ledger_time(id).map(|batch_time| {
+            COMMAND_LEDGER_TIME.with(|cell| {
+                let prev = cell.get();
+                cell.set(Some(batch_time));
+                prev
+            })
+        });
         BATCH.with(|b| {
             *b.borrow_mut() = Some(Batch {
                 id,
@@ -60,6 +109,7 @@ impl ExecutionService {
             committer,
             id,
             finished: false,
+            prev_ledger_time,
         }))
     }
 
@@ -141,4 +191,75 @@ pub(super) fn keep_xray(record: &crate::observability::XRayNodeRecord) -> bool {
         }
         None => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{current_command_ledger_time, ExecutionService};
+    use crate::service::{ApiError, ProtocolCommitter, TransactionCommit};
+    use std::sync::Arc;
+
+    struct FixedTimeCommitter {
+        now: i64,
+        tx_now: i64,
+    }
+
+    impl ProtocolCommitter for FixedTimeCommitter {
+        fn commit(&self, _commit: &TransactionCommit) -> Result<(), ApiError> {
+            Ok(())
+        }
+
+        fn begin_transaction(&self, _roots: usize) -> Option<Result<u64, ApiError>> {
+            Some(Ok(7))
+        }
+
+        fn commit_transaction(
+            &self,
+            _transaction: u64,
+            _commits: &[TransactionCommit],
+        ) -> Result<(), ApiError> {
+            Ok(())
+        }
+
+        fn current_ledger_time(&self) -> Option<i64> {
+            Some(self.now)
+        }
+
+        fn transaction_ledger_time(&self, transaction: u64) -> Option<i64> {
+            (transaction == 7).then_some(self.tx_now)
+        }
+    }
+
+    #[test]
+    fn enter_command_ledger_time_pins_and_restores_across_nested_and_batch_scopes() {
+        assert_eq!(current_command_ledger_time(), None);
+        let svc = ExecutionService::new();
+        svc.set_committer(Arc::new(FixedTimeCommitter {
+            now: 1_700_000_123_456,
+            tx_now: 1_700_000_999_000,
+        }));
+
+        {
+            let (outer, _outer_guard) = svc.enter_command_ledger_time();
+            assert_eq!(outer, 1_700_000_123_456);
+            assert_eq!(current_command_ledger_time(), Some(1_700_000_123_456));
+            {
+                let (inner, _inner_guard) = svc.enter_command_ledger_time();
+                assert_eq!(inner, 1_700_000_123_456);
+                assert_eq!(current_command_ledger_time(), Some(1_700_000_123_456));
+            }
+            assert_eq!(current_command_ledger_time(), Some(1_700_000_123_456));
+        }
+        assert_eq!(current_command_ledger_time(), None);
+
+        let guard = svc
+            .begin_protocol_batch(2)
+            .expect("batch start")
+            .expect("batch enabled");
+        assert_eq!(current_command_ledger_time(), Some(1_700_000_999_000));
+        let (in_batch, _in_batch_guard) = svc.enter_command_ledger_time();
+        assert_eq!(in_batch, 1_700_000_999_000);
+        svc.finish_protocol_batch(guard).expect("batch finish");
+        assert_eq!(current_command_ledger_time(), None);
+    }
 }

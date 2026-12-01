@@ -179,13 +179,14 @@ impl ExecutionService {
                     self.sync_contract_counter_from_ledger(&l);
                 }
 
-                let created_at_micros = crate::clock::now_micros();
+                let (ledger_time, _lt_guard) = self.enter_command_ledger_time();
+                let created_at_micros = ledger_time;
                 let allocated_meta =
                     Arc::new(Mutex::new(HashMap::<String, AllocatedContractMeta>::new()));
                 let mut engine = Engine::new(&package.world);
-                // [CANTON-NOTE: SEMANTICS] `getTime` of a choice is the ledger time of the command (the clock of the service), not 0: the rounds
+                // [CANTON-NOTE: SEMANTICS] `getTime` of a choice is the ledger time of the command (the clock of the service or pinned synchronizer time), not 0: the rounds
                 // of the official Splice DARs open at the bootstrap time and their `opensAt` checks compare with it.
-                engine.set_time_micros(crate::clock::now_micros());
+                engine.set_time_micros(ledger_time);
                 engine.set_contract_id_allocator(self.v2_contract_id_allocator(
                     &package,
                     created_at_micros,
@@ -449,13 +450,14 @@ impl ExecutionService {
                     self.sync_contract_counter_from_ledger(&l);
                 }
 
-                let created_at_micros = crate::clock::now_micros();
+                let (ledger_time, _lt_guard) = self.enter_command_ledger_time();
+                let created_at_micros = ledger_time;
                 let allocated_meta =
                     Arc::new(Mutex::new(HashMap::<String, AllocatedContractMeta>::new()));
                 let mut engine = Engine::new(&package.world);
-                // [CANTON-NOTE: SEMANTICS] `getTime` of a choice is the ledger time of the command (the clock of the service), not 0: the rounds
+                // [CANTON-NOTE: SEMANTICS] `getTime` of a choice is the ledger time of the command (the clock of the service or pinned synchronizer time), not 0: the rounds
                 // of the official Splice DARs open at the bootstrap time and their `opensAt` checks compare with it.
-                engine.set_time_micros(crate::clock::now_micros());
+                engine.set_time_micros(ledger_time);
                 engine.set_contract_id_allocator(self.v2_contract_id_allocator(
                     &package,
                     created_at_micros,

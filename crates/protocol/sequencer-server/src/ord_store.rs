@@ -16,6 +16,9 @@ use canton_proto::com::digitalasset::canton::sequencer::admin::v30 as admin_v30;
 use postgres::Client;
 use prost::Message as _;
 
+mod completed_epochs;
+pub use completed_epochs::CompletedEpoch;
+
 /// Wire version of `BlacklistLeaderSelectionPolicyState` stored in `ord_leader_selection_state.state` (measured in `hub_sequencer`).
 const LEADER_POLICY_PROTO_VERSION: i32 = 30;
 
@@ -199,6 +202,10 @@ enum Cmd {
         reply: mpsc::SyncSender<Result<OrdRecoveryState, String>>,
     },
     PruningStatus(mpsc::SyncSender<Result<OrdPruningStatus, String>>),
+    LoadCompletedEpoch {
+        epoch: i64,
+        reply: mpsc::SyncSender<Result<CompletedEpoch, String>>,
+    },
     Prune {
         retention_micros: i64,
         min_blocks_to_keep: i32,
@@ -410,6 +417,14 @@ impl OrdStore {
         self.sync_call("recovery load", |reply| Cmd::LoadRecovery {
             nodes,
             default_epoch_length,
+            reply,
+        })
+    }
+
+    /// The promoted PBFT messages of `epoch` and the bounds of what is kept, for a peer's state transfer.
+    pub fn load_completed_epoch(&self, epoch: i64) -> Result<CompletedEpoch, String> {
+        self.sync_call("completed epoch load", |reply| Cmd::LoadCompletedEpoch {
+            epoch,
             reply,
         })
     }
@@ -860,6 +875,9 @@ fn handle_cmd(
             read_recovery_state(c, nodes.clone(), default_epoch_length)
         }),
         Cmd::PruningStatus(reply) => send_sync_reply(target, client, reply, read_pruning_status),
+        Cmd::LoadCompletedEpoch { epoch, reply } => send_sync_reply(target, client, reply, |c| {
+            completed_epochs::read_completed_epoch(c, epoch)
+        }),
         Cmd::Prune {
             retention_micros,
             min_blocks_to_keep,

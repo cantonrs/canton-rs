@@ -81,16 +81,11 @@ impl Consensus {
         {
             let mut cache = lock_or_recover(&self.recent_pbft, "recent_pbft");
             for m in messages {
-                let Some((epoch, block, view, disc)) = pbft_discriminator(m) else {
+                let Some(key) = pbft_discriminator(m) else {
                     continue;
                 };
-                let entry = cache.entry(block).or_default();
-                let duplicate = entry.iter().any(|existing| {
-                    pbft_discriminator(existing) == Some((epoch, block, view, disc))
-                        && existing.from == m.from
-                });
-                if !duplicate {
-                    entry.push(m.clone());
+                let (epoch, block, view, disc) = key;
+                if cache.insert(key, m) {
                     if append_to_file {
                         to_append.push(m.clone());
                     }
@@ -106,6 +101,7 @@ impl Consensus {
                     }
                 }
             }
+            cache.enforce_cap();
         }
         if !to_append.is_empty() {
             self.append_messages_to_file(&to_append)?;
@@ -236,6 +232,7 @@ impl Consensus {
         self.record_pbft_messages(&earlier, false, false)?;
         *self.replay.lock().map_err(|e| e.to_string())? = earlier;
         *self.store.lock().map_err(|e| e.to_string())? = Some((path.to_path_buf(), file, 0));
+        self.open_epoch_files(path)?;
         Ok(count)
     }
 
@@ -309,4 +306,32 @@ impl Consensus {
         }
         Ok(())
     }
+}
+
+/// The epoch boundaries `.output_boundary` keeps (one `"{block} {bft_time_micros}"` line per epoch, the newest last).
+pub(super) const OUTPUT_BOUNDARY_KEEP: usize = 64;
+
+/// Appends the boundary of an epoch to `.output_boundary` and keeps only the newest [`OUTPUT_BOUNDARY_KEEP`] lines (written to a temporary file, then
+/// renamed over it).
+///
+/// [CANTON-NOTE: INVARIANT] The only reader is `persist_to`, which needs the boundary just before the start block of the leader selection state in `.policy`;
+/// that state is written once per epoch, so it names one of the newest boundaries. The file was append-only before (one line per epoch forever, read whole
+/// at boot): a legacy file is cut to its newest lines on the first boundary written after the upgrade, and reads the same until then.
+pub(super) fn append_output_boundary(
+    path: &std::path::Path,
+    block: i64,
+    bft_time_micros: i64,
+) -> std::io::Result<()> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let new_line = format!("{block} {bft_time_micros}");
+    let mut lines: Vec<&str> = existing.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines.push(&new_line);
+    let start = lines.len().saturating_sub(OUTPUT_BOUNDARY_KEEP);
+    let tmp = path.with_extension("output_boundary.tmp");
+    std::fs::write(&tmp, lines[start..].join("\n") + "\n")?;
+    std::fs::rename(&tmp, path)
 }

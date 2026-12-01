@@ -220,6 +220,16 @@ pub trait ProtocolCommitter: Send + Sync {
     /// Forgets a started transaction that will not be committed.
     fn abort_transaction(&self, _transaction: u64) {}
 
+    /// Authoritative synchronizer ledger timestamp (microseconds) to use for `getTime` and contract creation.
+    fn current_ledger_time(&self) -> Option<i64> {
+        None
+    }
+
+    /// Ledger timestamp (`plan.now`, microseconds) already drawn when `begin_transaction` planned `transaction`.
+    fn transaction_ledger_time(&self, _transaction: u64) -> Option<i64> {
+        None
+    }
+
     /// The service recorded what the submissions this thread waited for came to (their completions and transactions): the committer need
     /// not hand them over again after a restart (P-13).
     fn command_recorded(&self) {}

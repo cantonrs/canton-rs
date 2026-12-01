@@ -7,13 +7,19 @@
 use crate::onboarding::Registry;
 use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::BftOrderingMessage;
 use state_transfer::CatchUp;
+pub use state_transfer_server::{block_transfer_request_of, StateTransferVersion};
 use std::sync::Arc;
 
+mod catchup_detector;
 mod dissemination;
+mod epoch_store;
 mod ordering;
+mod pbft_cache;
 mod peer_manager;
 mod registry;
+mod retransmission_server;
 mod state_transfer;
+mod state_transfer_server;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -135,8 +141,15 @@ pub struct Consensus {
     /// Epoch recovered from `ord_epochs`, when resuming from PostgreSQL.
     persisted_epoch: std::sync::Mutex<Option<crate::ord_store::OrdEpoch>>,
     saved_epoch_started: std::sync::Mutex<i64>,
-    /// Recent PBFT messages cached by block number so `BlockOrdered` can promote PrePrepare + Commits into `ord_pbft_messages_completed`.
-    recent_pbft: std::sync::Mutex<std::collections::BTreeMap<i64, Vec<SignedMessage>>>,
+    /// Recent PBFT messages by `(epoch, block)`: journal deduplication, and what `BlockOrdered` promotes into `ord_pbft_messages_completed`.
+    recent_pbft: std::sync::Mutex<pbft_cache::RecentPbft>,
+    /// The highest epoch each peer was seen in, to tell when this node is far enough behind to catch up by state transfer (U-71).
+    peer_epochs: std::sync::Mutex<catchup_detector::PeerEpochs>,
+    /// The commit certificates of the completed epochs, kept next to the state file to answer a peer's state transfer (U-71).
+    epoch_files: std::sync::Mutex<Option<epoch_store::EpochFiles>>,
+    retained_epochs: std::sync::atomic::AtomicUsize,
+    /// When this node last answered each peer's retransmission request.
+    retransmitted_to: std::sync::Mutex<std::collections::BTreeMap<String, std::time::Instant>>,
     /// What this node signed before it was restarted, put back when it starts.
     replay: std::sync::Mutex<Vec<SignedMessage>>,
     /// The leader selection state a node kept in its state file (`persist_to`), the file it is written to, and the epoch it was last written for.
@@ -236,7 +249,13 @@ impl Consensus {
             ord_store: std::sync::Mutex::new(None),
             persisted_epoch: std::sync::Mutex::new(None),
             saved_epoch_started: std::sync::Mutex::new(-1),
-            recent_pbft: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            recent_pbft: std::sync::Mutex::new(pbft_cache::RecentPbft::default()),
+            peer_epochs: std::sync::Mutex::new(catchup_detector::PeerEpochs::default()),
+            epoch_files: std::sync::Mutex::new(None),
+            retained_epochs: std::sync::atomic::AtomicUsize::new(
+                epoch_store::DEFAULT_RETAINED_EPOCHS,
+            ),
+            retransmitted_to: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             replay: std::sync::Mutex::new(Vec::new()),
             started: std::time::Instant::now(),
             last_status: std::sync::Mutex::new(None),

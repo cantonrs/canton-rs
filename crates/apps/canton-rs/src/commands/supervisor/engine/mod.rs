@@ -428,6 +428,10 @@ pub fn run_supervisor(mut spec: DaemonSpec, ready_ack_mode: bool) -> Result<(), 
             .cloned()
             .map(SlotRuntime::new)
             .collect();
+        let exporter = ExporterState {
+            log_hub: Some(log_hub.clone()),
+            ..ExporterState::default()
+        };
         let ctx = Arc::new(EngineContext {
             spec: spec.clone(),
             exe_path,
@@ -436,7 +440,7 @@ pub fn run_supervisor(mut spec: DaemonSpec, ready_ack_mode: bool) -> Result<(), 
             booting_pids: Mutex::new(BTreeMap::new()),
             log_hub,
             wiretap,
-            exporter: ExporterState::default(),
+            exporter,
             last_ping: Mutex::new(None),
             shadow_verify: Mutex::new(None),
             remote_nodes_cache: RwLock::new(Vec::new()),

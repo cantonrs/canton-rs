@@ -6,7 +6,7 @@
 Participant · Sequencer · Mediator · LocalNet · Canton Studio UI · MCP · Tx Simulator · PQS
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE-APACHE)
-[![Release](https://img.shields.io/badge/release-v0.9.1-D95A2B.svg)](https://github.com/cantonrs/canton-rs/releases)
+[![Release](https://img.shields.io/badge/release-v0.9.2-D95A2B.svg)](https://github.com/cantonrs/canton-rs/releases)
 [![Docs](https://img.shields.io/badge/docs-doc.getcantonrs.dev-2B6CB0.svg)](https://doc.getcantonrs.dev)
 [![Book](https://img.shields.io/badge/book-Learn%20You%20Some%20Canton-2F855A.svg)](https://learnyousomecanton.com)
 
@@ -33,12 +33,12 @@ brew install cantonrs/tap/canton-rs
 ### Verify
 ```sh
 canton-rs --version
-# canton-rs 0.9.1
+# canton-rs 0.9.2
 
 canton-rs daemon audit
 ```
 
-> Pin a specific release with `CANTON_RS_VERSION=v0.9.1 curl -fsSL https://getcantonrs.dev/install.sh | sh`. Prebuilt binaries and `SHA256SUMS` are published on [GitHub Releases](https://github.com/cantonrs/canton-rs/releases).
+> Pin a specific release with `CANTON_RS_VERSION=v0.9.2 curl -fsSL https://getcantonrs.dev/install.sh | sh`. Prebuilt binaries and `SHA256SUMS` are published on [GitHub Releases](https://github.com/cantonrs/canton-rs/releases).
 > `canton-rs` is an independent Rust implementation compatible with Canton `3.7.x` (PV `36`–`37`) & Splice `0.10.x` (oracle-verified against Canton `3.7.2` & Splice `0.10.1`).
 
 ---
@@ -126,7 +126,7 @@ Correctness is verified against official Canton `3.7.2`, Daml `3.7`, Splice `0.1
 | Mixed BFT Consensus | Interoperability verified with official Scala BFT cluster |
 | Rust Safety Discipline | `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), zero production `.unwrap()` |
 
-> **Current Scope (`v0.9.1` Pre-1.0)**: `canton-rs v0.9.1` is intended for local development, CI testing, transaction simulation, and compatible runtime evaluation. It does not replace public Canton Network Global Synchronizer SV operations.
+> **Current Scope (`v0.9.2` Pre-1.0)**: `canton-rs v0.9.2` is intended for local development, CI testing, transaction simulation, and compatible runtime evaluation. It does not replace public Canton Network Global Synchronizer SV operations.
 
 ---
 
