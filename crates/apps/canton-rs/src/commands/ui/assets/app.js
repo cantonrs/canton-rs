@@ -1,4 +1,4 @@
-/* Canton Studio v2 — Live Read-Only Inspector + In-Memory Scenarios & Sandbox (DOM-only, zero external assets) */
+/* Olten Studio v2 — Live Read-Only Inspector + In-Memory Scenarios & Sandbox (DOM-only, zero external assets) */
 (() => {
   "use strict";
 
@@ -1203,7 +1203,7 @@
     apiBody.appendChild(cSec);
 
     const cliSec = document.createElement("div");
-    cliSec.appendChild(node("div", "inspector-section-title", "canton-rs CLI"));
+    cliSec.appendChild(node("div", "inspector-section-title", "oltenrs CLI"));
     cliSec.appendChild(makeCodeBlockWithCopy(sn.cli || "", "Copy CLI"));
     apiBody.appendChild(cliSec);
 

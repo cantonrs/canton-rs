@@ -78,7 +78,7 @@ impl UiSnippets {
     /// Snippet for `GET /api/v1/updates/stream?party=<p>&from=<o>` (RFC 6455 WS `/v2/updates`).
     pub(crate) fn for_updates_stream(&self, party: &str, from_offset: u64) -> CopyableSnippets {
         let cli = format!(
-            "canton-rs daemon contracts watch --url {} --party {} --from {from_offset}{} --format json",
+            "oltenrs daemon contracts watch --url {} --party {} --from {from_offset}{} --format json",
             shell_quote(&self.base_url),
             shell_quote(party),
             self.cli_auth_flag(),

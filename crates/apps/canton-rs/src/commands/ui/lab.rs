@@ -111,7 +111,7 @@ impl LabState {
             "inMemory": true,
             "data": { "scenarios": descriptors },
             "snippets": {
-                "cli": "canton-rs script --dar contracts/target/sample-contract.dar --script-name STO.Test:bondLifecycleAndCoupon --ide-ledger",
+                "cli": "oltenrs dar script --dar contracts/target/sample-contract.dar --script-name STO.Test:bondLifecycleAndCoupon --ide-ledger",
                 "curl": "curl -sS http://127.0.0.1:47003/v2/packages",
                 "ledgerApi": { "method": "GET", "path": "/v2/packages" }
             }

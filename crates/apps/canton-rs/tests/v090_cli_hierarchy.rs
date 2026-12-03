@@ -23,6 +23,7 @@ fn sample_dar_path() -> String {
 fn run_cli(args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(bin_path());
     cmd.args(args);
+    cmd.env_remove("OLTENRS_NO_DEPRECATION_WARNINGS");
     cmd.env_remove("CANTON_RS_NO_DEPRECATION_WARNINGS");
     for (k, v) in env {
         cmd.env(k, v);
@@ -174,9 +175,8 @@ fn dar_canonical_commands_match_legacy_dpm_stdout_and_exit_code() {
     assert_eq!(dar_ver.stdout, dpm_ver.stdout);
     let dpm_stderr = String::from_utf8_lossy(&dpm_ver.stderr);
     assert!(
-        dpm_stderr.contains(
-            "warning: 'canton-rs dpm' is deprecated; use 'canton-rs dar version' instead."
-        ),
+        dpm_stderr
+            .contains("warning: 'oltenrs dpm' is deprecated; use 'oltenrs dar version' instead."),
         "unexpected dpm version stderr: {dpm_stderr}"
     );
     assert!(
@@ -192,7 +192,7 @@ fn dar_canonical_commands_match_legacy_dpm_stdout_and_exit_code() {
     assert_eq!(dar_val.stdout, dar_val_alias.stdout);
     let dpm_val_stderr = String::from_utf8_lossy(&dpm_val.stderr);
     assert!(
-        dpm_val_stderr.contains("canton-rs dar validate"),
+        dpm_val_stderr.contains("oltenrs dar validate"),
         "dpm validate-dar should suggest dar validate: {dpm_val_stderr}"
     );
 
@@ -217,17 +217,13 @@ fn dar_canonical_commands_match_legacy_dpm_stdout_and_exit_code() {
 #[test]
 fn all_10_hidden_aliases_emit_stderr_warning_zero_stdout_pollution_and_respect_suppression() {
     let cases: &[(&[&str], &str, &str)] = &[
-        (
-            &["participant"],
-            "participant",
-            "canton-rs node participant",
-        ),
+        (&["participant"], "participant", "oltenrs node participant"),
         (
             &["sequencer", "status", "--host", "127.0.0.1", "--port", "1"],
             "sequencer",
-            "canton-rs node sequencer",
+            "oltenrs node sequencer",
         ),
-        (&["mediator"], "mediator", "canton-rs node mediator"),
+        (&["mediator"], "mediator", "oltenrs node mediator"),
         (
             &[
                 "json-api",
@@ -239,14 +235,14 @@ fn all_10_hidden_aliases_emit_stderr_warning_zero_stdout_pollution_and_respect_s
                 "/nonexistent-v090-test.dar",
             ],
             "json-api",
-            "canton-rs node json-api",
+            "oltenrs node json-api",
         ),
         (
             &["ledger-api", "--host", "999.999.999.999", "--port", "0"],
             "ledger-api",
-            "canton-rs node ledger-api",
+            "oltenrs node ledger-api",
         ),
-        (&["dpm", "version"], "dpm", "canton-rs dar version"),
+        (&["dpm", "version"], "dpm", "oltenrs dar version"),
         (
             &[
                 "script",
@@ -257,7 +253,7 @@ fn all_10_hidden_aliases_emit_stderr_warning_zero_stdout_pollution_and_respect_s
                 "--ide-ledger",
             ],
             "script",
-            "canton-rs dar script",
+            "oltenrs dar script",
         ),
         (
             &[
@@ -271,20 +267,20 @@ fn all_10_hidden_aliases_emit_stderr_warning_zero_stdout_pollution_and_respect_s
                 "0",
             ],
             "scan",
-            "canton-rs splice scan",
+            "oltenrs splice scan",
         ),
         (
             &["pqs", "status", "--pg-url", "invalid://not-a-pg-url"],
             "pqs",
-            "canton-rs db pqs",
+            "oltenrs db pqs",
         ),
-        (&["localnet"], "localnet", "canton-rs daemon"),
-        (&["localnet", "audit"], "localnet", "canton-rs daemon audit"),
+        (&["localnet"], "localnet", "oltenrs daemon"),
+        (&["localnet", "audit"], "localnet", "oltenrs daemon audit"),
     ];
 
     for (args, legacy, canonical) in cases {
         let expected_line =
-            format!("warning: 'canton-rs {legacy}' is deprecated; use '{canonical}' instead.");
+            format!("warning: 'oltenrs {legacy}' is deprecated; use '{canonical}' instead.");
 
         let out = run_cli(args, &[]);
         let stdout = String::from_utf8_lossy(&out.stdout);

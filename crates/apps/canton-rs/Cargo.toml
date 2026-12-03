@@ -1,9 +1,13 @@
 [package]
 name = "canton-rs"
-version = "0.9.2"
+version = "0.9.3"
 edition = "2021"
-description = "Unified CLI executable for Canton & Daml full Rust ecosystem"
+description = "Unified pure-Rust runtime and CLI for Canton Network, Daml, and Splice"
 license = "Apache-2.0"
+
+[[bin]]
+name = "oltenrs"
+path = "src/main.rs"
 
 [[bin]]
 name = "canton-rs"

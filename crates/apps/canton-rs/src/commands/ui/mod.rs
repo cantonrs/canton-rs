@@ -413,7 +413,7 @@ fn try_open_browser(url: &str) {
         .spawn();
 
     if let Err(e) = res {
-        eprintln!("canton-rs ui: could not open browser via '{opener}': {e}");
+        eprintln!("oltenrs ui: could not open browser via '{opener}': {e}");
     }
 }
 
@@ -457,7 +457,7 @@ fn format_startup_banner(
 
     format!(
         "\n\
-         \x20 Canton Studio v{version}\n\
+         \x20 Olten Studio v{version}\n\
          \x20 ──────────────────────────────────────────────────────\n\
          \x20 Local   {ui_url}\n\
          \x20 Target  {target} (Live: Read-Only · Lab: In-Memory)\n\
@@ -476,11 +476,11 @@ fn print_startup_banner(ui_url: &str, args: &UiArgs, server: &UiServer) {
         );
         eprintln!("{banner}");
     } else {
-        eprintln!("canton-rs ui (read-only, participant-scoped) listening on {ui_url}");
+        eprintln!("oltenrs ui (read-only, participant-scoped) listening on {ui_url}");
     }
 }
 
-/// CLI entrypoint for `canton-rs ui` (`S-ECO-004`).
+/// CLI entrypoint for `oltenrs ui` (`S-ECO-004`).
 pub fn execute_ui(args: UiArgs) -> Result<(), String> {
     let server = Arc::new(UiServer::from_args(&args)?);
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -500,7 +500,7 @@ pub fn execute_ui(args: UiArgs) -> Result<(), String> {
                 || args.state_dir.is_some())
         {
             eprintln!(
-                "canton-rs ui: warning: loopback HTTP listener has no --http-auth-token-env; \
+                "oltenrs ui: warning: loopback HTTP listener has no --http-auth-token-env; \
                  local processes on this host can query the UI BFF with the server's backend credentials"
             );
         }

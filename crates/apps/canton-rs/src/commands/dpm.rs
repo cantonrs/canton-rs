@@ -52,15 +52,15 @@ impl DpmAction {
     /// Returns the canonical `v0.9.0` replacement command string for deprecation warnings.
     pub fn deprecation_replacement(&self) -> &'static str {
         match self {
-            Self::Version => "canton-rs dar version",
-            Self::InspectDar(_) => "canton-rs dar inspect",
-            Self::ValidateDar(_) => "canton-rs dar validate",
-            Self::Codegen(_) => "canton-rs dar codegen",
-            Self::Packages(_) => "canton-rs dar packages",
-            Self::AuditPack(_) => "canton-rs dar audit-pack",
-            Self::Fuzz(_) => "canton-rs dar fuzz",
-            Self::Mcp(_) => "canton-rs mcp",
-            Self::Tui(_) => "canton-rs dar tui",
+            Self::Version => "oltenrs dar version",
+            Self::InspectDar(_) => "oltenrs dar inspect",
+            Self::ValidateDar(_) => "oltenrs dar validate",
+            Self::Codegen(_) => "oltenrs dar codegen",
+            Self::Packages(_) => "oltenrs dar packages",
+            Self::AuditPack(_) => "oltenrs dar audit-pack",
+            Self::Fuzz(_) => "oltenrs dar fuzz",
+            Self::Mcp(_) => "oltenrs mcp",
+            Self::Tui(_) => "oltenrs dar tui",
         }
     }
 }
@@ -109,7 +109,7 @@ pub fn execute_dpm(args: DpmArgs) -> Result<(), String> {
             println!("Canton Protocol Target:            3.7.2 (protocol versions 36, 37)");
             println!("Daml-LF Supported Versions:        2.1, 2.2, 2.3, 2.4");
             println!(
-                "Runtime Engine:                    canton-rs {} (Pure Rust Zero-JVM)",
+                "Runtime Engine:                    oltenrs {} (Pure Rust Zero-JVM)",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())

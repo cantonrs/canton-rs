@@ -348,7 +348,7 @@ pub fn run_db_tui(
     initial_replay: Option<StagedReplayReport>,
 ) -> Result<(), String> {
     if !io::stdout().is_terminal() {
-        eprintln!("canton-rs db tui requires an interactive TTY; use 'canton-rs db stats' instead");
+        eprintln!("oltenrs db tui requires an interactive TTY; use 'oltenrs db stats' instead");
         std::process::exit(2);
     }
 
@@ -464,7 +464,7 @@ pub fn render_db_tui(frame: &mut Frame<'_>, app: &mut DbTuiState) {
         .unwrap_or_default();
     let header_line = Line::from(vec![
         Span::styled(
-            " canton-rs db tui ",
+            " oltenrs db tui ",
             Style::default()
                 .fg(Color::LightCyan)
                 .add_modifier(Modifier::BOLD),
@@ -623,7 +623,7 @@ fn render_tables_tab(frame: &mut Frame<'_>, area: Rect, app: &mut DbTuiState) {
          Archived Events      : {}\n\
          Max Archived Offset  : {:?}\n\
          Hash-Chain Status    : {}\n\n\
-         Tip: Run 'canton-rs db archive --prune-after-archive'\n\
+         Tip: Run 'oltenrs db archive --prune-after-archive'\n\
          to export cold segments before physical PG pruning.",
         app.stats.ledger_end,
         app.stats.pruned_up_to,
@@ -664,7 +664,7 @@ fn render_segments_tab(frame: &mut Frame<'_>, area: Rect, app: &mut DbTuiState) 
             Paragraph::new(
                 "No '.crs-seg.json' segments found in --archive-dir.\n\
                  Create segments via:\n\
-                 canton-rs db archive --archive-dir ./cold-archive --up-to-offset 100",
+                 oltenrs db archive --archive-dir ./cold-archive --up-to-offset 100",
             )
             .style(normal_text_style())
             .block(
@@ -890,7 +890,7 @@ Verification & Replay
   ? or h           Toggle this help modal
   q or Esc         Exit TUI";
     let block = Block::default()
-        .title(" canton-rs db tui — Keyboard Shortcuts ")
+        .title(" oltenrs db tui — Keyboard Shortcuts ")
         .borders(Borders::ALL)
         .border_style(panel_border_style(true));
     frame.render_widget(

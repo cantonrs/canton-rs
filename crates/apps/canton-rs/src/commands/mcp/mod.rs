@@ -753,7 +753,7 @@ pub fn execute_mcp(args: McpArgs) -> Result<(), String> {
             let listener =
                 bind_http_listener(&args.bind, args.port, args.allow_non_loopback).await?;
             let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
-            eprintln!("canton-rs mcp (read-only) listening on http://{local_addr}/mcp");
+            eprintln!("oltenrs mcp (read-only) listening on http://{local_addr}/mcp");
             if server.http_auth_token().is_none()
                 && (args.token_env.is_some()
                     || args.token_file.is_some()
@@ -761,7 +761,7 @@ pub fn execute_mcp(args: McpArgs) -> Result<(), String> {
                     || args.state_dir.is_some())
             {
                 eprintln!(
-                    "canton-rs mcp: warning: loopback HTTP listener has no --http-auth-token-env; \
+                    "oltenrs mcp: warning: loopback HTTP listener has no --http-auth-token-env; \
                      any local process on this host can invoke MCP tools with the server's backend credentials"
                 );
             }

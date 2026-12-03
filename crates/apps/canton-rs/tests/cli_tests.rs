@@ -30,7 +30,9 @@ fn test_cli_help() {
 
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Single binary release for Canton distributed ledger"));
+    assert!(
+        stdout.contains("Single binary pure-Rust runtime for Canton Network distributed ledger")
+    );
     assert!(stdout.contains("sequencer"));
     assert!(stdout.contains("participant"));
     assert!(stdout.contains("mediator"));

@@ -49,11 +49,11 @@ Options:
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "canton-rs",
-    author = "Canton Rust Team",
+    name = "oltenrs",
+    author = "oltenrs Contributors",
     version,
-    about = "Unified Pure Rust Canton & Daml Ecosystem CLI",
-    long_about = "Single binary release for Canton distributed ledger, node services, DAR tooling, Splice services, PostgreSQL storage, and CIP-0112 Token Standard.",
+    about = "Unified Pure-Rust Runtime & CLI for Canton Network & Daml",
+    long_about = "Single binary pure-Rust runtime for Canton Network distributed ledger, node services, DAR tooling, Splice services, PostgreSQL storage, and CIP-0112 Token Standard.",
     help_template = TOP_LEVEL_HELP_TEMPLATE
 )]
 struct Cli {
@@ -148,21 +148,24 @@ enum Commands {
 }
 
 fn deprecation_warnings_suppressed() -> bool {
-    std::env::var("CANTON_RS_NO_DEPRECATION_WARNINGS")
-        .ok()
-        .is_some_and(|v| {
+    [
+        "OLTENRS_NO_DEPRECATION_WARNINGS",
+        "CANTON_RS_NO_DEPRECATION_WARNINGS",
+    ]
+    .iter()
+    .any(|key| {
+        std::env::var(key).ok().is_some_and(|v| {
             let trimmed = v.trim();
             trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
         })
+    })
 }
 
 /// Emits a single deprecation notice to `stderr` (never `stdout`) unless suppressed via
-/// `CANTON_RS_NO_DEPRECATION_WARNINGS=1|true`.
+/// `OLTENRS_NO_DEPRECATION_WARNINGS=1|true` (or legacy `CANTON_RS_NO_DEPRECATION_WARNINGS`).
 fn emit_deprecation_warning(legacy_cmd: &str, canonical_cmd: &str) {
     if !deprecation_warnings_suppressed() {
-        eprintln!(
-            "warning: 'canton-rs {legacy_cmd}' is deprecated; use '{canonical_cmd}' instead."
-        );
+        eprintln!("warning: 'oltenrs {legacy_cmd}' is deprecated; use '{canonical_cmd}' instead.");
     }
 }
 
@@ -184,23 +187,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Splice(args) => execute_splice(args),
         Commands::Db(args) => execute_db(args),
         Commands::Participant(args) => {
-            emit_deprecation_warning("participant", "canton-rs node participant");
+            emit_deprecation_warning("participant", "oltenrs node participant");
             execute_participant(args)
         }
         Commands::Sequencer(args) => {
-            emit_deprecation_warning("sequencer", "canton-rs node sequencer");
+            emit_deprecation_warning("sequencer", "oltenrs node sequencer");
             execute_sequencer(args)
         }
         Commands::Mediator(args) => {
-            emit_deprecation_warning("mediator", "canton-rs node mediator");
+            emit_deprecation_warning("mediator", "oltenrs node mediator");
             execute_mediator(args)
         }
         Commands::JsonApi(args) => {
-            emit_deprecation_warning("json-api", "canton-rs node json-api");
+            emit_deprecation_warning("json-api", "oltenrs node json-api");
             execute_json_api(*args)
         }
         Commands::LedgerApi(args) => {
-            emit_deprecation_warning("ledger-api", "canton-rs node ledger-api");
+            emit_deprecation_warning("ledger-api", "oltenrs node ledger-api");
             execute_ledger_api(args)
         }
         Commands::Dpm(args) => {
@@ -208,22 +211,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             execute_dpm(args)
         }
         Commands::Script(args) => {
-            emit_deprecation_warning("script", "canton-rs dar script");
+            emit_deprecation_warning("script", "oltenrs dar script");
             execute_script(args)
         }
         Commands::Scan(args) => {
-            emit_deprecation_warning("scan", "canton-rs splice scan");
+            emit_deprecation_warning("scan", "oltenrs splice scan");
             execute_scan(args)
         }
         Commands::Pqs(args) => {
-            emit_deprecation_warning("pqs", "canton-rs db pqs");
+            emit_deprecation_warning("pqs", "oltenrs db pqs");
             execute_pqs(args)
         }
         Commands::Localnet(args) => {
             let replacement = if matches!(args.action, Some(LocalnetAction::Audit(_))) {
-                "canton-rs daemon audit"
+                "oltenrs daemon audit"
             } else {
-                "canton-rs daemon"
+                "oltenrs daemon"
             };
             emit_deprecation_warning("localnet", replacement);
             execute_localnet(args)

@@ -89,7 +89,7 @@ impl SnippetGenerator {
 
     /// Snippet for `ledger_status` / UI `/api/v1/health`.
     pub(crate) fn for_ledger_status(&self, participant: Option<&str>) -> CopyableSnippets {
-        let mut cli = "canton-rs daemon status --format json".to_string();
+        let mut cli = "oltenrs daemon status --format json".to_string();
         if let Some(p) = participant.filter(|s| !s.trim().is_empty()) {
             cli.push_str(&format!(" # participant {}", shell_quote(p)));
         }
@@ -116,7 +116,7 @@ impl SnippetGenerator {
         let path = format!("/v2/parties?{}", params.join("&"));
         CopyableSnippets {
             cli: format!(
-                "canton-rs console exec 'parties.list()' # or query {}{path}",
+                "oltenrs console exec 'parties.list()' # or query {}{path}",
                 self.effective_url()
             ),
             curl: self.build_curl_get(&path),
@@ -136,7 +136,7 @@ impl SnippetGenerator {
         limit: usize,
     ) -> CopyableSnippets {
         let mut cli = format!(
-            "canton-rs daemon contracts ls --url {} --party {}",
+            "oltenrs daemon contracts ls --url {} --party {}",
             shell_quote(self.effective_url()),
             shell_quote(party),
         );
@@ -176,7 +176,7 @@ impl SnippetGenerator {
     )]
     pub(crate) fn for_contract_events(&self, contract_id: &str, party: &str) -> CopyableSnippets {
         let cli = format!(
-            "canton-rs daemon contracts ls --url {} --party {}{} --format json",
+            "oltenrs daemon contracts ls --url {} --party {}{} --format json",
             shell_quote(self.effective_url()),
             shell_quote(party),
             self.cli_auth_flag(),
@@ -207,7 +207,7 @@ impl SnippetGenerator {
         let update_format = build_deterministic_update_format(party);
         if let Some(uid) = update_id {
             let cli = format!(
-                "canton-rs daemon tx replay --url {} --id {} --party {}{} --format json",
+                "oltenrs daemon tx replay --url {} --id {} --party {}{} --format json",
                 shell_quote(self.effective_url()),
                 shell_quote(uid),
                 shell_quote(party),
@@ -227,7 +227,7 @@ impl SnippetGenerator {
         }
         if let Some(off) = offset {
             let cli = format!(
-                "canton-rs daemon tx ls --url {} --party {} --from {} --to {off}{} --format json",
+                "oltenrs daemon tx ls --url {} --party {} --from {} --to {off}{} --format json",
                 shell_quote(self.effective_url()),
                 shell_quote(party),
                 off.saturating_sub(1),
@@ -247,7 +247,7 @@ impl SnippetGenerator {
         }
 
         let mut cli = format!(
-            "canton-rs daemon tx ls --url {} --party {} --from {begin_exclusive}",
+            "oltenrs daemon tx ls --url {} --party {} --from {begin_exclusive}",
             shell_quote(self.effective_url()),
             shell_quote(party),
         );
@@ -317,7 +317,7 @@ impl SnippetGenerator {
         party: Option<&str>,
         filter_json: Option<&str>,
     ) -> CopyableSnippets {
-        let mut cli = "canton-rs pqs active --pg-url \"$CANTON_RS_PQS_PG_URL\"".to_string();
+        let mut cli = "oltenrs db pqs active --pg-url \"$CANTON_RS_PQS_PG_URL\"".to_string();
         if let Some(t) = template {
             cli.push_str(&format!(" --template {}", shell_quote(t)));
         }
@@ -342,7 +342,7 @@ impl SnippetGenerator {
         template: Option<&str>,
         choice: Option<&str>,
     ) -> CopyableSnippets {
-        let mut cli = "canton-rs pqs exercises --pg-url \"$CANTON_RS_PQS_PG_URL\"".to_string();
+        let mut cli = "oltenrs db pqs exercises --pg-url \"$CANTON_RS_PQS_PG_URL\"".to_string();
         if let Some(t) = template {
             cli.push_str(&format!(" --template {}", shell_quote(t)));
         }
@@ -362,7 +362,7 @@ impl SnippetGenerator {
     pub(crate) fn for_dar_inspect(&self, dar_display: &str) -> CopyableSnippets {
         CopyableSnippets {
             cli: format!(
-                "canton-rs dar inspect {} --format json",
+                "oltenrs dar inspect {} --format json",
                 shell_quote(dar_display)
             ),
             curl: self.build_curl_get("/v2/packages"),
@@ -374,7 +374,7 @@ impl SnippetGenerator {
     pub(crate) fn for_dar_diff(&self, old_dar: &str, new_dar: &str) -> CopyableSnippets {
         CopyableSnippets {
             cli: format!(
-                "canton-rs dar diff {} {} --format json",
+                "oltenrs dar diff {} {} --format json",
                 shell_quote(old_dar),
                 shell_quote(new_dar)
             ),
@@ -393,17 +393,17 @@ impl SnippetGenerator {
     ) -> CopyableSnippets {
         let cli = match mode {
             "fuzz" => format!(
-                "canton-rs dpm fuzz {} --seeds {} --steps {} --json",
+                "oltenrs dar fuzz {} --seeds {} --steps {} --json",
                 shell_quote(path_display),
                 seeds.unwrap_or(2),
                 steps.unwrap_or(6)
             ),
             "capsule" | "verify_audit_capsule" => format!(
-                "canton-rs dpm audit-pack verify {} --json",
+                "oltenrs dar audit-pack verify {} --json",
                 shell_quote(path_display)
             ),
             _ => format!(
-                "canton-rs dpm privacy-audit {} --json",
+                "oltenrs dar privacy-audit {} --json",
                 shell_quote(path_display)
             ),
         };
@@ -418,10 +418,10 @@ impl SnippetGenerator {
     pub(crate) fn for_daemon_doctor(&self, manifest_display: Option<&str>) -> CopyableSnippets {
         let cli = match manifest_display {
             Some(path) => format!(
-                "canton-rs daemon doctor -f {} --format json",
+                "oltenrs daemon doctor -f {} --format json",
                 shell_quote(path)
             ),
-            None => "canton-rs daemon doctor --format json".to_string(),
+            None => "oltenrs daemon doctor --format json".to_string(),
         };
         CopyableSnippets {
             cli,

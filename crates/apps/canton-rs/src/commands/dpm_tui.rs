@@ -241,7 +241,7 @@ impl DpmTuiState {
 pub fn execute_dpm_tui(args: DpmTuiArgs) -> Result<(), String> {
     if !io::stdout().is_terminal() {
         eprintln!(
-            "canton-rs dpm tui requires an interactive TTY; use 'canton-rs dpm inspect-dar' or 'dpm fuzz' instead"
+            "oltenrs dar tui requires an interactive TTY; use 'oltenrs dar inspect' or 'oltenrs dar fuzz' instead"
         );
         std::process::exit(2);
     }
@@ -334,7 +334,7 @@ pub fn render_dpm_tui(frame: &mut Frame<'_>, app: &mut DpmTuiState) {
         .unwrap_or_default();
     let header_line = Line::from(vec![
         Span::styled(
-            " canton-rs dpm tui ",
+            " oltenrs dar tui ",
             Style::default()
                 .fg(Color::LightCyan)
                 .add_modifier(Modifier::BOLD),
@@ -720,7 +720,7 @@ Security Verification
     frame.render_widget(
         Paragraph::new(help).style(normal_text_style()).block(
             Block::default()
-                .title(" canton-rs dpm tui — Keyboard Shortcuts ")
+                .title(" oltenrs dar tui — Keyboard Shortcuts ")
                 .borders(Borders::ALL)
                 .border_style(panel_border_style(true)),
         ),
