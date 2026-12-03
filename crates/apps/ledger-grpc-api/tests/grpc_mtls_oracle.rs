@@ -1,5 +1,5 @@
 //! G11 B4 / C4 (S-G11-001): mutual TLS on the Ledger API compared with the official Canton 3.7.2 participant. `scripts/oracle-grpc-mtls.sh`
-//! boots a participant whose Ledger API requires client certificates and sets `CANTON_RS_MTLS_PORT` and `CANTON_RS_MTLS_DIR` (the
+//! boots a participant whose Ledger API requires client certificates and sets `OLTENRS_MTLS_PORT` and `OLTENRS_MTLS_DIR` (the
 //! certificates); this test starts the Rust gRPC Ledger API server with the same certificates and has the same clients call
 //! `StateService/GetLedgerEnd` on both. Without the variables it does nothing (`NOT_RUN`).
 #![allow(clippy::unwrap_used, reason = "integration test helper")]
@@ -62,10 +62,10 @@ async fn outcome(port: u16, ca_pem: &str, client: Option<(&str, &str)>) -> Strin
 #[tokio::test]
 async fn the_rust_ledger_api_treats_client_certificates_as_the_official_participant_does() {
     let (Ok(official), Ok(dir)) = (
-        std::env::var("CANTON_RS_MTLS_PORT"),
-        std::env::var("CANTON_RS_MTLS_DIR"),
+        std::env::var("OLTENRS_MTLS_PORT"),
+        std::env::var("OLTENRS_MTLS_DIR"),
     ) else {
-        eprintln!("NOT_RUN: CANTON_RS_MTLS_PORT is not set (scripts/oracle-grpc-mtls.sh)");
+        eprintln!("NOT_RUN: OLTENRS_MTLS_PORT is not set (scripts/oracle-grpc-mtls.sh)");
         return;
     };
     let official: u16 = official.parse().unwrap();

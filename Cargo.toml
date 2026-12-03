@@ -12,7 +12,7 @@ members = [
     "crates/protocol/sequencer-server",
     "crates/protocol/ordering",
     "crates/protocol/bft-orderer",
-    "crates/apps/canton-rs",
+    "crates/apps/oltenrs",
     "crates/tools/codegen-check",
 ]
 

@@ -226,7 +226,7 @@ fn error_chain(e: &dyn std::error::Error) -> String {
 /// A member's traffic state: extra traffic purchased, extra traffic consumed, base traffic remainder, last consumed cost, the time, the serial.
 pub type TrafficFigures = (i64, i64, i64, u64, i64, Option<u32>);
 
-/// Sequencer protocol versions advertised by `canton-rs` during `Challenge` and re-authentication.
+/// Sequencer protocol versions advertised by `oltenrs` during `Challenge` and re-authentication.
 ///
 /// [CANTON-NOTE: SEMANTICS] Official Canton 3.7.2 synchronizers may operate at PV 36 (DevNet/3.4-compat)
 /// or PV 37 (3.7.2 native); advertising both allows seamless authentication against either synchronizer.
@@ -1138,7 +1138,7 @@ impl SequencerConnect {
         let request = self.unary_request(ChallengeRequest {
             member: member.to_string(),
             member_protocol_versions: versions.to_vec(),
-            client_version: concat!("canton-rs-", env!("CARGO_PKG_VERSION")).into(),
+            client_version: concat!("oltenrs-", env!("CARGO_PKG_VERSION")).into(),
         });
         let r = run_unary(
             &self.runtime,
@@ -1160,7 +1160,7 @@ impl SequencerConnect {
         let request = self.unary_request(HandshakeRequest {
             client_protocol_versions: versions.to_vec(),
             minimum_protocol_version: minimum,
-            client_version: concat!("canton-rs-", env!("CARGO_PKG_VERSION")).into(),
+            client_version: concat!("oltenrs-", env!("CARGO_PKG_VERSION")).into(),
         });
         let response = run_unary(
             &self.runtime,
@@ -1629,7 +1629,7 @@ impl SequencerConnect {
         let challenge_req = self.unary_request(ChallengeRequest {
             member: member.clone(),
             member_protocol_versions: protocol_versions,
-            client_version: concat!("canton-rs-", env!("CARGO_PKG_VERSION")).into(),
+            client_version: concat!("oltenrs-", env!("CARGO_PKG_VERSION")).into(),
         });
         let challenge = match run_unary_cancellable(
             &self.runtime,

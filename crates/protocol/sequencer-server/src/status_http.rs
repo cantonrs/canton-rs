@@ -2,9 +2,9 @@
 //!
 //! [CANTON-NOTE: INVARIANT] State-changing quiesce controls (`/_quiesce/pause`, `/_quiesce/resume`)
 //! strictly require HTTP `POST` (`GET` returns `405 Method Not Allowed`) to prevent CSRF or scraper
-//! DoS (`RT-004`). When `CANTON_RS_QUIESCE_TOKEN` is set, callers must present `Authorization: Bearer <token>`.
+//! DoS (`RT-004`). When `OLTENRS_QUIESCE_TOKEN` is set, callers must present `Authorization: Bearer <token>`.
 //! When unset, quiesce mutations are restricted to loopback listeners + loopback peers (preserving
-//! local `canton-rs daemon snapshot` compatibility while failing closed on non-loopback binds).
+//! local `oltenrs daemon snapshot` compatibility while failing closed on non-loopback binds).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::{bft_p2p, sequencing, SynchronizerConfig};
 
 /// Environment variable holding an optional shared bearer token required for `POST /_quiesce/*` mutations (`RT-004`).
-pub const QUIESCE_TOKEN_ENV: &str = "CANTON_RS_QUIESCE_TOKEN";
+pub const QUIESCE_TOKEN_ENV: &str = "OLTENRS_QUIESCE_TOKEN";
 
 /// Spawns a non-blocking HTTP `/livez`, `/readyz`, `/status`, and `/metrics` server for a sequencer.
 pub fn spawn_status_http(
@@ -199,7 +199,12 @@ fn handle_http_request(
             content_type: "application/json",
             body: r#"{"status":"ok"}"#.to_string(),
         },
-        "/readyz" => match sequencer.journal_fault() {
+        // a journal fault of the sequencer, or a storage fault that stopped the BFT consensus (U-74 S5)
+        "/readyz" => match sequencer.journal_fault().or_else(|| {
+            peer_manager
+                .and_then(|pm| pm.consensus_storage_fault())
+                .map(|f| format!("BFT consensus storage: {f}"))
+        }) {
             None => HttpResponse {
                 status: "200 OK",
                 extra_headers: "",
@@ -237,21 +242,21 @@ fn handle_http_request(
             let sync_uid = &meta.sync_uid;
             let seq_name = &meta.seq_name;
             let mut body = format!(
-                "# HELP canton_rs_node_up Sequencer availability (1 = Serving)\n\
-                 # TYPE canton_rs_node_up gauge\n\
-                 canton_rs_node_up{{synchronizer=\"{sync_uid}\",role=\"sequencer\",node=\"{seq_name}\"}} 1\n\
-                 # HELP canton_rs_sequencer_head_offset Sequencer current head offset\n\
-                 # TYPE canton_rs_sequencer_head_offset gauge\n\
-                 canton_rs_sequencer_head_offset{{synchronizer=\"{sync_uid}\",node=\"{seq_name}\"}} {head_offset}\n\
-                 # HELP canton_rs_sequencer_connected_members Registered member count\n\
-                 # TYPE canton_rs_sequencer_connected_members gauge\n\
-                 canton_rs_sequencer_connected_members{{synchronizer=\"{sync_uid}\",node=\"{seq_name}\"}} {members}\n"
+                "# HELP oltenrs_node_up Sequencer availability (1 = Serving)\n\
+                 # TYPE oltenrs_node_up gauge\n\
+                 oltenrs_node_up{{synchronizer=\"{sync_uid}\",role=\"sequencer\",node=\"{seq_name}\"}} 1\n\
+                 # HELP oltenrs_sequencer_head_offset Sequencer current head offset\n\
+                 # TYPE oltenrs_sequencer_head_offset gauge\n\
+                 oltenrs_sequencer_head_offset{{synchronizer=\"{sync_uid}\",node=\"{seq_name}\"}} {head_offset}\n\
+                 # HELP oltenrs_sequencer_connected_members Registered member count\n\
+                 # TYPE oltenrs_sequencer_connected_members gauge\n\
+                 oltenrs_sequencer_connected_members{{synchronizer=\"{sync_uid}\",node=\"{seq_name}\"}} {members}\n"
             );
             if let Some((connected, _)) = bft_quorum {
                 body.push_str(&format!(
-                    "# HELP canton_rs_bft_quorum_peers Active BFT consensus peers\n\
-                     # TYPE canton_rs_bft_quorum_peers gauge\n\
-                     canton_rs_bft_quorum_peers{{synchronizer=\"{sync_uid}\",node=\"{seq_name}\"}} {connected}\n"
+                    "# HELP oltenrs_bft_quorum_peers Active BFT consensus peers\n\
+                     # TYPE oltenrs_bft_quorum_peers gauge\n\
+                     oltenrs_bft_quorum_peers{{synchronizer=\"{sync_uid}\",node=\"{seq_name}\"}} {connected}\n"
                 ));
             }
             HttpResponse {
@@ -316,14 +321,14 @@ fn authorize_quiesce_mutation(
         }
         return None;
     }
-    // [CANTON-NOTE: DEFENSIVE] When no `CANTON_RS_QUIESCE_TOKEN` is configured, fail closed if the
+    // [CANTON-NOTE: DEFENSIVE] When no `OLTENRS_QUIESCE_TOKEN` is configured, fail closed if the
     // metrics listener is exposed on a non-loopback address or reached by a non-loopback peer (`RT-004`).
     if !bound_addr.ip().is_loopback() || !peer_addr.ip().is_loopback() {
         return Some(HttpResponse {
             status: "403 Forbidden",
             extra_headers: "",
             content_type: "application/json",
-            body: r#"{"error":"quiesce control requires CANTON_RS_QUIESCE_TOKEN on non-loopback listeners"}"#
+            body: r#"{"error":"quiesce control requires OLTENRS_QUIESCE_TOKEN on non-loopback listeners"}"#
                 .to_string(),
         });
     }
@@ -430,7 +435,7 @@ mod tests {
         let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090);
         let non_loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9090);
 
-        // With CANTON_RS_QUIESCE_TOKEN set: missing token -> 401, wrong token -> 403, valid token -> 200.
+        // With OLTENRS_QUIESCE_TOKEN set: missing token -> 401, wrong token -> 403, valid token -> 200.
         let m_tok = meta(&config, loopback, Some("super-secret-quiesce-token"));
         let no_tok = "POST /_quiesce/pause HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         let resp = handle_http_request(no_tok, loopback, &m_tok, &seq, None, 0);
@@ -455,6 +460,42 @@ mod tests {
         let resp = handle_http_request(no_tok, loopback, &m_exposed, &seq, None, 0);
         assert_eq!(resp.status, "403 Forbidden");
         assert!(!seq.is_quiesced());
+    }
+
+    /// U-74 S5: a storage fault that stopped the BFT consensus makes `/readyz` answer 503 with the reason; without one it is ready.
+    #[test]
+    fn readyz_reports_a_bft_consensus_storage_fault() {
+        let (config, seq) = test_sequencer();
+        let registry = std::sync::Arc::new(crate::onboarding::Registry::default());
+        let consensus = std::sync::Arc::new(crate::bft_p2p::Consensus::new(
+            "SEQ::a::1".into(),
+            [7u8; 32],
+            "1220aa".into(),
+            Some(10),
+            std::sync::Arc::clone(&registry),
+        ));
+        let identity = crate::sequencer_identity::SequencerIdentity::generate("rs9");
+        let pm = crate::bft_p2p::build_peer_manager(
+            "da::1220aa::37-0".into(),
+            registry,
+            &identity,
+            ("127.0.0.1".into(), 1, None),
+            Some(std::sync::Arc::clone(&consensus)),
+            String::new(),
+            None,
+            None,
+        );
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090);
+        let m = meta(&config, loopback, None);
+        let req = "GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        assert_eq!(
+            handle_http_request(req, loopback, &m, &seq, Some(&pm), 0).status,
+            "200 OK"
+        );
+        consensus.inject_storage_fault_for_test("the state file: No space left on device");
+        let resp = handle_http_request(req, loopback, &m, &seq, Some(&pm), 0);
+        assert_eq!(resp.status, "503 Service Unavailable");
+        assert!(resp.body.contains("BFT consensus storage"), "{}", resp.body);
     }
 
     #[test]

@@ -282,6 +282,7 @@ pub(crate) fn encode_checkpoint(service: &ExecutionService) -> Result<Vec<u8>, S
         clock,
         consumed_at,
         lf_packages: _,
+        linked_worlds: _,
         generic_contracts,
         creation_seq_counter,
         v2,
@@ -532,6 +533,7 @@ pub(crate) fn restore_checkpoint(service: &ExecutionService, bytes: &[u8]) -> Re
         clock,
         consumed_at,
         lf_packages,
+        linked_worlds,
         generic_contracts,
         creation_seq_counter,
         v2,
@@ -686,6 +688,7 @@ pub(crate) fn restore_checkpoint(service: &ExecutionService, bytes: &[u8]) -> Re
     *lf_packages
         .write()
         .map_err(|_| "lf_packages lock poisoned")? = rebuilt_packages;
+    linked_worlds.clear();
     *generic_contracts
         .write()
         .map_err(|_| "generic_contracts lock poisoned")? = decoded_generic;

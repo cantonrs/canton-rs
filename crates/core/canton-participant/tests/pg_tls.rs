@@ -1,5 +1,5 @@
 //! G9 (AT-D09): one connection of the Rust side to a PostgreSQL server that speaks TLS, as `scripts/oracle-db-tls.sh` describes it
-//! (`CANTON_RS_TLS_HOST`, `_PORT`, `_MODE`, `_CA`); prints `TLS connected` or `TLS refused: <why>` for the script, which compares it with
+//! (`OLTENRS_TLS_HOST`, `_PORT`, `_MODE`, `_CA`); prints `TLS connected` or `TLS refused: <why>` for the script, which compares it with
 //! what the official node did with the same setting.
 #![cfg(feature = "pg-tests")]
 
@@ -8,14 +8,14 @@ use canton_participant::pgconn::{connect, PgTarget, SslMode};
 #[test]
 fn one_tls_connection_as_the_script_describes_it() {
     let (Ok(host), Ok(port), Ok(mode)) = (
-        std::env::var("CANTON_RS_TLS_HOST"),
-        std::env::var("CANTON_RS_TLS_PORT"),
-        std::env::var("CANTON_RS_TLS_MODE"),
+        std::env::var("OLTENRS_TLS_HOST"),
+        std::env::var("OLTENRS_TLS_PORT"),
+        std::env::var("OLTENRS_TLS_MODE"),
     ) else {
         eprintln!("not run: scripts/oracle-db-tls.sh describes the connection");
         return;
     };
-    let ca = std::env::var("CANTON_RS_TLS_CA").unwrap_or_default();
+    let ca = std::env::var("OLTENRS_TLS_CA").unwrap_or_default();
     let target = PgTarget {
         host,
         // the server is the container's published port; the name is only what its certificate is checked against

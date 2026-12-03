@@ -1,37 +1,39 @@
 //! gRPC BFT Sequencer Administration & Pruning Administration services (`SequencerBftAdministrationService`,
 //! `SequencerBftPruningAdministrationService`).
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use canton_proto::com::digitalasset::canton::admin::pruning::v30 as pruning_v30;
 use canton_proto::com::digitalasset::canton::sequencer::admin::v30 as admin_v30;
-use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v31 as bft_v31;
 use tonic::{Request, Response, Status};
+
+#[path = "bft_cron.rs"]
+pub mod bft_cron;
 
 use crate::bft_p2p::{BftPeerConfig, BftPeerManager, Consensus, PeerConnState};
 use crate::ord_store::{OrdPruningSchedule, OrdPruningStatus, OrdStore};
 
 const DEFAULT_MIN_BLOCKS_TO_KEEP: i32 = 100;
+const SCHEDULED_ERROR_BACKOFF_SECS: u64 = 1;
 
 /// Implements `com.digitalasset.canton.sequencer.admin.v30.SequencerBftAdministrationService`.
 #[derive(Clone)]
 pub struct BftAdminService {
     peer_manager: Arc<BftPeerManager>,
     consensus: Arc<Consensus>,
-    epoch_length: i64,
 }
 
 impl BftAdminService {
-    pub fn new(
-        peer_manager: Arc<BftPeerManager>,
-        consensus: Arc<Consensus>,
-        epoch_length: i64,
-    ) -> Self {
+    pub fn new(peer_manager: Arc<BftPeerManager>, consensus: Arc<Consensus>) -> Self {
         Self {
             peer_manager,
             consensus,
-            epoch_length: epoch_length.max(1),
         }
+    }
+
+    pub fn consensus(&self) -> &Arc<Consensus> {
+        &self.consensus
     }
 }
 
@@ -192,15 +194,18 @@ impl admin_v30::sequencer_bft_administration_service_server::SequencerBftAdminis
         &self,
         _request: Request<admin_v30::GetWriteReadinessRequest>,
     ) -> Result<Response<admin_v30::GetWriteReadinessResponse>, Status> {
+        // [CANTON-NOTE: SEMANTICS] `MempoolModule.scala:148-163` & `P2PNetworkOutModule.scala:930-941`:
+        // `authenticated_peers_count` counts authenticated nodes including self (`remote + 1`),
+        // and `required_quorum` is `OrderingTopology.weakQuorum` (`f + 1`, e.g. 2 for 4 nodes).
         let (_, nodes, _, _) = self.consensus.ordering_topology();
-        let weak_quorum = canton_bft_orderer::topology::weak_quorum_size(nodes.len().max(1));
-        let required_other_peers = weak_quorum.saturating_sub(1) as i32;
-        let authenticated = self.peer_manager.authenticated_peers_count() as i32;
+        let required_quorum =
+            canton_bft_orderer::topology::weak_quorum_size(nodes.len().max(1)) as i32;
+        let authenticated = (self.peer_manager.authenticated_peers_count() + 1) as i32;
         let p2p = Some(admin_v30::get_write_readiness_response::P2p {
             authenticated_peers_count: authenticated,
-            required_quorum: required_other_peers,
+            required_quorum,
         });
-        let readiness = if authenticated >= required_other_peers {
+        let readiness = if authenticated >= required_quorum {
             admin_v30::get_write_readiness_response::Readiness::Ready(
                 admin_v30::get_write_readiness_response::Ready { p2p },
             )
@@ -220,32 +225,9 @@ impl admin_v30::sequencer_bft_administration_service_server::SequencerBftAdminis
     ) -> Result<Response<admin_v30::GetOrderingTopologyResponse>, Status> {
         let (current_epoch, sequencer_ids, leader_sequencer_ids, blacklisted_sequencer_ids) =
             self.consensus.ordering_topology();
-        let params = bft_v31::DynamicSequencingParametersPayload {
-            pbft_view_change_timeout: Some(prost_types::Duration {
-                seconds: 1,
-                nanos: 0,
-            }),
-            segment_length: self.epoch_length,
-            blacklist_leader_selection_policy: Some(bft_v31::BlacklistLeaderSelectionPolicy {
-                how_long_to_blacklist: Some(
-                    bft_v31::blacklist_leader_selection_policy::HowLongToBlacklist::HowLongLinear(
-                        bft_v31::HowLongLinear {
-                            maximum_epoch_length_blacklisted: Some(250),
-                        },
-                    ),
-                ),
-                how_many_can_we_blacklist: Some(
-                    bft_v31::blacklist_leader_selection_policy::HowManyCanWeBlacklist::HowManyNumFaultsTolerated(
-                        bft_v31::HowManyNumFaultsTolerated {},
-                    ),
-                ),
-            }),
-            max_requests_in_batch: 16,
-            max_batches_per_proposal: 16,
-            pbft_view_change_timeout_step: None,
-            pbft_view_change_timeout_upper_bound: None,
-            stricter_detection_of_requests_potentially_changing_ordering_topology: false,
-        };
+        // [CANTON-NOTE: SEMANTICS] the epoch's parameters as consensus runs on them (U-74 S9: this used to report constants, a 1 s view change
+        // timeout and the epoch length as the segment length)
+        let params = self.consensus.sequencing_parameters().to_proto();
         Ok(Response::new(admin_v30::GetOrderingTopologyResponse {
             current_epoch,
             sequencer_ids,
@@ -271,11 +253,29 @@ impl admin_v30::sequencer_bft_administration_service_server::SequencerBftAdminis
     }
 }
 
+pub type FilePruneCallback = Arc<dyn Fn(i64, i32) -> Result<String, String> + Send + Sync>;
+
 struct PruningState {
     ord_store: Option<Arc<OrdStore>>,
     consensus: Option<Arc<Consensus>>,
+    file_prune_cb: Mutex<Option<FilePruneCallback>>,
     in_memory_schedule: Mutex<Option<OrdPruningSchedule>>,
     scheduler_stop: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    scheduled_runs: AtomicU64,
+    scheduled_failures: AtomicU64,
+    last_scheduled_error: Mutex<Option<String>>,
+}
+
+impl Drop for PruningState {
+    fn drop(&mut self) {
+        let mut stop_guard = self
+            .scheduler_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(stop) = stop_guard.take() {
+            stop.notify_waiters();
+        }
+    }
 }
 
 /// Implements `com.digitalasset.canton.sequencer.admin.v30.SequencerBftPruningAdministrationService`.
@@ -290,10 +290,58 @@ impl BftPruningAdminService {
             inner: Arc::new(PruningState {
                 ord_store,
                 consensus,
+                file_prune_cb: Mutex::new(None),
                 in_memory_schedule: Mutex::new(None),
                 scheduler_stop: Mutex::new(None),
+                scheduled_runs: AtomicU64::new(0),
+                scheduled_failures: AtomicU64::new(0),
+                last_scheduled_error: Mutex::new(None),
             }),
         }
+    }
+
+    /// Attaches an optional custom file-mode pruning callback used when `ord_store` is `None`.
+    pub fn with_file_prune_callback(self, cb: FilePruneCallback) -> Self {
+        *self
+            .inner
+            .file_prune_cb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cb);
+        self
+    }
+
+    /// Reloads any persisted schedule on startup and starts the background cron runner if configured
+    /// (`BftOrdererPruningScheduler.scala:35-40`).
+    pub fn start_persisted_schedule(&self) -> Result<bool, Status> {
+        let sched = self.load_schedule()?;
+        let active = sched.is_some();
+        self.restart_background_scheduler(sched);
+        Ok(active)
+    }
+
+    /// Returns `(total_runs, failed_runs)` executed by the background pruning scheduler.
+    pub fn scheduled_run_counts(&self) -> (u64, u64) {
+        (
+            self.inner.scheduled_runs.load(Ordering::Relaxed),
+            self.inner.scheduled_failures.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Returns the most recent error observed by the background pruning scheduler, if any.
+    pub fn last_scheduled_error(&self) -> Option<String> {
+        self.inner
+            .last_scheduled_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn execute_prune(
+        &self,
+        retention_micros: i64,
+        min_blocks_to_keep: i32,
+    ) -> Result<String, String> {
+        execute_prune_for_state(&self.inner, retention_micros, min_blocks_to_keep)
     }
 
     fn save_schedule(&self, sched: &OrdPruningSchedule) -> Result<(), Status> {
@@ -301,7 +349,12 @@ impl BftPruningAdminService {
             store
                 .set_bft_schedule(sched.clone())
                 .map_err(Status::internal)?;
-        } else if let Ok(mut guard) = self.inner.in_memory_schedule.lock() {
+        } else {
+            let mut guard = self
+                .inner
+                .in_memory_schedule
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
             *guard = Some(sched.clone());
         }
         self.restart_background_scheduler(Some(sched.clone()));
@@ -312,43 +365,138 @@ impl BftPruningAdminService {
         if let Some(store) = &self.inner.ord_store {
             store.get_bft_schedule().map_err(Status::internal)
         } else {
-            Ok(self
+            let guard = self
                 .inner
                 .in_memory_schedule
                 .lock()
-                .ok()
-                .and_then(|g| g.clone()))
+                .map_err(|e| Status::internal(e.to_string()))?;
+            Ok(guard.clone())
         }
     }
 
     fn restart_background_scheduler(&self, schedule: Option<OrdPruningSchedule>) {
-        if let Ok(mut stop_guard) = self.inner.scheduler_stop.lock() {
-            if let Some(old) = stop_guard.take() {
-                old.notify_waiters();
-            }
-            if let Some(sched) = schedule {
-                let stop = Arc::new(tokio::sync::Notify::new());
-                *stop_guard = Some(Arc::clone(&stop));
-                let inner = Arc::clone(&self.inner);
-                let interval = Duration::from_secs(
-                    u64::try_from(sched.max_duration_secs).unwrap_or(60).max(1),
-                );
-                tokio::spawn(async move {
-                    let retention_micros = sched.retention_secs.saturating_mul(1_000_000);
+        let mut stop_guard = self
+            .inner
+            .scheduler_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(old) = stop_guard.take() {
+            old.notify_waiters();
+        }
+        if let Some(sched) = schedule {
+            let parsed_cron = match bft_cron::CronExpr::parse(&sched.cron) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    crate::diag::diag_eprintln!(
+                        "BFT_PRUNING persisted cron '{}' is invalid ({e}); falling back to max_duration={}s",
+                        sched.cron,
+                        sched.max_duration_secs
+                    );
+                    record_scheduled_failure(&self.inner, format!("invalid persisted cron: {e}"));
+                    None
+                }
+            };
+            let stop = Arc::new(tokio::sync::Notify::new());
+            *stop_guard = Some(Arc::clone(&stop));
+            let inner = Arc::clone(&self.inner);
+            let max_duration_secs = u64::try_from(sched.max_duration_secs).unwrap_or(60).max(1);
+            let retention_micros = sched.retention_secs.saturating_mul(1_000_000);
+            let min_blocks_to_keep = sched.min_blocks_to_keep;
+            tokio::spawn(async move {
+                // [CANTON-NOTE: SEMANTICS] `JobSchedule.scala:55-109` & `PruningModule.scala:275-305`:
+                // wait until next UTC cron trigger; on failure, back off within `max_duration` window.
+                loop {
+                    let now_secs = bft_cron::now_unix_secs();
+                    let (wait_secs, window_end) = match &parsed_cron {
+                        Some(cron) => match cron.next_valid_time_after(now_secs) {
+                            Some(next_at) => {
+                                let delta = u64::try_from((next_at - now_secs).max(1)).unwrap_or(1);
+                                (
+                                    delta,
+                                    next_at.saturating_add(
+                                        i64::try_from(max_duration_secs).unwrap_or(60),
+                                    ),
+                                )
+                            }
+                            None => {
+                                crate::diag::diag_eprintln!(
+                                    "BFT_PRUNING cron '{}' has no more valid triggers; stopping scheduler",
+                                    cron.as_str()
+                                );
+                                break;
+                            }
+                        },
+                        None => (
+                            max_duration_secs,
+                            now_secs.saturating_add(i64::try_from(max_duration_secs).unwrap_or(60)),
+                        ),
+                    };
+
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                        _ = stop.notified() => break,
+                    }
+
                     loop {
-                        tokio::select! {
-                            _ = tokio::time::sleep(interval) => {
-                                if let Some(store) = &inner.ord_store {
-                                    let _ = store.prune(retention_micros, sched.min_blocks_to_keep);
+                        inner.scheduled_runs.fetch_add(1, Ordering::Relaxed);
+                        match execute_prune_for_state(&inner, retention_micros, min_blocks_to_keep)
+                        {
+                            Ok(msg) => {
+                                crate::diag::diag_eprintln!("BFT_PRUNING scheduled run: {msg}");
+                                break;
+                            }
+                            Err(err) => {
+                                crate::diag::diag_eprintln!(
+                                    "BFT_PRUNING scheduled prune failed: {err}"
+                                );
+                                record_scheduled_failure(&inner, err);
+                                let now_after = bft_cron::now_unix_secs();
+                                if now_after >= window_end {
+                                    break;
+                                }
+                                let remaining = u64::try_from(window_end - now_after).unwrap_or(0);
+                                let retry_secs = SCHEDULED_ERROR_BACKOFF_SECS.min(remaining).max(1);
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
+                                    _ = stop.notified() => return,
                                 }
                             }
-                            _ = stop.notified() => break,
                         }
                     }
-                });
-            }
+                }
+            });
         }
     }
+}
+
+fn record_scheduled_failure(inner: &PruningState, err: String) {
+    inner.scheduled_failures.fetch_add(1, Ordering::Relaxed);
+    *inner
+        .last_scheduled_error
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err);
+}
+
+fn execute_prune_for_state(
+    inner: &PruningState,
+    retention_micros: i64,
+    min_blocks_to_keep: i32,
+) -> Result<String, String> {
+    if let Some(store) = &inner.ord_store {
+        return store.prune(retention_micros, min_blocks_to_keep);
+    }
+    let cb = inner
+        .file_prune_cb
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(cb) = cb {
+        return cb(retention_micros, min_blocks_to_keep);
+    }
+    if let Some(consensus) = &inner.consensus {
+        return consensus.prune_file_state(retention_micros, min_blocks_to_keep);
+    }
+    Ok("No persistent BFT DB configured; in-memory pruning is a no-op".to_string())
 }
 
 fn positive_secs(name: &str, dur: Option<prost_types::Duration>) -> Result<i64, Status> {
@@ -379,16 +527,14 @@ fn validate_pruning_schedule(
     min_blocks_to_keep: i32,
 ) -> Result<OrdPruningSchedule, Status> {
     let s = ps.ok_or_else(|| Status::invalid_argument("schedule must be set"))?;
-    if s.cron.trim().is_empty() {
-        return Err(Status::invalid_argument("cron expression cannot be empty"));
-    }
+    let parsed = bft_cron::CronExpr::parse(&s.cron).map_err(Status::invalid_argument)?;
     if min_blocks_to_keep < 0 {
         return Err(Status::invalid_argument(
             "min_blocks_to_keep cannot be negative",
         ));
     }
     Ok(OrdPruningSchedule {
-        cron: s.cron,
+        cron: parsed.as_str().to_string(),
         max_duration_secs: positive_secs("max_duration", s.max_duration)?,
         retention_secs: positive_secs("retention", s.retention)?,
         min_blocks_to_keep,
@@ -435,14 +581,7 @@ impl
         let st = if let Some(store) = &self.inner.ord_store {
             store.pruning_status().map_err(Status::internal)?
         } else if let Some(c) = &self.inner.consensus {
-            let (ep, blk, ts) = c.latest_output_info();
-            OrdPruningStatus {
-                latest_block_epoch: ep,
-                latest_block: blk,
-                latest_block_ts_micros: ts,
-                lower_bound_epoch: 0,
-                lower_bound_block: 0,
-            }
+            c.file_pruning_status()
         } else {
             OrdPruningStatus::default()
         };
@@ -468,13 +607,9 @@ impl
             ));
         }
         let retention_micros = positive_micros("retention", req.retention)?;
-        let message = if let Some(store) = &self.inner.ord_store {
-            store
-                .prune(retention_micros, req.min_blocks_to_keep)
-                .map_err(Status::internal)?
-        } else {
-            "No persistent BFT DB configured; in-memory pruning is a no-op".to_string()
-        };
+        let message = self
+            .execute_prune(retention_micros, req.min_blocks_to_keep)
+            .map_err(Status::internal)?;
         Ok(Response::new(admin_v30::BftPruneResponse { message }))
     }
 
@@ -505,10 +640,9 @@ impl
         &self,
         request: Request<pruning_v30::SetCronRequest>,
     ) -> Result<Response<pruning_v30::SetCronResponse>, Status> {
-        let cron = request.into_inner().cron;
-        if cron.trim().is_empty() {
-            return Err(Status::invalid_argument("cron expression cannot be empty"));
-        }
+        let raw_cron = request.into_inner().cron;
+        let parsed = bft_cron::CronExpr::parse(&raw_cron).map_err(Status::invalid_argument)?;
+        let cron = parsed.as_str().to_string();
         if let Some(store) = &self.inner.ord_store {
             store
                 .update_cron(cron)
@@ -524,6 +658,8 @@ impl
                 .ok_or_else(|| Status::invalid_argument("No pruning schedule configured"))?;
             s.cron = cron;
         }
+        let updated = self.load_schedule()?;
+        self.restart_background_scheduler(updated);
         Ok(Response::new(pruning_v30::SetCronResponse {}))
     }
 
@@ -583,7 +719,12 @@ impl
     ) -> Result<Response<pruning_v30::ClearScheduleResponse>, Status> {
         if let Some(store) = &self.inner.ord_store {
             store.clear_schedule().map_err(Status::internal)?;
-        } else if let Ok(mut guard) = self.inner.in_memory_schedule.lock() {
+        } else {
+            let mut guard = self
+                .inner
+                .in_memory_schedule
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
             *guard = None;
         }
         self.restart_background_scheduler(None);

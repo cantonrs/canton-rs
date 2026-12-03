@@ -1,8 +1,8 @@
 use super::errors::{map_submit_err, refuse, sync_rejected};
 use super::{command_tag, transaction, NodeCommitter, Recorded, Recording, Replay};
 use crate::service::{
-    ApiError, ProtocolCommitter, ProtocolRoutingView, ProtocolVettedPackage, ProtocolVettedState,
-    TransactionCommit,
+    ApiError, ProtocolCommitter, ProtocolParticipantVettedState, ProtocolRoutingView,
+    ProtocolVettedPackage, ProtocolVettedState, TransactionCommit,
 };
 use canton_participant::node::{ExerciseCommand, SharedNode, Verdict};
 use lf_eval::engine::NewContract;
@@ -1193,6 +1193,136 @@ impl ProtocolCommitter for NodeCommitter {
         Some(views)
     }
 
+    fn known_party_hosts(
+        &self,
+    ) -> Option<
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<(String, u8)>>>,
+    > {
+        let mut out: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, Vec<(String, u8)>>,
+        > = std::collections::BTreeMap::new();
+        for node in self.all_nodes() {
+            let Ok((synchronizer_id, hosts_by_party)) = node.with(|n| {
+                let synchronizer_id = n.physical_synchronizer_id().to_string();
+                if let Some(tracker) = n.runtime.topology() {
+                    let entries: Vec<(String, Vec<(String, u8)>)> = tracker
+                        .all_party_hosting_snapshots()
+                        .into_iter()
+                        .map(|(party, snap)| {
+                            let hosts = snap
+                                .hosts
+                                .into_iter()
+                                .filter_map(|(uid, perm)| u8::try_from(perm).ok().map(|p| (uid, p)))
+                                .collect();
+                            (party, hosts)
+                        })
+                        .collect();
+                    (synchronizer_id, entries)
+                } else {
+                    let uid = n.identity.uid();
+                    let sub_perm =
+                        u8::try_from(canton_participant::routing::SUBMISSION).unwrap_or(1);
+                    let mut entries: Vec<(String, Vec<(String, u8)>)> = n
+                        .runtime
+                        .config
+                        .hosted_parties
+                        .iter()
+                        .map(|party| (party.clone(), vec![(uid.clone(), sub_perm)]))
+                        .collect();
+                    if !n.runtime.config.hosted_parties.contains(&uid) {
+                        entries.push((uid.clone(), vec![(uid, sub_perm)]));
+                    }
+                    (synchronizer_id, entries)
+                }
+            }) else {
+                continue;
+            };
+            for (party, hosts) in hosts_by_party {
+                out.entry(party)
+                    .or_default()
+                    .insert(synchronizer_id.clone(), hosts);
+            }
+        }
+        Some(out)
+    }
+
+    fn known_vetted_packages(&self) -> Option<Vec<ProtocolParticipantVettedState>> {
+        let mut out = Vec::new();
+        for node in self.all_nodes() {
+            let Ok(mut states) = node.with(|n| {
+                let synchronizer_id =
+                    canton_participant::multi_node::logical(n.physical_synchronizer_id());
+                if let Some(tracker) = n.runtime.topology() {
+                    tracker
+                        .all_vetted_package_windows()
+                        .into_iter()
+                        .map(
+                            |(participant_id, (serial, entries))| ProtocolParticipantVettedState {
+                                synchronizer_id: synchronizer_id.clone(),
+                                participant_id,
+                                serial: u64::from(serial),
+                                packages: entries
+                                    .into_iter()
+                                    .map(|e| ProtocolVettedPackage {
+                                        package_id: e.package_id,
+                                        valid_from_micros: e.valid_from_inclusive,
+                                        valid_until_micros: e.valid_until_exclusive,
+                                    })
+                                    .collect(),
+                            },
+                        )
+                        .collect::<Vec<_>>()
+                } else if let Some((entries, serial)) = n.topology_vetted_state() {
+                    vec![ProtocolParticipantVettedState {
+                        synchronizer_id,
+                        participant_id: n.identity.uid(),
+                        serial: u64::from(serial),
+                        packages: entries
+                            .into_iter()
+                            .map(|e| ProtocolVettedPackage {
+                                package_id: e.package_id,
+                                valid_from_micros: e.valid_from_inclusive,
+                                valid_until_micros: e.valid_until_exclusive,
+                            })
+                            .collect(),
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }) else {
+                continue;
+            };
+            out.append(&mut states);
+        }
+        // [CANTON-NOTE: SEMANTICS] Canton `PackageOps.scala:388` sorts results deterministically by
+        // `(synchronizer_id, participant_id)`.
+        out.sort_by(|a, b| {
+            (&a.synchronizer_id, &a.participant_id).cmp(&(&b.synchronizer_id, &b.participant_id))
+        });
+        Some(out)
+    }
+
+    fn protocol_connected_synchronizers(&self) -> Option<Vec<(String, String)>> {
+        let syncs: Vec<(String, String)> = self
+            .all_nodes()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, node)| {
+                let alias = self
+                    .aliases
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| "mysync".to_string());
+                let physical = node
+                    .with(|n| n.physical_synchronizer_id().to_string())
+                    .ok()?;
+                Some((alias, canton_participant::multi_node::logical(&physical)))
+            })
+            .collect();
+        Some(syncs)
+    }
+
     fn simulation_limit_context(
         &self,
         at_micros: i64,
@@ -1257,5 +1387,9 @@ impl ProtocolCommitter for NodeCommitter {
                 }
             })
             .ok()
+    }
+
+    fn emits_runtime_topology_events(&self) -> bool {
+        true
     }
 }

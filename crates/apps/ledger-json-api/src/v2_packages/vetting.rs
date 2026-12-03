@@ -1,11 +1,14 @@
-//! Package vetting and preference queries (`vetting_list`, `vetting_update`, `preferred_packages`).
+//! Package vetting queries and updates (`vetting_list`, `vetting_update`, `vetting_root`).
 
 use std::collections::BTreeMap;
 
 use serde_json::{json, Map, Value as Json};
 
 use crate::http::{HttpRequest, HttpResponse};
-use crate::service::{ApiError, ExecutionService, ProtocolCommitter, ProtocolVettedPackage};
+use crate::service::{
+    ApiError, ExecutionService, ProtocolCommitter, ProtocolParticipantVettedState,
+    ProtocolVettedPackage,
+};
 use crate::v2_commands::{canton_error, Kind, SYNCHRONIZER};
 
 use super::{
@@ -164,8 +167,94 @@ pub(crate) fn sync_v2_packages_from_topology(
     *serial_guard = primary.serial;
 }
 
-/// `POST /v2/package-vetting/list`: the packages the participant has vetted on its synchronizer(s),
-/// optionally filtered by synchronizer id, package id, or package-name prefix.
+fn normalize_participant_uid(raw: &str) -> &str {
+    raw.strip_prefix("PAR::").unwrap_or(raw)
+}
+
+fn package_metadata_matches(id: &str, name: &str, ids: &[String], prefixes: &[String]) -> bool {
+    // [CANTON-NOTE: SEMANTICS] `PackageMetadataFilter.toPredicate` (`ledger/api/package.scala:479-495`):
+    // matches when no metadata filters are set OR `id` is in `packageIds` OR `name` matches a prefix.
+    (ids.is_empty() && prefixes.is_empty())
+        || ids.iter().any(|wanted| wanted == id)
+        || prefixes.iter().any(|p| name.starts_with(p.as_str()))
+}
+
+fn participant_matches(participant_id: &str, participant_filter: &[String]) -> bool {
+    if participant_filter.is_empty() {
+        return true;
+    }
+    let normalized = normalize_participant_uid(participant_id);
+    participant_filter.iter().any(|wanted| wanted == normalized)
+}
+
+fn sync_matches(sync_id: &str, sync_filter: &[String]) -> bool {
+    if sync_filter.is_empty() {
+        return true;
+    }
+    sync_filter
+        .iter()
+        .any(|wanted| wanted == sync_id || logical_sync_id(wanted) == logical_sync_id(sync_id))
+}
+
+fn render_protocol_vetted_group(
+    service: &ExecutionService,
+    known: &Packages,
+    entry: &ProtocolParticipantVettedState,
+    ids: &[String],
+    prefixes: &[String],
+) -> Option<Json> {
+    let by_id: BTreeMap<String, (Option<String>, Option<String>)> = entry
+        .packages
+        .iter()
+        .map(|p| {
+            (
+                p.package_id.clone(),
+                (
+                    p.valid_from_micros.map(format_vetting_timestamp),
+                    p.valid_until_micros.map(format_vetting_timestamp),
+                ),
+            )
+        })
+        .collect();
+    let packages: Vec<Json> = by_id
+        .iter()
+        .filter_map(|(id, (vf, vu))| {
+            let (name, version) = known
+                .get(id)
+                .filter(|r| !r.name.is_empty() || !r.version.is_empty())
+                .map(|r| (r.name.clone(), r.version.clone()))
+                .or_else(|| service.package_name_and_version(id))
+                .unwrap_or_default();
+            if !package_metadata_matches(id, &name, ids, prefixes) {
+                return None;
+            }
+            Some(vetted_entry_json(
+                id,
+                &name,
+                &version,
+                vf.as_deref(),
+                vu.as_deref(),
+            ))
+        })
+        .collect();
+    if packages.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "packages": packages,
+        "participantId": entry.participant_id,
+        "synchronizerId": entry.synchronizer_id,
+        "topologySerial": entry.serial
+    }))
+}
+
+/// `POST /v2/package-vetting/list`: the packages vetted across participants on connected synchronizer(s),
+/// optionally filtered by synchronizer id, participant id, package id, or package-name prefix.
+///
+/// [CANTON-NOTE: SEMANTICS] Mirrors Canton 3.7.2 `PackageOps.getVettedPackages`
+/// (`PackageOps.scala:294-389`): reads ALL participants' `VettedPackages` mappings from the
+/// synchronizer topology state and filters by `topologyStateFilter.{synchronizerIds, participantIds}`
+/// and `packageMetadataFilter.{packageIds, packageNamePrefixes}`.
 pub fn vetting_list(service: &ExecutionService, req: &HttpRequest) -> HttpResponse {
     let body: Json = serde_json::from_slice(&req.body).unwrap_or(Json::Null);
     let filter = body.get("packageMetadataFilter").unwrap_or(&Json::Null);
@@ -183,11 +272,20 @@ pub fn vetting_list(service: &ExecutionService, req: &HttpRequest) -> HttpRespon
         strings(filter, "packageIds"),
         strings(filter, "packageNamePrefixes"),
     );
-    let topo_filter = body.get("topologyFilter").unwrap_or(&Json::Null);
+    // Proto `ListVettedPackagesRequest` serializes field 2 as `topologyStateFilter`; also accept
+    // legacy `topologyFilter` for backwards compatibility with existing callers.
+    let topo_filter = body
+        .get("topologyStateFilter")
+        .or_else(|| body.get("topologyFilter"))
+        .unwrap_or(&Json::Null);
     let sync_filter = strings(topo_filter, "synchronizerIds");
+    let participant_filter: Vec<String> = strings(topo_filter, "participantIds")
+        .into_iter()
+        .map(|p| normalize_participant_uid(&p).to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
 
-    let proto_states = service.protocol_all_vetted_states();
-    if !proto_states.is_empty() {
+    if let Some(proto_states) = service.protocol_known_vetted_packages() {
         // [CANTON-NOTE: INVARIANT] Skip hydrating `loaded_dars` into `v2_state().packages` while a
         // concurrent DAR upload/removal holds `vetting_update_lock`, so uncommitted DARs can never
         // be copied into `v2_state().packages` and leak past rollback (U-64-R1-F3).
@@ -199,55 +297,16 @@ pub fn vetting_list(service: &ExecutionService, req: &HttpRequest) -> HttpRespon
             .packages
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let participant_id = service.v2_state().participant_id();
-        let mut groups = Vec::new();
-        for sync_state in proto_states {
-            if !sync_filter.is_empty()
-                && !sync_filter.iter().any(|wanted| {
-                    wanted == &sync_state.synchronizer_id
-                        || logical_sync_id(wanted) == logical_sync_id(&sync_state.synchronizer_id)
-                })
-            {
-                continue;
-            }
-            let by_id: BTreeMap<String, (Option<String>, Option<String>)> = sync_state
-                .packages
-                .iter()
-                .map(|p| {
-                    (
-                        p.package_id.clone(),
-                        (
-                            p.valid_from_micros.map(format_vetting_timestamp),
-                            p.valid_until_micros.map(format_vetting_timestamp),
-                        ),
-                    )
-                })
-                .collect();
-            let packages: Vec<Json> = by_id
-                .iter()
-                .filter(|(id, _)| {
-                    let name = known.get(*id).map_or("", |r| r.name.as_str());
-                    (ids.is_empty() || ids.contains(id))
-                        && (prefixes.is_empty()
-                            || prefixes.iter().any(|p| name.starts_with(p.as_str())))
-                })
-                .map(|(id, (vf, vu))| {
-                    let (name, version) = known
-                        .get(id)
-                        .map(|r| (r.name.as_str(), r.version.as_str()))
-                        .unwrap_or(("", ""));
-                    vetted_entry_json(id, name, version, vf.as_deref(), vu.as_deref())
-                })
-                .collect();
-            if !packages.is_empty() {
-                groups.push(json!({
-                    "packages": packages,
-                    "participantId": participant_id,
-                    "synchronizerId": sync_state.synchronizer_id,
-                    "topologySerial": sync_state.serial
-                }));
-            }
-        }
+        let groups: Vec<Json> = proto_states
+            .iter()
+            .filter(|entry| {
+                sync_matches(&entry.synchronizer_id, &sync_filter)
+                    && participant_matches(&entry.participant_id, &participant_filter)
+            })
+            .filter_map(|entry| {
+                render_protocol_vetted_group(service, &known, entry, &ids, &prefixes)
+            })
+            .collect();
         return HttpResponse::json(
             200,
             &json!({ "vettedPackages": groups, "nextPageToken": "" }),
@@ -264,21 +323,15 @@ pub fn vetting_list(service: &ExecutionService, req: &HttpRequest) -> HttpRespon
         .into_iter()
         .next()
         .map_or_else(|| SYNCHRONIZER.to_string(), |(_, id)| id);
-    if !sync_filter.is_empty()
-        && !sync_filter.iter().any(|wanted| {
-            wanted == &sync_id || logical_sync_id(wanted) == logical_sync_id(&sync_id)
-        })
+    let local_participant = service.v2_state().participant_id();
+    if !sync_matches(&sync_id, &sync_filter)
+        || !participant_matches(&local_participant, &participant_filter)
     {
         return HttpResponse::json(200, &json!({ "vettedPackages": [], "nextPageToken": "" }));
     }
     let packages: Vec<Json> = known
         .iter()
-        .filter(|(id, rec)| {
-            rec.vetted
-                && (ids.is_empty() || ids.contains(id))
-                && (prefixes.is_empty()
-                    || prefixes.iter().any(|p| rec.name.starts_with(p.as_str())))
-        })
+        .filter(|(id, rec)| rec.vetted && package_metadata_matches(id, &rec.name, &ids, &prefixes))
         .map(|(id, rec)| vetted_json(id, rec))
         .collect();
     if packages.is_empty() {
@@ -294,7 +347,7 @@ pub fn vetting_list(service: &ExecutionService, req: &HttpRequest) -> HttpRespon
         &json!({
             "vettedPackages": [{
                 "packages": packages,
-                "participantId": service.v2_state().participant_id(),
+                "participantId": local_participant,
                 "synchronizerId": sync_id,
                 "topologySerial": serial
             }],
@@ -344,7 +397,7 @@ pub(crate) fn adopt_dar_packages(
 }
 
 /// A response whose `context` is exactly the given entries (the errors below each name their own keys).
-fn error_with_context(
+pub(super) fn error_with_context(
     status: u16,
     code: &str,
     cause: String,
@@ -612,7 +665,7 @@ fn check_expected_serial(body: &Json, serial: u64) -> Result<(), HttpResponse> {
 
 /// Parses an RFC 3339 timestamp (`Z` or `±HH:MM` offset, optional fractional seconds) into UTC
 /// microseconds since Unix epoch without panicking on non-ASCII or malformed inputs.
-fn parse_vetting_timestamp_micros(raw: &str) -> Option<i64> {
+pub(super) fn parse_vetting_timestamp_micros(raw: &str) -> Option<i64> {
     if !raw.is_ascii() {
         return None;
     }
@@ -971,7 +1024,7 @@ pub fn vetting_update(service: &ExecutionService, req: &HttpRequest) -> HttpResp
     )
 }
 
-fn missing(field: &str) -> HttpResponse {
+pub(super) fn missing(field: &str) -> HttpResponse {
     canton_error(
         Kind::Ctx {
             submission: false,
@@ -1006,125 +1059,6 @@ impl WithField for HttpResponse {
     }
 }
 
-/// `POST /v2/interactive-submission/preferred-packages`: the highest vetted version of each requested package name.
-pub fn preferred_packages(service: &ExecutionService, req: &HttpRequest) -> HttpResponse {
-    let body: Json = serde_json::from_slice(&req.body).unwrap_or(Json::Null);
-    let reqs: Vec<Json> = body
-        .get("packageVettingRequirements")
-        .and_then(Json::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if reqs.is_empty() {
-        return missing("package_vetting_requirements/packageVettingRequirements");
-    }
-    for r in &reqs {
-        if r.get("parties")
-            .and_then(Json::as_array)
-            .is_none_or(|p| p.is_empty())
-        {
-            return missing("parties");
-        }
-        if r.get("packageName")
-            .and_then(Json::as_str)
-            .is_none_or(str::is_empty)
-        {
-            return missing("package_name/packageName");
-        }
-    }
-    if let Some(sync) = body
-        .get("synchronizerId")
-        .and_then(Json::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        if sync != SYNCHRONIZER {
-            let reason = format!(
-                "cannot resolve to physical synchronizer; ensure the node is connected to {sync}"
-            );
-            return error_with_context(
-                400,
-                "INVALID_PRESCRIBED_SYNCHRONIZER_ID",
-                format!("Cannot submit transaction to prescribed synchronizer `{sync}` because: {reason}"),
-                9,
-                9,
-                &[("reason", reason), ("synchronizerId", sync.to_string())],
-            );
-        }
-    }
-    let state = service.v2_state();
-    let allocated = state
-        .parties
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let unknown: Vec<String> = reqs
-        .iter()
-        .flat_map(|r| r["parties"].as_array().cloned().unwrap_or_default())
-        .filter_map(|p| p.as_str().map(String::from))
-        .filter(|p| !allocated.contains(p))
-        .collect();
-    if !unknown.is_empty() {
-        return error_with_context(
-            404,
-            "UNKNOWN_INFORMEES",
-            "The participant is not connected to any synchronizer where the given informees are known.".into(),
-            11,
-            5,
-            &[
-                ("unknownInformees", format!("Set({})", unknown.join(", "))),
-                ("definite_answer", "false".into()),
-            ],
-        );
-    }
-    let known = state.packages.lock().unwrap_or_else(|e| e.into_inner());
-    let names: Vec<String> = reqs
-        .iter()
-        .filter_map(|r| r["packageName"].as_str().map(String::from))
-        .collect();
-    let missing_names: Vec<&String> = names
-        .iter()
-        .filter(|n| !known.values().any(|r| &r.name == *n))
-        .collect();
-    if !missing_names.is_empty() {
-        return canton_error(
-            Kind::Ctx { submission: false, definite: true, field: None, retry: None },
-            404,
-            "PACKAGE_NAMES_NOT_FOUND",
-            format!(
-                "The following package names do not match upgradable packages uploaded on this participant: [{}].",
-                missing_names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ")
-            ),
-            11,
-            5,
-            json!([]),
-        );
-    }
-    let mut refs = Vec::new();
-    for name in &names {
-        let best = known
-            .iter()
-            .filter(|(_, r)| r.vetted && &r.name == name)
-            .max_by(|a, b| a.1.version.cmp(&b.1.version));
-        let Some((id, rec)) = best else {
-            return canton_error(
-                Kind::Ctx { submission: false, definite: true, field: None, retry: None },
-                400,
-                "NO_PREFERRED_PACKAGES_FOUND",
-                format!("Failed to compute package preferences. Reason: No synchronizer satisfies the vetting requirements. Discarded synchronizers: List(({SYNCHRONIZER},No package with package-name '{name}' is consistently vetted by all hosting participants of the requested parties.))"),
-                9,
-                9,
-                json!([]),
-            );
-        };
-        refs.push(
-            json!({ "packageId": id, "packageName": rec.name, "packageVersion": rec.version }),
-        );
-    }
-    HttpResponse::json(
-        200,
-        &json!({ "synchronizerId": SYNCHRONIZER, "packageReferences": refs }),
-    )
-}
-
 /// `GET` / `POST /v2/package-vetting`: lists vetted packages (`GET`) or updates vetting (`POST`).
 pub fn vetting_root(service: &ExecutionService, req: &HttpRequest) -> HttpResponse {
     if req.method == "POST" {
@@ -1152,124 +1086,6 @@ pub fn vetting_root(service: &ExecutionService, req: &HttpRequest) -> HttpRespon
         vetting_list(service, &cloned)
     } else {
         vetting_list(service, req)
-    }
-}
-
-/// `GET` / `POST /v2/interactive-submission/preferred-package-version`.
-pub fn preferred_package_version(service: &ExecutionService, req: &HttpRequest) -> HttpResponse {
-    let body: Json = if req.body.is_empty() {
-        Json::Null
-    } else {
-        serde_json::from_slice(&req.body).unwrap_or(Json::Null)
-    };
-    let package_name = req
-        .query_params
-        .get("package-name")
-        .or_else(|| req.query_params.get("packageName"))
-        .cloned()
-        .or_else(|| {
-            body.get("packageName")
-                .and_then(Json::as_str)
-                .map(String::from)
-        })
-        .unwrap_or_default();
-    if package_name.is_empty() {
-        return missing("package-name");
-    }
-    let sync_param = req
-        .query_params
-        .get("synchronizer-id")
-        .or_else(|| req.query_params.get("synchronizerId"))
-        .cloned()
-        .or_else(|| {
-            body.get("synchronizerId")
-                .and_then(Json::as_str)
-                .map(String::from)
-        })
-        .filter(|s| !s.is_empty());
-    let state = service.v2_state();
-    let active_sync = state.synchronizer_id();
-    if let Some(ref sync) = sync_param {
-        if sync != &active_sync && sync != SYNCHRONIZER {
-            let reason = format!(
-                "cannot resolve to physical synchronizer; ensure the node is connected to {sync}"
-            );
-            return error_with_context(
-                400,
-                "INVALID_PRESCRIBED_SYNCHRONIZER_ID",
-                format!(
-                    "Cannot submit transaction to prescribed synchronizer `{sync}` because: {reason}"
-                ),
-                9,
-                9,
-                &[("reason", reason), ("synchronizerId", sync.clone())],
-            );
-        }
-    }
-    let parties: Vec<String> = req
-        .query_params
-        .get("parties")
-        .map(|raw| {
-            raw.split(['\x1f', ','])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_else(|| {
-            body.get("parties")
-                .and_then(Json::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default()
-        });
-    if !parties.is_empty() {
-        let allocated = state
-            .parties
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let unknown: Vec<String> = parties
-            .into_iter()
-            .filter(|p| !allocated.contains(p))
-            .collect();
-        if !unknown.is_empty() {
-            return error_with_context(
-                404,
-                "UNKNOWN_INFORMEES",
-                "The participant is not connected to any synchronizer where the given informees are known.".into(),
-                11,
-                5,
-                &[
-                    ("unknownInformees", format!("Set({})", unknown.join(", "))),
-                    ("definite_answer", "false".into()),
-                ],
-            );
-        }
-    }
-    let known = state.packages.lock().unwrap_or_else(|e| e.into_inner());
-    let best = known
-        .iter()
-        .filter(|(_, r)| r.vetted && r.name == package_name)
-        .max_by(|a, b| a.1.version.cmp(&b.1.version));
-    match best {
-        Some((id, rec)) => HttpResponse::json(
-            200,
-            &json!({
-                "packagePreference": {
-                    "packageReference": {
-                        "packageId": id,
-                        "packageName": rec.name,
-                        "packageVersion": rec.version
-                    },
-                    "synchronizerId": sync_param.unwrap_or(active_sync)
-                }
-            }),
-        ),
-        None => HttpResponse::json(200, &json!({})),
     }
 }
 

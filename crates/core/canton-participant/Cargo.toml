@@ -1,6 +1,6 @@
 [package]
 name = "canton-participant"
-version = "0.9.2"
+version = "0.9.4"
 edition = "2021"
 description = "Native Canton participant node, topology manager, and ACS commitment engine"
 license = "Apache-2.0"
@@ -11,7 +11,7 @@ postgres = ["dep:postgres", "dep:tokio-postgres-rustls", "dep:rustls"]
 pg-tests = ["postgres"]
 # a real gRPC client of the official sequencer (G5): scripts/verify-sequencer-connect.sh
 sequencer-grpc = ["dep:canton-proto", "dep:tonic", "dep:tokio", "dep:prost", "dep:prost-types", "dep:p256", "dep:zstd", "dep:aes-gcm", "dep:aes", "dep:cbc", "dep:hmac"]
-# also gates the tests that read the node values a harness script prints (CANTON_RS_*): they must not run in a plain `cargo test --workspace`, where canton-rs turns sequencer-grpc on
+# also gates the tests that read the node values a harness script prints (OLTENRS_*): they must not run in a plain `cargo test --workspace`, where oltenrs turns sequencer-grpc on
 sequencer-tests = ["sequencer-grpc"]
 
 [dependencies]

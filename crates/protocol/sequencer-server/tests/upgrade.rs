@@ -105,7 +105,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 #[test]
 fn the_successor_is_the_same_synchronizer_one_serial_on_with_the_members_and_topology_and_no_events(
 ) {
-    let base = std::env::temp_dir().join(format!("canton-rs-upgrade-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("oltenrs-upgrade-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let (old_dir, new_dir) = (base.join("predecessor"), base.join("successor"));
     let control = base.join("control");

@@ -133,57 +133,6 @@ fn keys_of(names: &[String]) -> KeyLookup {
     })
 }
 
-/// A commit certificate of `block` from what a node has: a strong quorum of commits of one view and hash, and the proposal of that hash (sent on its
-/// own or carried by a `NewView`).
-fn certificate_in(
-    log: &[bft::SignedMessage],
-    block: i64,
-    strong: usize,
-) -> Option<bft::CommitCertificate> {
-    use bft::consensus_message::Message;
-    let mut proposals: BTreeMap<Vec<u8>, bft::SignedMessage> = BTreeMap::new();
-    let mut commits: BTreeMap<(i64, Vec<u8>), BTreeMap<String, bft::SignedMessage>> =
-        BTreeMap::new();
-    let mut propose = |m: &bft::SignedMessage| {
-        let of_block = decode_consensus(m)
-            .and_then(|c| c.block_metadata)
-            .is_some_and(|meta| meta.block_number == block);
-        if let (true, Ok(hash)) = (of_block, block_hash_of_evidence(&m.message)) {
-            proposals.entry(hash).or_insert_with(|| m.clone());
-        }
-    };
-    for m in log {
-        let Some(c) = decode_consensus(m) else {
-            continue;
-        };
-        let of_block = c
-            .block_metadata
-            .is_some_and(|meta| meta.block_number == block);
-        match c.message {
-            Some(Message::PrePrepare(_)) => propose(m),
-            Some(Message::NewView(nv)) => nv.pre_prepares.iter().for_each(&mut propose),
-            Some(Message::Commit(body)) if of_block => {
-                commits
-                    .entry((c.view_number, body.block_hash))
-                    .or_default()
-                    .entry(c.from)
-                    .or_insert_with(|| m.clone());
-            }
-            _ => {}
-        }
-    }
-    commits
-        .into_iter()
-        .rev()
-        .find_map(|((_, hash), by_sender)| {
-            let pre_prepare = proposals.get(&hash)?.clone();
-            (by_sender.len() >= strong).then(|| bft::CommitCertificate {
-                pre_prepare: Some(pre_prepare),
-                commits: by_sender.into_values().take(strong).collect(),
-            })
-        })
-}
-
 fn epoch_of(signed: &bft::SignedMessage) -> Option<i64> {
     decode_consensus(signed)?
         .block_metadata
@@ -511,50 +460,43 @@ impl Sim {
         }
     }
 
-    /// Every node re-sends to each live peer what it has of the peer's epoch for the blocks the peer has not ordered (`RetransmissionsManager`):
-    /// the commit certificate of a block it has ordered itself, otherwise the messages it has of the block's segment.
+    /// Every node answers each live peer's status (`EpochStatus`) the way a running node does (`RetransmissionsManager`), with the real code: a sender
+    /// in the peer's epoch with [`ConsensusNode::retransmission_for`] (the messages and certificates the status lacks), a sender already past it
+    /// with [`crate::node::past_certificates_missing_from`] over the certificates of the blocks it ordered in that epoch (its epoch store).
     fn retransmit(&mut self) {
-        let strong = strong_quorum_size(self.len());
+        use prost::Message as _;
         let mut resend = Vec::new();
         for to in 0..self.len() {
             let Some(receiver) = self.nodes[to].as_ref() else {
                 continue;
             };
-            let epoch = receiver.epoch().clone();
-            let missing: BTreeSet<i64> = (epoch.info.start_block_number
-                ..=epoch.info.last_block_number())
-                .filter(|b| !receiver.is_ordered(*b))
-                .collect();
+            let status = receiver.epoch_status();
+            let info = receiver.epoch().info;
             for from in (0..self.len()).filter(|from| *from != to) {
                 let Some(sender) = self.nodes[from].as_ref() else {
                     continue;
                 };
-                let log = self.logs[from]
-                    .get(&epoch.info.number)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                let ahead = sender.epoch_number() > epoch.info.number;
-                let mut uncertified = missing.clone();
-                for &block in &missing {
-                    if !(ahead || sender.is_ordered(block)) {
-                        continue;
+                if sender.epoch_number() == status.epoch_number {
+                    let answer = sender.retransmission_for(&status);
+                    for m in answer.messages {
+                        resend.push((from, to, Wire::Consensus(m)));
                     }
-                    if let Some(cert) = certificate_in(log, block, strong) {
-                        uncertified.remove(&block);
+                    for cert in answer.certificates {
                         resend.push((from, to, Wire::Certificate(cert)));
                     }
-                }
-                for m in log {
-                    let Some(meta) = decode_consensus(m).and_then(|c| c.block_metadata) else {
-                        continue;
-                    };
-                    let wanted = epoch
-                        .segments
-                        .iter()
-                        .find(|s| s.slots.contains(&meta.block_number))
-                        .is_some_and(|s| s.slots.iter().any(|b| uncertified.contains(b)));
-                    if wanted {
-                        resend.push((from, to, Wire::Consensus(m.clone())));
+                } else if sender.epoch_number() > status.epoch_number {
+                    let certs: Option<Vec<bft::CommitCertificate>> = (info.start_block_number
+                        ..=info.last_block_number())
+                        .map(|b| {
+                            self.certified[from]
+                                .get(&b)
+                                .and_then(|raw| bft::CommitCertificate::decode(raw.as_slice()).ok())
+                        })
+                        .collect();
+                    if let Some(certs) = certs {
+                        for cert in crate::node::past_certificates_missing_from(&status, &certs) {
+                            resend.push((from, to, Wire::Certificate(cert)));
+                        }
                     }
                 }
             }

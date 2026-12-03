@@ -1,7 +1,7 @@
-//! S-STORE-020 (AT-D10) on PostgreSQL: the Splice journal in `canton_rs_state`, a crash between commit and answer, the client's and the
+//! S-STORE-020 (AT-D10) on PostgreSQL: the Splice journal in `oltenrs_state`, a crash between commit and answer, the client's and the
 //! worker's retries applied once, and a second worker on the same state name refused by the session advisory lock.
 //!
-//! Needs `CANTON_RS_PG_URL` (a missing variable panics, it never skips); compiled only with the `pg-tests` feature
+//! Needs `OLTENRS_PG_URL` (a missing variable panics, it never skips); compiled only with the `pg-tests` feature
 //! (`scripts/verify-pg-store.sh`).
 #![cfg(feature = "pg-tests")]
 
@@ -13,7 +13,7 @@ use canton_participant::SpliceBootstrapConfig;
 use serde_json::{json, Value as Json};
 
 fn url() -> String {
-    std::env::var("CANTON_RS_PG_URL").expect("CANTON_RS_PG_URL must point at a PostgreSQL server")
+    std::env::var("OLTENRS_PG_URL").expect("OLTENRS_PG_URL must point at a PostgreSQL server")
 }
 
 fn splice_dar_dir() -> PathBuf {

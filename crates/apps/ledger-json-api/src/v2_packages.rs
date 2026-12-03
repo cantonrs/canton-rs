@@ -19,6 +19,7 @@ use crate::v2_commands::{canton_error, Kind};
 mod admin_dars;
 mod admin_inspect;
 mod dars_journal;
+mod preferred;
 mod vetting;
 
 pub use admin_dars::{
@@ -29,9 +30,8 @@ pub use admin_inspect::{
     admin_remove_package, admin_unvet_dar, admin_validate_dar, AdminDarContents,
     AdminPackageContents, AdminPackageSummary,
 };
-pub use vetting::{
-    preferred_package_version, preferred_packages, vetting_list, vetting_root, vetting_update,
-};
+pub use preferred::{preferred_package_version, preferred_packages};
+pub use vetting::{vetting_list, vetting_root, vetting_update};
 
 use admin_inspect::find_dalf_archive_bytes;
 
@@ -798,7 +798,7 @@ pub struct UploadDarItem<'a> {
     pub expected_main_package_id: Option<&'a str>,
 }
 
-fn logical_sync_id(s: &str) -> String {
+pub(crate) fn logical_sync_id(s: &str) -> String {
     match s.split_once("::") {
         Some((name, rest)) => match rest.split_once("::") {
             Some((fp, _)) => format!("{name}::{fp}"),

@@ -1,4 +1,4 @@
-//! S-LOCAL-006: both stores keep lines the same way. The directory store always runs; the database store runs when `CANTON_RS_STATE_PG_URL`
+//! S-LOCAL-006: both stores keep lines the same way. The directory store always runs; the database store runs when `OLTENRS_STATE_PG_URL`
 //! names a database (scripts/verify-state-pg.sh starts one).
 #![allow(clippy::unwrap_used, reason = "integration test helper")]
 use canton_participant::state_store::{FileStore, StateStore};
@@ -67,8 +67,8 @@ fn the_directory_store_recovers_partial_tail_via_atomic_write_before_append() {
 #[test]
 fn the_database_store_keeps_lines_and_lets_one_node_of_a_name_run() {
     use canton_participant::state_store::PgStore;
-    let Ok(url) = std::env::var("CANTON_RS_STATE_PG_URL") else {
-        eprintln!("not run: CANTON_RS_STATE_PG_URL names no database");
+    let Ok(url) = std::env::var("OLTENRS_STATE_PG_URL") else {
+        eprintln!("not run: OLTENRS_STATE_PG_URL names no database");
         return;
     };
     let name = format!("test-{}", std::process::id());
@@ -107,8 +107,8 @@ fn cut_sessions(url: &str, application: &str) {
 #[test]
 fn a_database_store_whose_connection_was_cut_connects_again() {
     use canton_participant::state_store::PgStore;
-    let Ok(url) = std::env::var("CANTON_RS_STATE_PG_URL") else {
-        eprintln!("not run: CANTON_RS_STATE_PG_URL names no database");
+    let Ok(url) = std::env::var("OLTENRS_STATE_PG_URL") else {
+        eprintln!("not run: OLTENRS_STATE_PG_URL names no database");
         return;
     };
     let application = format!("cut-{}", std::process::id());
@@ -132,8 +132,8 @@ fn a_database_store_whose_connection_was_cut_connects_again() {
 #[test]
 fn a_database_store_that_lost_its_name_to_another_process_stops_writing() {
     use canton_participant::state_store::PgStore;
-    let Ok(url) = std::env::var("CANTON_RS_STATE_PG_URL") else {
-        eprintln!("not run: CANTON_RS_STATE_PG_URL names no database");
+    let Ok(url) = std::env::var("OLTENRS_STATE_PG_URL") else {
+        eprintln!("not run: OLTENRS_STATE_PG_URL names no database");
         return;
     };
     let application = format!("lost-{}", std::process::id());

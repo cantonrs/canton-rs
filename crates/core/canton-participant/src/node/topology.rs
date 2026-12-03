@@ -959,6 +959,7 @@ mod tests {
             board: std::sync::Arc::new(Board::default()),
             most_in_flight: 0,
             remote: Vec::new(),
+            topology_remote: Vec::new(),
             late: Vec::new(),
             clock: TimeKeeper::new(Instant::now(), 0),
         };

@@ -496,7 +496,7 @@ pub fn check_and_migrate_as(
         Ok(note) => {
             if let Some(note) = note {
                 // [CANTON-NOTE: WHY] Routed through the crate's diagnostic sink (`S-QUAL-003`); it prints to stderr as before unless
-                // `CANTON_RS_LOG` turns diagnostics off.
+                // `OLTENRS_LOG` turns diagnostics off.
                 crate::diag::diag_eprintln!(
                     "{} {note}",
                     if standard_config { "WARN" } else { "INFO" }

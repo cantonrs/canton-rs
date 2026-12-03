@@ -302,6 +302,10 @@ impl Tracker {
                 p.party,
                 if removed { " (removed)" } else { "" }
             )),
+            Mapping::SequencingDynamicParametersState(_) => Outcome::InForce(format!(
+                "dynamic sequencing parameters: serial {serial} is in force{}",
+                if removed { " (removed)" } else { "" }
+            )),
             _ => Outcome::Unfollowed("a transaction this participant does not follow".into()),
         }
     }

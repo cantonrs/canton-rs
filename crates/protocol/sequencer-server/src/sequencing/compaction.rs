@@ -249,15 +249,32 @@ impl Sequencer {
                 last_event.insert(member, i);
             }
         }
+        // of the `M` lines (pre-onboarding previous_timestamp fallback), keep only the latest for members without any `E` line
+        let mut last_prev_ts: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, line) in lines.iter().enumerate() {
+            if let Some((member, _)) = super::snapshot_state::decode_member_prev_ts_line(line) {
+                last_prev_ts.insert(member, i);
+            }
+        }
+        // of the `O` lines only the last tells where the ordered blocks are, and every event after it tells how far the block after it got
+        let last_taken = lines.iter().rposition(|l| l.starts_with("O "));
         let mut out = Vec::new();
         for (i, line) in lines.iter().enumerate() {
             let keep = match line.as_bytes().first() {
+                Some(b'O') => Some(i) == last_taken,
+                Some(b'E') if last_taken.is_some_and(|last| i > last) => true,
                 Some(kind @ (b'T' | b'P')) => crate::traffic::line_member(line)
                     .is_none_or(|member| last_traffic.get(&(*kind, member)) == Some(&i)),
                 Some(b'E') => crate::persistence::decode_event(line).is_none_or(|(member, e)| {
                     acks.get(&member).is_none_or(|until| e.timestamp > *until)
                         || last_event.get(member.as_str()) == Some(&i)
                 }),
+                Some(b'M') => super::snapshot_state::decode_member_prev_ts_line(line).is_none_or(
+                    |(member, _)| {
+                        !last_event.contains_key(member.as_str())
+                            && last_prev_ts.get(&member) == Some(&i)
+                    },
+                ),
                 Some(b'H') => crate::persistence::decode_mediator_input(line)
                     .is_none_or(|(at, _, _)| earliest.is_some_and(|e| at >= e)),
                 Some(b'X') => line[2..]

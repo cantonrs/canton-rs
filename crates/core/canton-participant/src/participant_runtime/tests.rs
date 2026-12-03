@@ -43,8 +43,7 @@ pub(super) fn event(at: i64) -> Delivered {
 }
 
 fn temp_dir(label: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("canton-rs-runtime-{label}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("oltenrs-runtime-{label}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }

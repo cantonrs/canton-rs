@@ -623,7 +623,7 @@ mod tests {
     #[test]
     fn file_log_snapshot_and_compaction_rebuild_identical_ledger() {
         let dir = std::env::temp_dir().join(format!(
-            "canton-rs-file-snap-{}-{}",
+            "oltenrs-file-snap-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

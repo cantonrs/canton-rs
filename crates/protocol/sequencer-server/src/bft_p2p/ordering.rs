@@ -2,8 +2,6 @@
 
 use std::sync::Arc;
 
-use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::BftOrderingMessage;
-
 use super::state_transfer::CatchUp;
 use super::{lock_critical, lock_or_recover, pbft_discriminator, Consensus, SignedMessage};
 use crate::onboarding::Registry;
@@ -13,12 +11,26 @@ impl Consensus {
     /// nothing, and the peer then sends it what it has of the epoch (the proposals, prepares and commits), the proposal among them, from which the node learns
     /// where the epoch started. A status of the same epoch is answered once a second at most.
     pub fn on_status(&self, signed: &SignedMessage) {
+        self.on_status_inner(signed, true);
+    }
+
+    pub(super) fn on_status_pre_rate_limited(&self, signed: &SignedMessage) {
+        self.on_status_inner(signed, false);
+    }
+
+    fn on_status_inner(&self, signed: &SignedMessage, enforce_rate_limit: bool) {
         use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::{
             block_status, segment_status, BlockInProgress, BlockStatus, EpochStatus, SegmentInProgress, SegmentStatus,
         };
         // a running node answers with the certificates the peer lacks (U-71); one that has not started asks for the same in turn
         if self.is_started() {
-            if let Err(err) = self.answer_retransmission(signed) {
+            let res = if enforce_rate_limit {
+                self.answer_retransmission(signed)
+            } else {
+                self.answer_retransmission_pre_rate_limited(signed)
+            };
+            if let Err(err) = res {
+                self.health.trip(&err);
                 crate::diag::diag_eprintln!(
                     "RETRANSMISSION halted on poisoned state answering {}: {err}",
                     signed.from
@@ -77,57 +89,18 @@ impl Consensus {
             epoch_number: theirs.epoch_number,
             segments,
         };
-        self.send_status(status);
-    }
-
-    /// Signs a status and sends it to every peer as a retransmission request.
-    fn send_status(
-        &self,
-        status: canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::EpochStatus,
-    ) {
-        use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::{
-            bft_ordering_message_body::Message, retransmission_message, BftOrderingMessageBody, RetransmissionMessage,
-        };
-        use prost::Message as _;
-        let theirs_epoch = status.epoch_number;
-        let evidence = canton_bft_orderer::wire::wrap_versioned(30, &status.encode_to_vec());
-        let Ok(signature) = canton_bft_orderer::wire::sign_message(
-            canton_bft_orderer::wire::AuthenticatedMessageType::BftSignedRetransmissionMessage,
-            &self.member,
-            &evidence,
-            &ed25519_dalek::SigningKey::from_bytes(&self.signing_seed),
-            &self.fingerprint,
-        ) else {
-            return;
-        };
-        let request = SignedMessage {
-            message: evidence,
-            from: self.member.clone(),
-            signature: Some(signature),
-        };
-        let senders = lock_or_recover(&self.senders, "senders").clone();
-        crate::diag::diag_eprintln!(
-            "CONSENSUS asks the peers for what they have of epoch {}",
-            theirs_epoch
-        );
-        for sender in senders {
-            let _ = sender.try_send(BftOrderingMessage {
-                trace_context: String::new(),
-                body: Some(BftOrderingMessageBody {
-                    message: Some(Message::RetransmissionMessage(RetransmissionMessage {
-                        message: Some(retransmission_message::Message::RetransmissionRequest(
-                            request.clone(),
-                        )),
-                    })),
-                }),
-                sent_by: self.member.clone(),
-                sent_at: None,
-            });
+        let mut sorted_nodes = lock_or_recover(&self.nodes, "nodes").clone();
+        if !sorted_nodes.contains(&self.member) {
+            sorted_nodes.push(self.member.clone());
         }
+        sorted_nodes.sort();
+        sorted_nodes.dedup();
+        self.send_status_to_peer(status, &sorted_nodes, Some(&signed.from));
+        self.metrics.record_retransmission_request_out(1);
     }
 
     /// Where the consensus finds a node's key by its fingerprint: the sequencers' keys in the topology, and this node's own.
-    fn key_lookup(&self) -> canton_bft_orderer::node::KeyLookup {
+    pub(super) fn key_lookup(&self) -> canton_bft_orderer::node::KeyLookup {
         let registry = std::sync::Arc::clone(&self.registry);
         // [CANTON-NOTE: OWN KEY] The registry was read from the topology before this node was onboarded: its own key is not in it, but the acks this node
         // signed are in the proposals it votes on (the batches it stored), so it knows its own key and fingerprint.
@@ -147,7 +120,7 @@ impl Consensus {
         })
     }
 
-    fn build_node(
+    pub(super) fn build_node(
         &self,
         nodes: &[String],
         info: canton_bft_orderer::topology::EpochInfo,
@@ -156,7 +129,8 @@ impl Consensus {
         last_bft_time: Option<i64>,
         ms: u64,
     ) -> canton_bft_orderer::node::ConsensusNode {
-        let mut node = canton_bft_orderer::node::ConsensusNode::with_policy(
+        let config = self.config();
+        let mut node = canton_bft_orderer::node::ConsensusNode::with_config(
             &self.member,
             nodes,
             info,
@@ -167,21 +141,32 @@ impl Consensus {
             self.key_lookup(),
             ms,
             policy,
+            config,
         );
         node.restore_epoch_boundary(last_commits, last_bft_time);
         if let Some(millis) = self.view_change_timeout_ms {
             node.set_view_change_timeout(millis, ms);
         }
-        // [CANTON-NOTE: LIMITATION] The official node reads the topology of the next epoch at the end of the current one (`OrderingTopologyProvider`
-        // at the epoch's last BFT time); this node reads the sequencers the synchronizer has now (`refresh_topology`), which differs only while a
-        // change is pending at the boundary.
+        // with this node's sequencer topology the next epoch waits for the output and runs on the topology at the epoch's end (`epoch_topology`)
+        if self.defers_epoch_start() {
+            node.defer_epoch_start();
+        }
+        node.set_sequencing_parameters(self.sequencing_parameters());
+        // [CANTON-NOTE: LIMITATION] Without a sequencer topology (a node that only observes peers) the next epoch runs on the sequencers the
+        // synchronizer has now (`refresh_topology`), which differs from the official snapshot at the epoch's end only while a change is pending.
         let current = Arc::clone(&self.nodes);
         let epoch_length = self.epoch_length;
+        let params = self.sequencing_parameters();
         node.set_topology_source(Box::new(move |_epoch| {
             let nodes = lock_or_recover(&current, "nodes").clone();
-            let length = epoch_length.unwrap_or(10 * nodes.len() as i64);
-            Some(canton_bft_orderer::node::EpochTopology { nodes, length })
+            let length = epoch_length.unwrap_or_else(|| params.epoch_length(nodes.len().max(1)));
+            Some(canton_bft_orderer::node::EpochTopology {
+                nodes,
+                length,
+                params: None,
+            })
         }));
+        self.drain_pending_startup_proofs(&mut node);
         node
     }
 
@@ -192,12 +177,19 @@ impl Consensus {
         if members.is_empty() {
             return;
         }
+        let mut keys_changed = false;
         for member in &members {
             if let Some(registered) = sequencers.get(member) {
+                if self.registry.get(member).as_ref() != Some(&registered) {
+                    keys_changed = true;
+                }
                 self.registry.insert(registered);
             }
         }
-        self.set_nodes(members);
+        let nodes_changed = self.set_nodes_inner(members);
+        if nodes_changed || keys_changed {
+            self.revalidate_if_active("refresh_topology");
+        }
     }
 
     /// Returns the BFT timestamp of the last block previously emitted before restart.
@@ -209,23 +201,47 @@ impl Consensus {
 
     /// Starts consensus immediately at genesis (epoch 0) or resumes directly from recovered `ord_*` / state-file epoch state without waiting for an external peer.
     pub fn start_genesis_or_resume(&self) -> Result<(), String> {
+        if self.quorum_gating_enabled()
+            && self.is_genesis_startup()?
+            && !self.is_consensus_quorum_ready()
+        {
+            self.mark_deferred_genesis_start();
+            let nodes_len = lock_or_recover(&self.nodes, "nodes").len().max(1);
+            let strong = canton_bft_orderer::topology::strong_quorum_size(nodes_len);
+            let auth = self.authenticated_peers_in_topology_including_self();
+            crate::diag::diag_eprintln!(
+                "BFT_P2P consensus genesis gated: authenticated={auth} < strong_quorum={strong} (nodes={nodes_len}); deferring epoch 0 start"
+            );
+            return Ok(());
+        }
         let (ms, micros) = self.now();
-        let (events, out) = {
+        let (events, out, regressed) = {
             let mut guard = lock_critical(&self.node, "node")?;
             if guard.is_some() {
                 return Ok(());
             }
-            let mut nodes = lock_or_recover(&self.nodes, "nodes").clone();
-            if !nodes.contains(&self.member) {
-                nodes.push(self.member.clone());
-            }
-            nodes.sort();
-            nodes.dedup();
-            let default_len = self
-                .epoch_length
-                .unwrap_or_else(|| 10 * nodes.len().max(1) as i64);
             let saved_epoch = lock_critical(&self.persisted_epoch, "persisted_epoch")?.clone();
             let saved_policy = lock_critical(&self.persisted_policy, "persisted_policy")?.clone();
+            let target_epoch_num = saved_epoch
+                .as_ref()
+                .map(|ep| ep.epoch_number)
+                .or_else(|| saved_policy.as_ref().map(|p| p.epoch_number))
+                .unwrap_or(0);
+            let mut nodes = saved_policy
+                .as_ref()
+                .filter(|p| p.epoch_number == target_epoch_num && !p.nodes.is_empty())
+                .map(|p| p.nodes.clone())
+                .unwrap_or_else(|| {
+                    let mut n = lock_or_recover(&self.nodes, "nodes").clone();
+                    if !n.contains(&self.member) {
+                        n.push(self.member.clone());
+                    }
+                    n
+                });
+            nodes.sort();
+            nodes.dedup();
+            *lock_or_recover(&self.nodes, "nodes") = nodes.clone();
+            let default_len = self.epoch_length_for(nodes.len());
             let info = if let Some(ep) = saved_epoch {
                 canton_bft_orderer::topology::EpochInfo {
                     number: ep.epoch_number,
@@ -245,8 +261,14 @@ impl Consensus {
                     length: default_len,
                 }
             };
-            let mut signed_before = std::mem::take(&mut *lock_critical(&self.replay, "replay")?);
-            let prev_commits: Vec<SignedMessage> = if info.number > 0 {
+            if info.number == 0 {
+                self.record_pending_epoch_topology_ts(
+                    0,
+                    crate::synchronizer_state::BEGINNING_OF_TIME_MICROS.saturating_add(1),
+                );
+            }
+            let signed_before = std::mem::take(&mut *lock_critical(&self.replay, "replay")?);
+            let mut prev_commits: Vec<SignedMessage> = if info.number > 0 {
                 let prev_epoch = info.number - 1;
                 let prev_last_block = info.start_block_number - 1;
                 let strong = canton_bft_orderer::topology::strong_quorum_size(nodes.len());
@@ -267,6 +289,16 @@ impl Consensus {
             } else {
                 Vec::new()
             };
+            if info.number > 0 && prev_commits.is_empty() {
+                if let Ok(super::epoch_store::EpochLookup::Found(certs)) =
+                    self.lookup_epoch(info.number - 1)
+                {
+                    prev_commits = super::onboarding_snapshot::max_commit_quorum_from_certs(
+                        &certs,
+                        info.start_block_number - 1,
+                    );
+                }
+            }
             let last_bft_time = if info.number > 0 {
                 self.lock_output()?.epoch_boundary_bft_time
             } else {
@@ -280,22 +312,14 @@ impl Consensus {
                 last_bft_time,
                 ms,
             );
-            // Replay Prepare(1)/Commit(2) before PrePrepare(0) so already-sent own votes are never re-signed.
-            let replay_order = |m: &SignedMessage| match pbft_discriminator(m) {
-                Some((e, b, v, 1)) => (e, b, v, 0i16),
-                Some((e, b, v, 2)) => (e, b, v, 1i16),
-                Some((e, b, v, 0)) => (e, b, v, 2i16),
-                Some((e, b, v, d)) => (e, b, v, d + 10),
-                None => (0, 0, 0, i16::MAX),
-            };
-            signed_before.sort_by_key(replay_order);
-            let mut replay_count = 0usize;
-            for mine in signed_before {
-                if pbft_discriminator(&mine).is_some_and(|(e, _, _, _)| e >= info.number) {
-                    let _ = node.on_message(mine, ms, micros);
-                    replay_count += 1;
-                }
-            }
+            let signed_before = std::mem::take(&mut *lock_critical(&self.replay, "replay")?);
+            let replay_count = Self::replay_saved_messages(
+                &mut node,
+                signed_before,
+                Some(info.number),
+                ms,
+                micros,
+            );
             if replay_count > 0 {
                 crate::diag::diag_eprintln!(
                     "CONSENSUS resumed epoch {} at block {} with {} saved message(s)",
@@ -319,11 +343,41 @@ impl Consensus {
                 out.extend(node.on_message(old, ms, micros));
             }
             let events = node.take_events();
+            let regressed = node.take_regressed_proofs();
             *guard = Some(node);
-            (events, out)
+            (events, out, regressed)
         };
-        self.after_events(events)?;
+        self.after_events_with_regressed(events, regressed)?;
         self.broadcast(out)
+    }
+
+    /// Replays persisted PBFT messages (`Prepare`/`Commit` before `PrePrepare`) without minting
+    /// new mid-replay proposals (`ConsensusNode::replay_message`). Returns the count replayed.
+    fn replay_saved_messages(
+        node: &mut canton_bft_orderer::node::ConsensusNode,
+        mut saved: Vec<SignedMessage>,
+        min_epoch: Option<i64>,
+        ms: u64,
+        micros: i64,
+    ) -> usize {
+        let replay_order = |m: &SignedMessage| match pbft_discriminator(m) {
+            Some((e, b, v, 1)) => (e, b, v, 0i16),
+            Some((e, b, v, 2)) => (e, b, v, 1i16),
+            Some((e, b, v, 0)) => (e, b, v, 2i16),
+            Some((e, b, v, d)) => (e, b, v, d + 10),
+            None => (0, 0, 0, i16::MAX),
+        };
+        saved.sort_by_key(replay_order);
+        let mut count = 0usize;
+        for mine in saved {
+            if min_epoch.is_none_or(|min_e| {
+                pbft_discriminator(&mine).is_some_and(|(e, _, _, _)| e >= min_e)
+            }) {
+                node.replay_message(mine, ms, micros);
+                count += 1;
+            }
+        }
+        count
     }
 
     /// The epoch a `PrePrepare` is in and where it started, from the commits its leader carries: those of the last block of the epoch before.
@@ -357,29 +411,43 @@ impl Consensus {
         if std::env::var_os("BFT_P2P_TRACE").is_some() {
             crate::diag::diag_eprintln!("CONSENSUS received a message of {}", signed.from);
         }
+        self.metrics.record_consensus_vote_received();
         self.record_pbft_messages(std::slice::from_ref(&signed), true, true)?;
         let (ms, micros) = self.now();
-        let (out, events) = {
+        let (out, events, regressed) = {
             let mut guard = lock_critical(&self.node, "node")?;
             if guard.is_none() {
                 // a state transfer in progress: everything waits for it
-                if self.lock_catchup()?.is_some() {
-                    let mut pending = lock_critical(&self.pending, "pending")?;
-                    if pending.len() < 4096 {
-                        pending.push(signed);
+                {
+                    let mut catchup = self.lock_catchup()?;
+                    if let Some(c) = catchup.as_mut() {
+                        if let Some((peer_epoch, _)) = Self::epoch_of(&signed) {
+                            c.maybe_raise_onboarding_target(peer_epoch);
+                        }
+                        drop(catchup);
+                        let node_count = lock_or_recover(&self.nodes, "nodes").len();
+                        let mut pending = lock_critical(&self.pending, "pending")?;
+                        super::state_transfer::enqueue_pending_bounded(
+                            &mut pending,
+                            signed,
+                            node_count,
+                        );
+                        return Ok(());
                     }
-                    return Ok(());
                 }
                 let Some((epoch, start)) = Self::epoch_of(&signed) else {
                     // [CANTON-NOTE: RETRANSMISSION] only the first block of a segment names the last block of the epoch before: keep the others for later
+                    let node_count = lock_or_recover(&self.nodes, "nodes").len();
                     let mut pending = lock_critical(&self.pending, "pending")?;
-                    if pending.len() < 4096 {
-                        pending.push(signed);
-                    }
+                    super::state_transfer::enqueue_pending_bounded(
+                        &mut pending,
+                        signed,
+                        node_count,
+                    );
                     return Ok(());
                 };
                 let nodes = lock_or_recover(&self.nodes, "nodes").clone();
-                let length = self.epoch_length.unwrap_or(10 * nodes.len() as i64);
+                let length = self.epoch_length_for(nodes.len());
                 // [CANTON-NOTE: STATE-TRANSFER] The state this node kept is for an earlier epoch than the one it joins (or this is a fresh join at epoch > 0 with no persisted policy):
                 // fetch the epochs between from peers to rebuild leader selection state (U-52).
                 let kept = lock_critical(&self.persisted_policy, "persisted_policy")?.clone();
@@ -415,9 +483,22 @@ impl Consensus {
                             .map(|(_, block, time)| (block, time))
                             .or(o.restored_last_output_block.zip(o.restored_last_bft_time))
                     };
-                    *self.lock_catchup()? =
-                        Some(CatchUp::new(base_policy, epoch, signed, output_after));
+                    let pre_onboarding = self
+                        .joined_without_initial_membership
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        && kept.is_none()
+                        && lock_critical(&self.persisted_epoch, "persisted_epoch")?.is_none()
+                        && output_after.is_none()
+                        && !self.defers_epoch_start();
+                    *self.lock_catchup()? = Some(CatchUp::new(
+                        base_policy,
+                        epoch,
+                        signed,
+                        output_after,
+                        pre_onboarding,
+                    ));
                     drop(guard);
+                    self.metrics.record_state_transfer_request_out();
                     self.request_epoch()?;
                     return Ok(());
                 }
@@ -454,9 +535,7 @@ impl Consensus {
                     "CONSENSUS puts back {} message(s) this node signed before",
                     signed_before.len()
                 );
-            }
-            for mine in signed_before {
-                n.on_message(mine, ms, micros);
+                Self::replay_saved_messages(n, signed_before, None, ms, micros);
             }
             let earlier = std::mem::take(&mut *lock_critical(&self.pending, "pending")?);
             for old in earlier {
@@ -464,106 +543,18 @@ impl Consensus {
             }
             out.extend(n.on_message(signed, ms, micros));
             self.save_policy(n.policy_state())?;
-            (out, n.take_events())
+            (out, n.take_events(), n.take_regressed_proofs())
         };
-        self.after_events(events)?;
+        self.after_events_with_regressed(events, regressed)?;
         self.broadcast(out)
     }
 
-    /// Asks the peers for the blocks of the epoch the state transfer is at (`BlockTransferRequest`, signed as a `StateTransferMessage`).
-    fn request_epoch(&self) -> Result<(), String> {
-        use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::{
-            v30::{bft_ordering_message_body::Message, BftOrderingMessageBody, BlockTransferRequest},
-            v31::{state_transfer_message, StateTransferMessage},
-        };
-        use prost::Message as _;
-        let epoch = {
-            let mut guard = self.lock_catchup()?;
-            let Some(c) = guard.as_mut() else {
-                return Ok(());
-            };
-            c.last_request = Some(std::time::Instant::now());
-            c.policy.epoch_number
-        };
-        let body = StateTransferMessage {
-            message: Some(state_transfer_message::Message::BlockRequest(
-                BlockTransferRequest { epoch },
-            )),
-        };
-        let evidence = canton_bft_orderer::wire::wrap_versioned(31, &body.encode_to_vec());
-        let Ok(signature) = canton_bft_orderer::wire::sign_message(
-            canton_bft_orderer::wire::AuthenticatedMessageType::BftSignedStateTransferMessage,
-            &self.member,
-            &evidence,
-            &ed25519_dalek::SigningKey::from_bytes(&self.signing_seed),
-            &self.fingerprint,
-        ) else {
-            return Ok(());
-        };
-        let signed = SignedMessage {
-            message: evidence,
-            from: self.member.clone(),
-            signature: Some(signature),
-        };
-        crate::diag::diag_eprintln!(
-            "CONSENSUS state transfer: asks the peers for the blocks of epoch {epoch}"
-        );
-        let senders = lock_or_recover(&self.senders, "senders").clone();
-        for sender in senders {
-            let _ = sender.try_send(BftOrderingMessage {
-                trace_context: String::new(),
-                body: Some(BftOrderingMessageBody {
-                    message: Some(Message::StateTransferMessage(signed.clone())),
-                }),
-                sent_by: self.member.clone(),
-                sent_at: None,
-            });
-        }
-        Ok(())
-    }
-
     /// The length of an epoch of `nodes` nodes when no length is configured (ten blocks per node); `None` when one is.
-    fn epoch_length_of(&self, nodes: usize) -> Option<i64> {
-        self.epoch_length.is_none().then_some(10 * nodes as i64)
-    }
-
-    fn finish_or_advance_catchup(
-        &self,
-        nodes: &[String],
-        all_blocks: &[(i64, i64)],
-        guard: &mut Option<CatchUp>,
-    ) -> (Option<CatchUp>, bool) {
-        let Some(c) = guard.as_mut() else {
-            return (None, false);
-        };
-        let done_epoch = c.policy.epoch_number;
-        // the next epoch is the one the node joins (this node's current topology), or another past one: its topology is read from its own
-        // certificates when they arrive (`on_transferred_blocks`), until then it is taken to be the one before
-        let joins_next = done_epoch + 1 >= c.target_epoch;
-        let next_nodes = if joins_next {
-            nodes.to_vec()
-        } else {
-            c.policy.nodes.clone()
-        };
-        c.policy = c.policy.after_blocks(&next_nodes, all_blocks);
-        if joins_next {
-            if let Some(length) = self.epoch_length_of(nodes.len()) {
-                c.policy.epoch_length = length;
-            }
-        }
-        c.collected.clear();
-        c.voters.clear();
-        crate::diag::diag_eprintln!(
-            "CONSENSUS state transfer: epoch {done_epoch} is complete, leaders of epoch {} are {:?}, blacklisted {:?}",
-            c.policy.epoch_number,
-            c.policy.leaders(),
-            c.policy.blacklisted_nodes()
-        );
-        if c.policy.epoch_number >= c.target_epoch {
-            (guard.take(), false)
-        } else {
-            (None, true)
-        }
+    pub(super) fn epoch_length_of(&self, nodes: usize) -> Option<i64> {
+        // [CANTON-NOTE: LIMITATION] a past epoch's segment length is taken to be the current parameters' (its own topology is not known here)
+        self.epoch_length
+            .is_none()
+            .then(|| self.sequencing_parameters().epoch_length(nodes))
     }
 
     /// Blocks of an epoch a peer transferred (`(block, view of its proposal)`, their certificates checked by the caller): when the epoch is complete, the leader
@@ -574,31 +565,34 @@ impl Consensus {
         blocks: Vec<(i64, i64)>,
         voters: &std::collections::BTreeSet<String>,
     ) -> Result<(), String> {
+        use super::state_transfer::TransferAction;
         let nodes = lock_or_recover(&self.nodes, "nodes").clone();
-        let (done, again, output) = {
+        let action = {
             let mut guard = self.lock_catchup()?;
             let Some(c) = guard.as_mut() else {
                 return Ok(());
             };
-            if epoch != c.policy.epoch_number {
+            if epoch != c.policy.epoch_number || c.settling_epoch.is_some() {
                 return Ok(());
             }
             for (block, view) in blocks {
                 c.collected.insert(block, view);
             }
-            // [CANTON-NOTE: SEMANTICS] An epoch has ten blocks for each node of **its** ordering topology (measured on the official nodes: 20 with two
-            // sequencers, 30 once a third is in). A past epoch's topology is not this node's current one (a node that joins is not in the epochs
-            // before): it is taken from the epoch's own certificates, as the nodes whose verified commits they carry. A configured epoch length
-            // stays what it is.
-            // [CANTON-NOTE: LIMITATION] A node of that topology that committed no block of the epoch is not counted, so an epoch through which a
-            // node was down is taken to be shorter than it was. The official node gets the topology of an epoch from its onboarding snapshot.
             c.voters.extend(voters.iter().cloned());
-            if let Some(length) = self
-                .epoch_length_of(c.voters.len())
-                .filter(|_| self.epoch_length.is_none() && !c.voters.is_empty())
-            {
-                c.policy.nodes = c.voters.iter().cloned().collect();
-                c.policy.epoch_length = length;
+            if !c.onboarding {
+                // [CANTON-NOTE: SEMANTICS] An epoch has ten blocks for each node of **its** ordering topology (measured on the official nodes: 20 with two
+                // sequencers, 30 once a third is in). A past epoch's topology is not this node's current one (a node that joins is not in the epochs
+                // before): it is taken from the epoch's own certificates, as the nodes whose verified commits they carry. A configured epoch length
+                // stays what it is.
+                // [CANTON-NOTE: LIMITATION] A node of that topology that committed no block of the epoch is not counted, so an epoch through which a
+                // node was down is taken to be shorter than it was. The official node gets the topology of an epoch from its onboarding snapshot.
+                if let Some(length) = self
+                    .epoch_length_of(c.voters.len())
+                    .filter(|_| self.epoch_length.is_none() && !c.voters.is_empty())
+                {
+                    c.policy.nodes = c.voters.iter().cloned().collect();
+                    c.policy.epoch_length = length;
+                }
             }
             if (c.collected.len() as i64) < c.policy.epoch_length {
                 crate::diag::diag_eprintln!(
@@ -608,124 +602,310 @@ impl Consensus {
                 );
                 return Ok(());
             }
-            let all: Vec<(i64, i64)> = c.collected.iter().map(|(b, v)| (*b, *v)).collect();
-            let output = c.take_output(epoch);
-            let (done, again) = self.finish_or_advance_catchup(&nodes, &all, &mut guard);
-            (done, again, output)
+            if c.onboarding {
+                let all_blocks: Vec<(i64, i64)> =
+                    c.collected.iter().map(|(b, v)| (*b, *v)).collect();
+                let (fallback_time, fallback_reqs) = c.onboarding_epoch_tail_info();
+                let last_block = c.start_block + c.policy.epoch_length - 1;
+                if let Some(last_raw) = c.certificates.get(&last_block) {
+                    c.last_epoch_commits =
+                        super::onboarding_snapshot::extract_commits_from_cert_bytes(last_raw);
+                }
+                let output = c.take_output(epoch);
+                c.last_epoch_bft_time = Some(output.last().map_or(fallback_time, |b| b.2));
+                let certificates = std::mem::take(&mut c.certificates);
+                let epoch_policy = c.policy.clone();
+                let epoch_topology_ts = c.topology_ts;
+                let epoch_start_block = c.start_block;
+                let epoch_length = c.policy.epoch_length;
+                c.collected.clear();
+                c.voters.clear();
+                c.empty_from.clear();
+                c.settling_epoch = Some(epoch);
+                TransferAction::Onboarding {
+                    epoch_policy,
+                    epoch_topology_ts,
+                    epoch_start_block,
+                    epoch_length,
+                    all_blocks,
+                    output,
+                    certificates,
+                    fallback_time,
+                    fallback_reqs,
+                }
+            } else {
+                let all: Vec<(i64, i64)> = c.collected.iter().map(|(b, v)| (*b, *v)).collect();
+                let output = c.take_output(epoch);
+                let certificates = std::mem::take(&mut c.certificates);
+                let (done, again) = self.finish_or_advance_catchup(&nodes, &all, &mut guard);
+                TransferAction::Legacy {
+                    output,
+                    certificates,
+                    again,
+                    done: done.map(Box::new),
+                }
+            }
         };
-        self.output_transferred(output)?;
-        if again {
-            self.request_epoch()?;
-        }
-        if let Some(c) = done {
-            self.save_policy(&c.policy)?;
-            *self.lock_ready_policy()? = Some(c.policy);
-            // the message that told the epoch starts the node, with the pending ones after it
-            self.on_message(c.trigger)?;
+        match action {
+            TransferAction::Legacy {
+                output,
+                certificates,
+                again,
+                done,
+            } => {
+                self.metrics.record_state_transfer_epoch_completed();
+                self.keep_transferred_epoch(epoch, certificates);
+                self.output_transferred(output)?;
+                self.finish_legacy_catchup(again, done, &nodes)?;
+            }
+            TransferAction::Onboarding {
+                epoch_policy,
+                epoch_topology_ts,
+                epoch_start_block,
+                epoch_length,
+                all_blocks,
+                output,
+                certificates,
+                fallback_time,
+                fallback_reqs,
+            } => {
+                self.metrics.record_state_transfer_epoch_completed();
+                self.persist_transferred_epoch(
+                    epoch,
+                    epoch_start_block,
+                    epoch_length,
+                    epoch_topology_ts,
+                    &epoch_policy,
+                )?;
+                self.keep_transferred_epoch(epoch, certificates);
+                // Output blocks BEFORE advancing topology so Sequencer advances TopologyStore through `done_epoch`.
+                self.output_transferred(output)?;
+                if self.advance_onboarding_catchup_epoch(
+                    epoch,
+                    epoch_length,
+                    all_blocks,
+                    fallback_time,
+                    fallback_reqs,
+                )? && self.settle_ready_prefetched_onboarding()?
+                {
+                    self.metrics.record_state_transfer_request_out();
+                    self.request_epoch()?;
+                }
+            }
         }
         Ok(())
     }
 
-    /// A peer's `BlockTransferResponse`: the commit certificates of the blocks of the epoch the state transfer is at. Every certificate has to be of
-    /// that epoch and hold like a live one (`StateTransferMessageValidator.validateBlockTransferResponse`, `verifyCommitCertificateSignatures`);
-    /// a response with one that does not is dropped whole.
+    /// A peer's `BlockTransferResponse`: the commit certificates of the current epoch or a prefetched epoch within the window
+    /// (`StateTransferManager.scala`). Every certificate has to be of that single epoch and hold like a live one
+    /// (`StateTransferMessageValidator.validateBlockTransferResponse`, `verifyCommitCertificateSignatures`); a response with one that does not is dropped whole.
     pub fn on_block_transfer_response(
         &self,
         sent_by: &str,
         certificates: Vec<canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::CommitCertificate>,
     ) -> Result<(), String> {
-        use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::{
-            consensus_certificate::Certificate, ConsensusCertificate, ConsensusMessage,
-        };
-        let Some(epoch) = self.lock_catchup()?.as_ref().map(|c| c.policy.epoch_number) else {
+        use super::state_transfer::{decode_consensus, PrefetchedEpoch};
+        let Some(first_cert) = certificates.first() else {
             return Ok(());
         };
-        let nodes = lock_or_recover(&self.nodes, "nodes").clone();
-        // [CANTON-NOTE: LIMITATION] A past epoch's membership is not known here: the official node does not transfer the epochs before its onboarding (its
-        // snapshot carries their leader selection state, U-52), this node does. Its votes must come from known sequencers, and a strong quorum is counted
-        // among the sequencers other than this node (the topology before it joined); an epoch it was already in is held to that smaller quorum too.
-        let others = nodes.iter().filter(|n| **n != self.member).count();
-        let membership = canton_bft_orderer::verify::Membership {
-            nodes: &nodes,
-            strong_quorum: canton_bft_orderer::topology::strong_quorum_size(others),
+        let Some(resp_epoch) = first_cert
+            .pre_prepare
+            .as_ref()
+            .and_then(decode_consensus)
+            .and_then(|p| p.block_metadata.map(|m| m.epoch_number))
+        else {
+            crate::diag::diag_eprintln!(
+                "P2P {sent_by}: a block transfer response with an undecodable pre-prepare, dropped"
+            );
+            return Ok(());
         };
-        let keys = self.key_lookup();
-        let mut blocks = Vec::new();
-        // the nodes whose verified commits the certificates carry: the ordering topology the epoch had
-        let mut voters = std::collections::BTreeSet::new();
-        let mut proposals = Vec::new();
-        for cert in certificates {
-            let proposal = cert
-                .pre_prepare
-                .as_ref()
-                .and_then(|pp| canton_bft_orderer::wire::unwrap_versioned(&pp.message, 30).ok())
-                .and_then(|i| canton_proto::depth::decode::<ConsensusMessage>(i.as_slice()).ok());
-            let Some((meta, view)) =
-                proposal.and_then(|p| p.block_metadata.map(|m| (m, p.view_number)))
-            else {
-                crate::diag::diag_eprintln!(
-                    "P2P {sent_by}: a block transfer response with an undecodable pre-prepare, dropped"
-                );
-                return Ok(());
-            };
-            if meta.epoch_number != epoch {
-                crate::diag::diag_eprintln!(
-                    "P2P {sent_by}: a block transfer response with a block of epoch {}, not {epoch}, dropped",
-                    meta.epoch_number
-                );
-                return Ok(());
+        let Some((
+            current_epoch,
+            accept_max_epoch,
+            pre_onboarding,
+            onboarding,
+            start_block,
+            epoch_length,
+            policy_nodes,
+            settling,
+        )) = self.lock_catchup()?.as_ref().map(|c| {
+            (
+                c.policy.epoch_number,
+                c.accept_max_epoch(),
+                c.pre_onboarding,
+                c.onboarding,
+                c.start_block,
+                c.policy.epoch_length,
+                c.policy.nodes.clone(),
+                c.settling_epoch.is_some(),
+            )
+        })
+        else {
+            return Ok(());
+        };
+        if resp_epoch < current_epoch || resp_epoch > accept_max_epoch {
+            return Ok(());
+        }
+        if resp_epoch == current_epoch && settling {
+            return Ok(());
+        }
+        let nodes = lock_or_recover(&self.nodes, "nodes").clone();
+        // [CANTON-NOTE: SEMANTICS] `StateTransferMessageValidator.scala:135-165`, `OrderingTopology.scala:158-165`:
+        // require the full epoch membership's strong quorum (`ceil(2n/3)` for `n >= 4`, e.g., 4 for `n = 5`).
+        // Pre-onboarding fresh joins before L9b (`bft-oracle.sh join` / `bft_fresh_join`) transfer epochs
+        // from before `self.member` was onboarded, so they count strong quorum among peers other than
+        // `self.member` and reject any forged votes under `self.member`.
+        let epoch_nodes = self.resolve_epoch_nodes(&nodes, pre_onboarding, &policy_nodes);
+        let onboarding_bounds =
+            (resp_epoch == current_epoch && onboarding).then_some((start_block, epoch_length));
+        let Some((parts, strong_quorum)) = self.verify_transfer_certificates(
+            sent_by,
+            resp_epoch,
+            &epoch_nodes,
+            onboarding_bounds,
+            certificates,
+        ) else {
+            return Ok(());
+        };
+        if resp_epoch == current_epoch {
+            if let Some(c) = self.lock_catchup()?.as_mut() {
+                if c.policy.epoch_number != current_epoch || c.settling_epoch.is_some() {
+                    return Ok(());
+                }
+                c.clear_in_flight_epoch(sent_by, resp_epoch);
+                for (block, pre_prepare, encoded) in parts.proposals {
+                    c.keep_proposal(block, pre_prepare);
+                    c.certificates.entry(block).or_insert(encoded);
+                }
             }
-            let senders: Vec<String> = cert.commits.iter().map(|m| m.from.clone()).collect();
-            let pre_prepare = cert.pre_prepare.clone().unwrap_or_default();
-            let wrapped = ConsensusCertificate {
-                certificate: Some(Certificate::CommitCertificate(cert)),
-            };
-            if let Err(e) =
-                canton_bft_orderer::verify::verify_certificate(&wrapped, &membership, &keys, None)
-            {
-                crate::diag::diag_eprintln!(
-                    "P2P {sent_by}: a transferred certificate of block {} does not hold, the response is dropped: {e}",
-                    meta.block_number
-                );
-                return Ok(());
-            }
-            blocks.push((meta.block_number, view));
-            proposals.push((meta.block_number, pre_prepare));
-            voters.extend(senders);
+            crate::diag::diag_eprintln!(
+                "P2P {sent_by}: {} transferred certificate(s) of epoch {resp_epoch} hold (a strong quorum is {strong_quorum})",
+                parts.blocks.len(),
+            );
+            return self.on_transferred_blocks(resp_epoch, parts.blocks, &parts.voters);
         }
         if let Some(c) = self.lock_catchup()?.as_mut() {
-            for (block, pre_prepare) in proposals {
-                c.keep_proposal(block, pre_prepare);
+            if resp_epoch <= c.policy.epoch_number || resp_epoch > c.accept_max_epoch() {
+                return Ok(());
             }
-        }
-        crate::diag::diag_eprintln!(
-            "P2P {sent_by}: {} transferred certificate(s) of epoch {epoch} hold (a strong quorum is {})",
-            blocks.len(),
-            membership.strong_quorum
-        );
-        self.on_transferred_blocks(epoch, blocks, &voters)
-    }
-
-    /// Advances state transfer past an empty/pruned historical epoch so fresh nodes joining later epochs do not stall (U-52).
-    pub fn on_empty_transferred_epoch(&self) -> Result<(), String> {
-        let nodes = lock_or_recover(&self.nodes, "nodes").clone();
-        let (done, again) = {
-            let mut guard = self.lock_catchup()?;
-            self.finish_or_advance_catchup(&nodes, &[], &mut guard)
-        };
-        if again {
-            self.request_epoch()?;
-        }
-        if let Some(c) = done {
-            self.save_policy(&c.policy)?;
-            *self.lock_ready_policy()? = Some(c.policy);
-            self.on_message(c.trigger)?;
+            c.clear_in_flight_epoch(sent_by, resp_epoch);
+            let blocks_len = parts.blocks.len();
+            let pref = c
+                .prefetched
+                .entry(resp_epoch)
+                .or_insert_with(|| PrefetchedEpoch::new_for(resp_epoch));
+            if pref.verified_nodes.is_empty() {
+                pref.verified_nodes = epoch_nodes;
+            }
+            for (block, view) in parts.blocks {
+                pref.collected.insert(block, view);
+            }
+            pref.voters.extend(parts.voters);
+            for (block, pre_prepare, encoded) in parts.proposals {
+                pref.proposals.insert(block, pre_prepare);
+                pref.certificates.entry(block).or_insert(encoded);
+            }
+            crate::diag::diag_eprintln!(
+                "P2P {sent_by}: buffered {blocks_len} prefetched certificate(s) of epoch {resp_epoch} ({} total)",
+                pref.collected.len()
+            );
         }
         Ok(())
     }
 
-    /// Writes the leader selection state once for each epoch (state file `.policy` and/or `ord_leader_selection_state`).
-    fn save_policy(
+    /// A peer (`from`, the signer of the response) answered an in-flight block transfer request with nothing.
+    ///
+    /// [CANTON-NOTE: SEMANTICS] `StateTransferBehavior.scala:372-402`: an empty answer means "nothing to transfer"; for prefetched epochs or below
+    /// weak quorum on the current epoch, the node records `from` as empty for that epoch and immediately rotates to an untried peer rather than stalling
+    /// for 4s. Under non-onboarding catch-up on the current epoch, once a weak quorum (`f + 1`) of distinct peers answer empty it is taken as pruned.
+    pub fn on_empty_transferred_epoch(&self, from: &str) -> Result<(), String> {
+        let nodes = lock_or_recover(&self.nodes, "nodes").clone();
+        let mut finished_onboarding: Option<CatchUp> = None;
+        let mut rotate_epoch: Option<i64> = None;
+        let (done, again) = {
+            let mut guard = self.lock_catchup()?;
+            let Some(c) = guard.as_mut() else {
+                return Ok(());
+            };
+            let target_ep = c
+                .take_in_flight_for_empty(from)
+                .unwrap_or(c.policy.epoch_number);
+            if target_ep > c.policy.epoch_number {
+                if let Some(pref) = c.prefetched.get_mut(&target_ep) {
+                    if from != self.member {
+                        pref.empty_from.insert(from.to_string());
+                    }
+                    rotate_epoch = Some(target_ep);
+                }
+                (None, false)
+            } else if c.onboarding {
+                if c.settling_epoch.is_some() {
+                    return Ok(());
+                }
+                let weak = canton_bft_orderer::topology::weak_quorum_size(c.policy.nodes.len());
+                if from != self.member && c.policy.nodes.iter().any(|n| n == from) {
+                    c.empty_from.insert(from.to_string());
+                }
+                if c.empty_from.len() < weak {
+                    crate::diag::diag_eprintln!(
+                        "CONSENSUS onboarding state transfer: {from} has nothing of epoch {} ({} of {weak}); rotating peer",
+                        c.policy.epoch_number,
+                        c.empty_from.len()
+                    );
+                    rotate_epoch = Some(c.policy.epoch_number);
+                    (None, false)
+                } else if c.policy.epoch_number >= c.target_epoch
+                    && c.policy.nodes.iter().any(|n| n == &self.member)
+                {
+                    finished_onboarding = guard.take();
+                    (None, false)
+                } else {
+                    crate::diag::diag_eprintln!(
+                        "CONSENSUS onboarding state transfer: weak quorum answered empty at epoch {} (target {}, member_in_epoch={}); retaining epoch rather than skipping",
+                        c.policy.epoch_number,
+                        c.target_epoch,
+                        c.policy.nodes.iter().any(|n| n == &self.member)
+                    );
+                    c.empty_from.clear();
+                    (None, false)
+                }
+            } else {
+                let weak = canton_bft_orderer::topology::weak_quorum_size(nodes.len());
+                if from != self.member && nodes.iter().any(|n| n == from) {
+                    c.empty_from.insert(from.to_string());
+                }
+                if c.empty_from.len() < weak {
+                    crate::diag::diag_eprintln!(
+                        "CONSENSUS state transfer: {from} has nothing of epoch {} ({} of the {weak} empty answers that make it pruned); rotating peer",
+                        c.policy.epoch_number,
+                        c.empty_from.len()
+                    );
+                    rotate_epoch = Some(c.policy.epoch_number);
+                    (None, false)
+                } else {
+                    crate::diag::diag_eprintln!(
+                        "CONSENSUS state transfer: {} peers have nothing of epoch {}: taken as pruned, skipped without output",
+                        c.empty_from.len(),
+                        c.policy.epoch_number
+                    );
+                    self.finish_or_advance_catchup(&nodes, &[], &mut guard)
+                }
+            }
+        };
+        if let Some(c) = finished_onboarding {
+            self.complete_onboarding_catchup(c)?;
+            return Ok(());
+        }
+        if let Some(ep) = rotate_epoch {
+            self.rotate_epoch_immediately_if_untried(ep)?;
+            return Ok(());
+        }
+        self.finish_legacy_catchup(again, done.map(Box::new), &nodes)?;
+        Ok(())
+    }
+
+    /// Writes the leader selection state once for each epoch (state file `.policy`, `.snapshot_meta`, and/or `ord_leader_selection_state`).
+    pub(super) fn save_policy(
         &self,
         policy: &canton_bft_orderer::blacklist::PolicyState,
     ) -> Result<(), String> {
@@ -733,24 +913,18 @@ impl Consensus {
         if *last == policy.epoch_number {
             return Ok(());
         }
-        let mut wrote = false;
         let path = lock_critical(&self.policy_file, "policy_file")?.clone();
         if let Some(path) = path {
             let tmp = path.with_extension("policy.tmp");
-            if std::fs::write(&tmp, policy.to_text()).is_ok()
-                && std::fs::rename(&tmp, &path).is_ok()
-            {
-                wrote = true;
-            }
+            let _ =
+                std::fs::write(&tmp, policy.to_text()).and_then(|()| std::fs::rename(&tmp, &path));
         }
         let ord_store = lock_critical(&self.ord_store, "ord_store")?.clone();
         if let Some(store) = ord_store {
             store.save_leader_policy(policy);
-            wrote = true;
         }
-        if wrote {
-            *last = policy.epoch_number;
-        }
+        self.record_leader_policy_meta(policy)?;
+        *last = policy.epoch_number;
         Ok(())
     }
 
@@ -767,69 +941,91 @@ impl Consensus {
             .cloned()
             .collect();
         let (ms, micros) = self.now();
-        let (out, events) = {
+        let (out, events, regressed) = {
             let mut guard = lock_critical(&self.node, "node")?;
             match guard.as_mut() {
-                Some(n) => (n.on_commit_certificate(cert, ms, micros)?, n.take_events()),
+                Some(n) => {
+                    let res = n.on_commit_certificate(cert, ms, micros)?;
+                    self.save_policy(n.policy_state())?;
+                    (res, n.take_events(), n.take_regressed_proofs())
+                }
                 None => return Err("the consensus has not started".into()),
             }
         };
         // before the events: a block ordered by the certificate saves its messages from what is recorded
         self.record_pbft_messages(&messages, true, true)?;
-        self.after_events(events)?;
+        self.after_events_with_regressed(events, regressed)?;
         self.broadcast(out)
     }
 
-    /// The clock: a leader whose time has come proposes.
+    /// The clock: a leader whose time has come proposes, and periodic status retransmissions run under the L8 cadence.
     pub fn tick(&self) -> Result<(), String> {
+        self.tick_at(std::time::Instant::now())
+    }
+
+    /// Same as [`Self::tick`] with an explicit monotonic timestamp for deterministic cadence testing.
+    pub fn tick_at(&self, now: std::time::Instant) -> Result<(), String> {
+        let backpressure = self.update_output_backpressure()?;
+        if !backpressure {
+            self.start_pending_epoch()?;
+        }
         self.prune_closed_senders();
-        self.disseminate()?;
+        self.flush_peer_retries_at(now);
+        let gating = self.quorum_gating_enabled();
+        if !gating || self.is_availability_quorum_ready() {
+            if let Ok(ep) = self.last_known_epoch() {
+                self.prune_disseminating(ep);
+            }
+            if self.is_started() {
+                self.disseminate()?;
+            } else if gating {
+                self.disseminate_pre_consensus(now)?;
+            }
+        }
+        if gating
+            && !self.is_started()
+            && self.is_consensus_quorum_ready()
+            && self.take_deferred_genesis_start()
+        {
+            self.start_genesis_or_resume()?;
+        }
+        if gating && !self.is_consensus_quorum_ready() && self.is_genesis_startup()? {
+            self.metrics.record_state_transfer_request_out();
+            self.request_epoch_at(now)?;
+            return Ok(());
+        }
         let (ms, micros) = self.now();
-        let (out, events) = {
-            let mut guard = lock_critical(&self.node, "node")?;
+        let (out, events, regressed) = {
+            let mut guard =
+                lock_critical(&self.node, "node").inspect_err(|e| self.health.trip(e))?;
             match guard.as_mut() {
                 Some(n) => {
-                    let out = n.tick(ms, micros);
+                    n.set_output_backpressure(backpressure);
+                    let mut out =
+                        if !backpressure && !self.defers_epoch_start() && n.awaiting_next_epoch() {
+                            n.start_next_epoch(None, None, ms, micros)
+                        } else {
+                            Vec::new()
+                        };
+                    out.extend(n.tick(ms, micros));
                     self.save_policy(n.policy_state())?;
-                    (out, n.take_events())
+                    (out, n.take_events(), n.take_regressed_proofs())
                 }
                 None => {
                     drop(guard);
-                    // a state transfer whose request went unanswered is asked again
-                    let due = self.lock_catchup()?.as_ref().is_some_and(|c| {
-                        c.last_request
-                            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3))
-                    });
-                    if due {
-                        self.request_epoch()?;
-                    }
+                    // A state transfer whose request went unanswered for `BLOCK_TRANSFER_RETRY_INTERVAL` (4s)
+                    // rotates to the next round-robin peer (`StateTransferManager.scala`).
+                    self.metrics.record_state_transfer_request_out();
+                    self.request_epoch_at(now)?;
                     return Ok(());
                 }
             }
         };
-        self.after_events(events)?;
+        self.after_events_with_regressed_at(events, regressed, now)?;
         self.broadcast(out)?;
-        // [CANTON-NOTE: RETRANSMISSION] a started node keeps telling the peers what it has of the epoch (the official node does it every few seconds); a peer that has
-        // more answers with the commit certificates and the in-progress messages the status lacks, which is how a node that was away catches up
-        let due = {
-            let mut last = lock_or_recover(&self.last_status, "last_status");
-            let now = std::time::Instant::now();
-            let due =
-                last.is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(3));
-            if due {
-                *last = Some(now);
-            }
-            due
-        };
-        if due {
-            let status = lock_critical(&self.node, "node")?
-                .as_ref()
-                .map(|n| n.epoch_status());
-            if let Some(status) = status {
-                self.send_status(status);
-            }
-        }
-        Ok(())
+        // [CANTON-NOTE: RETRANSMISSION] `RetransmissionsManager`: a started node asks one round-robin peer
+        // for what it lacks (`3s` normal, `500ms` once its own segment completes, immediate at epoch start).
+        self.maybe_send_periodic_status(now)
     }
 }
 
@@ -875,8 +1071,20 @@ pub(super) fn report(events: Vec<canton_bft_orderer::node::Event>) {
             } => crate::diag::diag_eprintln!(
                 "CONSENSUS view change of the segment starting at block {first_block} of epoch {epoch} completed in view {view}"
             ),
+            canton_bft_orderer::node::Event::RequestMissingPrePrepare {
+                epoch,
+                block,
+                nodes_with_pre_prepare,
+            } => crate::diag::diag_eprintln!(
+                "CONSENSUS requesting missing pre-prepare for block {block} of epoch {epoch} from {} peer(s)",
+                nodes_with_pre_prepare.len()
+            ),
             canton_bft_orderer::node::Event::Dropped(why) => crate::diag::diag_eprintln!("CONSENSUS dropped: {why}"),
-            canton_bft_orderer::node::Event::BlockCertified { .. } => {}
+            canton_bft_orderer::node::Event::BlockCertified { .. }
+            | canton_bft_orderer::node::Event::BlockStarted { .. } => {}
+            canton_bft_orderer::node::Event::OffBoarded { epoch } => crate::diag::diag_eprintln!(
+                "CONSENSUS this node is not in the ordering topology of epoch {epoch}: it no longer takes part in consensus"
+            ),
         }
     }
 }

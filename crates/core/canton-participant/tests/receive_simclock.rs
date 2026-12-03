@@ -13,7 +13,7 @@ use p1_peer::*;
 /// Moves the sandbox's simulated clock (`to,<instant>[,freeze]`, `run`, `now`: see the harness script) and returns the clock's time after
 /// the command, as the console prints it.
 fn clock(command: &str) -> String {
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     std::fs::create_dir_all(&dir).unwrap();
     let name = format!("{}.clockcmd", unique("clock"));
     // written under another name first and renamed: the watcher must not read half a file

@@ -1144,6 +1144,37 @@ impl TopologyStore {
         None
     }
 
+    /// The payload of the synchronizer's `DynamicSequencingParametersState` in force at the time `at` (the latest that became effective strictly
+    /// before it); `None` when there is none or it was removed: the BFT orderer then runs on the defaults (`CantonOrderingTopologyProvider`).
+    pub fn sequencing_parameters_at(&self, at: i64) -> Option<Vec<u8>> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for e in inner.entries.iter().rev() {
+            let effective =
+                e.valid_from_micros < at || e.valid_from_micros == BEGINNING_OF_TIME_MICROS;
+            if e.signed.proposal || !effective {
+                continue;
+            }
+            let Ok(entries) = decode(&[(0, tw::stored_form(&e.signed))]) else {
+                continue;
+            };
+            let Some(entry) = entries.first() else {
+                continue;
+            };
+            if let Some(Mapping::SequencingDynamicParametersState(s)) =
+                entry.tx.mapping.as_ref().and_then(|m| m.mapping.as_ref())
+            {
+                if entry.tx.operation == 2 {
+                    return None;
+                }
+                return s.sequencing_parameters.as_ref().map(|p| p.payload.clone());
+            }
+        }
+        None
+    }
+
     /// The signing keys of `member` (`MED::name::namespace`) as its key mapping the state took lists them.
     pub fn signing_keys_of(&self, member: &str) -> Option<Vec<canton_algo::signing::PublicKey>> {
         self.inner
@@ -1378,5 +1409,6 @@ impl TopologyStore {
     }
 }
 
+mod onboarding_snapshot;
 #[cfg(test)]
 mod tests;

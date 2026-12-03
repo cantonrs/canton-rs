@@ -1,6 +1,6 @@
 //! G9 (AT-D11): the database an official participant wrote, read by `canton_participant::takeover`, gives what the official node answered
 //! through its Ledger API before it stopped: each party's active contracts (ids, templates, the offsets of their creates, in order) and the
-//! ledger end. Run by `scripts/oracle-db-takeover.sh` (`CANTON_RS_TAKEOVER_URL`, `CANTON_RS_TAKEOVER_ANSWERS`); prints `TAKEOVER` lines.
+//! ledger end. Run by `scripts/oracle-db-takeover.sh` (`OLTENRS_TAKEOVER_URL`, `OLTENRS_TAKEOVER_ANSWERS`); prints `TAKEOVER` lines.
 #![cfg(feature = "pg-tests")]
 
 use canton_participant::migrate::WriterLock;
@@ -15,8 +15,8 @@ use std::path::PathBuf;
 #[test]
 fn the_rust_side_reads_what_the_official_participant_answered_from_its_database() {
     let (Ok(url), Ok(answers)) = (
-        std::env::var("CANTON_RS_TAKEOVER_URL"),
-        std::env::var("CANTON_RS_TAKEOVER_ANSWERS"),
+        std::env::var("OLTENRS_TAKEOVER_URL"),
+        std::env::var("OLTENRS_TAKEOVER_ANSWERS"),
     ) else {
         eprintln!("not run: scripts/oracle-db-takeover.sh gives the database and the official node's answers");
         return;
@@ -71,16 +71,16 @@ fn the_rust_side_reads_what_the_official_participant_answered_from_its_database(
 
 #[test]
 fn rust_writes_to_the_official_database() {
-    let Ok(url) = std::env::var("CANTON_RS_TAKEOVER_WRITE_URL") else {
-        eprintln!("not run: CANTON_RS_TAKEOVER_WRITE_URL is not set");
+    let Ok(url) = std::env::var("OLTENRS_TAKEOVER_WRITE_URL") else {
+        eprintln!("not run: OLTENRS_TAKEOVER_WRITE_URL is not set");
         return;
     };
-    let answers = std::env::var("CANTON_RS_TAKEOVER_ANSWERS")
-        .expect("CANTON_RS_TAKEOVER_ANSWERS must be set with CANTON_RS_TAKEOVER_WRITE_URL");
-    let dar_path = std::env::var("CANTON_RS_TAKEOVER_DAR")
-        .expect("CANTON_RS_TAKEOVER_DAR must be set with CANTON_RS_TAKEOVER_WRITE_URL");
-    let out_path = std::env::var("CANTON_RS_TAKEOVER_WRITE_OUT")
-        .expect("CANTON_RS_TAKEOVER_WRITE_OUT must be set with CANTON_RS_TAKEOVER_WRITE_URL");
+    let answers = std::env::var("OLTENRS_TAKEOVER_ANSWERS")
+        .expect("OLTENRS_TAKEOVER_ANSWERS must be set with OLTENRS_TAKEOVER_WRITE_URL");
+    let dar_path = std::env::var("OLTENRS_TAKEOVER_DAR")
+        .expect("OLTENRS_TAKEOVER_DAR must be set with OLTENRS_TAKEOVER_WRITE_URL");
+    let out_path = std::env::var("OLTENRS_TAKEOVER_WRITE_OUT")
+        .expect("OLTENRS_TAKEOVER_WRITE_OUT must be set with OLTENRS_TAKEOVER_WRITE_URL");
 
     let text = std::fs::read_to_string(&answers).expect("initial JVM answers");
     let mut parties: Vec<String> = Vec::new();
@@ -139,7 +139,7 @@ fn rust_writes_to_the_official_database() {
     let r_arch = writer
         .append_transaction(&TakeoverTx {
             user_id: "CantonConsole".to_string(),
-            command_id: "canton-rs-takeover-archive-chf".to_string(),
+            command_id: "oltenrs-takeover-archive-chf".to_string(),
             submission_id: Some("sub-arch-1".to_string()),
             workflow_id: None,
             submitters: vec![alice.clone()],
@@ -181,7 +181,7 @@ fn rust_writes_to_the_official_database() {
     let r_create = writer
         .append_transaction(&TakeoverTx {
             user_id: "CantonConsole".to_string(),
-            command_id: "canton-rs-takeover-create-jpy".to_string(),
+            command_id: "oltenrs-takeover-create-jpy".to_string(),
             submission_id: Some("sub-create-2".to_string()),
             workflow_id: Some("takeover-wf".to_string()),
             submitters: vec![alice.clone()],
@@ -197,7 +197,7 @@ fn rust_writes_to_the_official_database() {
     let r_rej = writer
         .append_rejected_completion(&TakeoverRejected {
             user_id: "CantonConsole".to_string(),
-            command_id: "canton-rs-takeover-rejected-cmd".to_string(),
+            command_id: "oltenrs-takeover-rejected-cmd".to_string(),
             submission_id: Some("sub-rej-3".to_string()),
             submitters: vec![alice.clone()],
             synchronizer_id: None,
@@ -257,10 +257,10 @@ fn load_prune_safety_inputs_and_archive_on_official_canton_pg_db() {
         check_prune_safety, highest_safe_prune_offset, load_prune_safety_inputs, PruneRefusal,
     };
 
-    let url = std::env::var("CANTON_RS_TAKEOVER_URL")
-        .expect("CANTON_RS_TAKEOVER_URL must point at the official Canton PG DB");
-    let answers = std::env::var("CANTON_RS_TAKEOVER_ANSWERS")
-        .expect("CANTON_RS_TAKEOVER_ANSWERS must be set with CANTON_RS_TAKEOVER_URL");
+    let url = std::env::var("OLTENRS_TAKEOVER_URL")
+        .expect("OLTENRS_TAKEOVER_URL must point at the official Canton PG DB");
+    let answers = std::env::var("OLTENRS_TAKEOVER_ANSWERS")
+        .expect("OLTENRS_TAKEOVER_ANSWERS must be set with OLTENRS_TAKEOVER_URL");
     let text = std::fs::read_to_string(&answers).expect("official node answers");
     let expected_end = text
         .lines()

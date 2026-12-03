@@ -79,7 +79,7 @@ async fn administration_is_answered_on_the_admin_port_and_not_on_the_public_port
     server.abort();
 }
 
-/// Without an admin port the administration stays on the public port, where `canton-rs sequencer add-mediator --sequencer-url` reaches it.
+/// Without an admin port the administration stays on the public port, where `oltenrs sequencer add-mediator --sequencer-url` reaches it.
 #[tokio::test]
 async fn without_an_admin_port_administration_stays_on_the_public_port() {
     let config = canton_sequencer_server::new_synchronizer_with_groups("testsync", "ts1", 1);

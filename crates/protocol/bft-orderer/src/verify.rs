@@ -15,6 +15,11 @@ pub type KeyLookup = Box<dyn Fn(&str, &str) -> Option<canton_algo::signing::Publ
 /// How long a batch stays valid, in epochs (`OrderingRequestBatch.BatchValidityDurationEpochs`).
 pub const BATCH_VALIDITY_EPOCHS: i64 = 500;
 
+/// Whether a batch made in `batch_epoch` may still be named by a proposal of `epoch` (`poa.epochNumber > epoch - BatchValidityDurationEpochs`).
+pub fn batch_still_valid(batch_epoch: i64, epoch: i64) -> bool {
+    batch_epoch > epoch.saturating_sub(BATCH_VALIDITY_EPOCHS)
+}
+
 /// `SequencingParameters.DefaultMaxBatchesPerProposal`.
 pub const MAX_PROOFS_PER_PROPOSAL: usize = 16;
 
@@ -211,7 +216,9 @@ pub fn check_proofs(
 ) -> Result<(), String> {
     let weak = crate::topology::weak_quorum_size(nodes.len());
     for proof in proofs {
-        if proof.epoch_number > epoch || proof.epoch_number + BATCH_VALIDITY_EPOCHS < epoch {
+        // [CANTON-NOTE: SEMANTICS] `PMV:104-105`: valid only while `poa.epochNumber > epoch - BatchValidityDurationEpochs`, so a batch exactly 500
+        // epochs old is refused (U-74 S1: this check used to accept it, against the official nodes' verdict on the same proposal).
+        if proof.epoch_number > epoch || !batch_still_valid(proof.epoch_number, epoch) {
             return Err(format!(
                 "a batch of epoch {} is not valid in epoch {epoch}",
                 proof.epoch_number
@@ -250,6 +257,10 @@ pub struct ProposalPlace<'a> {
     /// The topology of the epoch, and of the one before when the node knows it (it ran that epoch).
     pub current: &'a [String],
     pub previous: Option<&'a [String]>,
+    /// The keys of the epoch before, when they differ from this epoch's (`previousCryptoProvider`).
+    pub previous_keys: Option<&'a KeyLookup>,
+    /// The epoch's `maxBatchesPerProposal` (`PbftMessageValidatorImpl.scala:63`).
+    pub max_proofs: usize,
 }
 
 /// `PbftMessageValidatorImpl.validatePrePrepare` without the proofs (checked on their own): at most [`MAX_PROOFS_PER_PROPOSAL`] batches, the first block
@@ -261,9 +272,10 @@ pub fn check_pre_prepare(
 ) -> Result<(), String> {
     let proofs = pp.block.as_ref().map_or(0, |b| b.proofs.len());
     let first_in_segment = place.previous_in_segment.is_none();
-    if proofs > MAX_PROOFS_PER_PROPOSAL {
+    if proofs > place.max_proofs {
         return Err(format!(
-            "{proofs} proofs of availability, at most {MAX_PROOFS_PER_PROPOSAL}"
+            "{proofs} proofs of availability, at most {}",
+            place.max_proofs
         ));
     }
     if place.epoch == 0 && first_in_segment && proofs > 0 {
@@ -284,7 +296,6 @@ pub fn check_pre_prepare(
     let mut senders = BTreeSet::new();
     let mut at = BTreeSet::new();
     for signed in commits {
-        verify_embedded(keys, signed)?;
         let Some(commit) = decode_consensus(signed) else {
             return Err("an undecodable commit in the canonical commit set".into());
         };
@@ -320,6 +331,15 @@ pub fn check_pre_prepare(
             "the canonical commit set is of block {block} of epoch {epoch}, not of block {} of epoch {}",
             expected.1, expected.0
         ));
+    }
+    // [CANTON-NOTE: SEMANTICS] `IssConsensusSignatureVerifier.scala:147-166`: commits of the epoch before are verified with that epoch's crypto
+    // provider, those of this epoch with this epoch's (U-74 S6: one set of keys used to serve all epochs).
+    let commit_keys = match place.previous_keys {
+        Some(previous) if epoch != place.epoch => previous,
+        _ => keys,
+    };
+    for signed in commits {
+        verify_embedded(commit_keys, signed)?;
     }
     // [CANTON-NOTE: LIMITATION] The commits of the epoch before are checked against that epoch's topology (`previousMembership`); a node that did
     // not run that epoch (it started in this one) does not know it and checks their signatures and shape only.

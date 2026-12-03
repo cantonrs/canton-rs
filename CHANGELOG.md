@@ -1,7 +1,28 @@
 # Changelog
 
-All notable changes to `canton-rs` are documented in this file.
+All notable changes to `oltenrs` *(formerly `canton-rs`)* are documented in this file.
 Versions follow Semantic Versioning (`vX.Y.Z` Git tags, `X.Y.Z` Cargo versions).
+
+## [v0.9.4] - 2026-12-04
+
+### Security & Integrity
+- **Complete `oltenrs` Binary & Surface Unification**: Removed the legacy `canton-rs` binary, archive symlinks, `CANTON_RS_*` environment variable names (now `OLTENRS_*`), state directory defaults (`oltenrs-state`, `~/.local/state/oltenrs`), PostgreSQL state tables (`oltenrs_state`, `oltenrs_schema`, `oltenrs_ledger_log`, `oltenrs_ledger_snapshot`), systemd/launchd service labels (`io.oltenrs.*`), and Prometheus metric prefixes (`oltenrs_*`).
+- **Workspace Version Alignment**: Synchronized all 13 workspace crates on `0.9.4` under `crates/apps/oltenrs` so protocol user-agent strings, OTel resource attributes, and snapshot manifests report uniform `0.9.4` metadata.
+- **BFT Orderer Consensus & Quorum Safety**: Hardened BFT epoch transitions, quorum validation, view-change handling, segment-boundary pruning, and storage compaction across file-backed and PostgreSQL stores.
+
+### Added
+- **Cross-DAR Interface Resolution**: Upgraded multi-DAR package loading and `ExecutionService` dispatch to resolve cross-archive Daml interface implementations and `view` methods across separately uploaded `.dar` packages without redundant AST cloning.
+- **Canton `3.7.2` BFT Snapshot Onboarding & Catch-Up**: Added `OnboardingStateForSequencerV2` snapshot export and onboarding (`oltenrs node sequencer onboarding-state`, `--onboarding-state`, `--onboard-from`) alongside `oltenrs node sequencer bft-genesis`, `--namespace-file`, `--overwrite-stored-endpoints`, `--auth-token`, and `--retained-epochs` for live multi-node BFT cluster expansion and cold-start state transfer.
+- **End-to-End Ledger API Topology Wiring (JSON & gRPC)**: Propagated live `TopologyTransaction` updates and party allocations directly into Ledger API v2 reads across HTTP JSON and gRPC (`GET /v2/parties`, `ListKnownParties`, `GetParties` with remote/implicit hosting, `isLocal`, pagination, `filter-party`, IDP masking), multi-participant vetting filters, cross-participant `preferred-packages`, and `connected-synchronizers`.
+
+### Fixed
+- **Supervisor Process Discovery**: Updated host process scanning (`proc_sampler`) to match `oltenrs` executables instead of `canton-rs`.
+- **CLI Manifest & Help Tests**: Removed the duplicate `[[bin]]` target warning in `Cargo.toml` and aligned CLI help integration tests with the 13 canonical top-level commands.
+
+## [v0.9.3] - 2026-12-03
+
+### Changed
+- **Primary Rebrand to `oltenrs` / Olten Studio**: Transitioned the primary CLI binary (`oltenrs`) and embedded Web UI (`Olten Studio`) alongside the `oltenrs.dev` and `doc.oltenrs.dev` domains while maintaining protocol parity with `v0.9.2`.
 
 ## [v0.9.2] - 2026-12-01
 
@@ -10,7 +31,7 @@ Versions follow Semantic Versioning (`vX.Y.Z` Git tags, `X.Y.Z` Cargo versions).
 - **Supervisor Log Redaction & Authenticated `GET /logs`**: Added secret redaction (URL passwords, `Bearer`/`Basic` tokens, JWTs, sensitive key-value fields) to the supervisor in-memory log ring and exposed `GET /logs` on `:9465` gated by `CANTON_RS_METRICS_TOKEN` (`401` without token, no loopback bypass).
 
 ### Added
-- **Lagging BFT Sequencer Catch-Up & State Transfer (`U-71`)**: Implemented `CatchupDetector` (switches to state transfer when `f+1` peers are 2+ epochs ahead), SHA-256-checked atomic completed epoch certificate storage (`bft.epochs/<epoch>.certs`, `--retained-epochs` default `600`, PG reconstruction from `ord_pbft_messages_completed`), v31/v30 `BlockRequest` state-transfer server, and rate-limited retransmission responses.
+- **Lagging BFT Sequencer Catch-Up & State Transfer**: Implemented `CatchupDetector` (switches to state transfer when `f+1` peers are 2+ epochs ahead), SHA-256-checked atomic completed epoch certificate storage (`bft.epochs/<epoch>.certs`, `--retained-epochs` default `600`, PG reconstruction from `ord_pbft_messages_completed`), v31/v30 `BlockRequest` state-transfer server, and rate-limited retransmission responses.
 - **Multi-Container BFT Cluster Bootstrap**: Added `canton-rs node sequencer bft-genesis` and `--namespace-file` for deterministic multi-container / Docker BFT synchronizer setup.
 - **Supervisor `/healthz`**: Added `GET /healthz` as an alias of `/livez` on `:9465` and a startup `WARN` when binding metrics to a non-loopback address without `CANTON_RS_METRICS_TOKEN`.
 

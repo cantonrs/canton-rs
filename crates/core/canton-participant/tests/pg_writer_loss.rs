@@ -1,6 +1,6 @@
 //! G9 (AT-D09, the failover half): a Rust writer whose database connection breaks treats its lock as lost, as the official participant does
 //! (`tests/oracle/db-failover/outcome.tsv`), and takes it again only when nobody else wrote the database meanwhile.
-//! Needs `CANTON_RS_PG_URL` (a superuser URL; `scripts/verify-pg-migrate.sh` sets it).
+//! Needs `OLTENRS_PG_URL` (a superuser URL; `scripts/verify-pg-migrate.sh` sets it).
 #![cfg(feature = "pg-tests")]
 
 use canton_participant::migrate::{LockState, WriterLock};
@@ -35,8 +35,8 @@ fn kill_sessions(admin: &mut Client, db: &str) {
 
 #[test]
 fn a_lost_connection_loses_the_lock_and_it_is_rebuilt_only_when_nobody_else_took_it() {
-    let Ok(url) = std::env::var("CANTON_RS_PG_URL") else {
-        eprintln!("not run: CANTON_RS_PG_URL is not set");
+    let Ok(url) = std::env::var("OLTENRS_PG_URL") else {
+        eprintln!("not run: OLTENRS_PG_URL is not set");
         return;
     };
     let db = format!("wl_{}", std::process::id());

@@ -381,7 +381,7 @@ fn now_epoch_micros() -> i64 {
 
 fn multihash_update_id(command_id: &str, offset: i64, record_time: i64) -> Vec<u8> {
     let mut h = Sha256::new();
-    h.update(b"canton-rs-takeover-update:");
+    h.update(b"oltenrs-takeover-update:");
     h.update(command_id.as_bytes());
     h.update(offset.to_be_bytes());
     h.update(record_time.to_be_bytes());

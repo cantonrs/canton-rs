@@ -286,7 +286,7 @@ pub fn collect_pg_storage_stats(
                AND c.relkind = 'r' \
                AND (c.relname LIKE 'lapi_%' OR c.relname LIKE 'par_%' \
                     OR c.relname LIKE 'ord_%' OR c.relname LIKE 'pqs_%' \
-                    OR c.relname LIKE 'common_%' OR c.relname = 'canton_rs_state' \
+                    OR c.relname LIKE 'common_%' OR c.relname = 'oltenrs_state' \
                     OR c.relname = 'flyway_schema_history') \
              ORDER BY pg_total_relation_size(c.oid) DESC, c.relname ASC",
             &[],

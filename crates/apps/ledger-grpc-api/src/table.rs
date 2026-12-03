@@ -145,6 +145,16 @@ fn num<'a>(req: &'a Json, key: &str) -> Cow<'a, str> {
     }
 }
 
+/// Formats an integer query parameter while preserving explicit `"0"` (unlike [`num`]),
+/// omitting only missing or `null` fields.
+fn explicit_num<'a>(req: &'a Json, key: &str) -> Cow<'a, str> {
+    match req.get(key) {
+        Some(Json::String(t)) => Cow::Borrowed(t.as_str()),
+        Some(Json::Null) | None => Cow::Borrowed(""),
+        Some(other) => Cow::Owned(other.to_string()),
+    }
+}
+
 fn get(path: String, query: Vec<(String, String)>) -> Plan {
     Plan {
         method: "GET",
@@ -213,7 +223,19 @@ pub fn plan(rpc: &str, req: &Json, proto: &Json) -> Option<Plan> {
             )
         }
         "StateService/GetConnectedSynchronizers" => {
-            get("/v2/state/connected-synchronizers".into(), Vec::new())
+            // [CANTON-NOTE: SEMANTICS] `ApiStateService.getConnectedSynchronizers`
+            // (`ApiStateService.scala:213-263`) & `JsStateService.getConnectedSynchronizersEndpoint`
+            // (`JsStateService.scala:239-245`): forward `party` -> `"party"`,
+            // `participantId` -> `"participant-id"`, and optional `identityProviderId` ->
+            // `"identity-provider-id"` (`q` omits empty values).
+            get(
+                "/v2/state/connected-synchronizers".into(),
+                q(&[
+                    ("party", s(req, "party")),
+                    ("participant-id", s(req, "participantId")),
+                    ("identity-provider-id", s(req, "identityProviderId")),
+                ]),
+            )
         }
         "StateService/GetLatestPrunedOffsets" => {
             get("/v2/state/latest-pruned-offsets".into(), Vec::new())
@@ -237,7 +259,14 @@ pub fn plan(rpc: &str, req: &Json, proto: &Json) -> Option<Plan> {
             format!("/v2/packages/{}/status", encode(s(req, "packageId"))),
             Vec::new(),
         ),
-        "PackageService/ListVettedPackages" => post("/v2/package-vetting/list", req.clone()),
+        "PackageService/ListVettedPackages" => {
+            // [CANTON-NOTE: SEMANTICS] `ApiPackageService.listVettedPackages`
+            // (`ApiPackageService.scala:124-138`) & `JsPackageService.listVettedPackagesEndpoint`
+            // (`JsPackageService.scala:247-255,340-347`): forwards `packageMetadataFilter`,
+            // `topologyStateFilter` (`participantIds`, `synchronizerIds`), `pageToken`, and
+            // `pageSize` directly in protobuf JSON form (`package_service.proto:140-179`).
+            post("/v2/package-vetting/list", req.clone())
+        }
         "admin.PackageManagementService/ListKnownPackages" => {
             get("/v2/packages/details".into(), Vec::new())
         }
@@ -260,10 +289,20 @@ pub fn plan(rpc: &str, req: &Json, proto: &Json) -> Option<Plan> {
             get("/v2/parties/participant-id".into(), Vec::new())
         }
         "admin.PartyManagementService/ListKnownParties" => {
-            let ps = num(req, "pageSize");
+            // [CANTON-NOTE: SEMANTICS] `ApiPartyManagementService.listKnownParties`
+            // (`ApiPartyManagementService.scala:207-248`) and `JsPartyManagementService.listKnownPartiesEndpoint`
+            // (`JsPartyManagementService.scala:205-210`): forward `pageSize` (preserving `0`, negative,
+            // and `> 10000` values so `/v2/parties` validates bounds), `pageToken`,
+            // `identity-provider-id`, and `filter-party`.
+            let ps = explicit_num(req, "pageSize");
             get(
                 "/v2/parties".into(),
-                q(&[("pageSize", &ps), ("pageToken", s(req, "pageToken"))]),
+                q(&[
+                    ("pageSize", &ps),
+                    ("pageToken", s(req, "pageToken")),
+                    ("identity-provider-id", s(req, "identityProviderId")),
+                    ("filter-party", s(req, "filterParty")),
+                ]),
             )
         }
         "admin.PartyManagementService/AllocateParty" => post("/v2/parties", req.clone()),
@@ -437,9 +476,16 @@ pub fn plan(rpc: &str, req: &Json, proto: &Json) -> Option<Plan> {
             Vec::new(),
         ),
         "interactive.InteractiveSubmissionService/GetPreferredPackages" => {
+            // [CANTON-NOTE: SEMANTICS] `ApiInteractiveSubmissionService.getPreferredPackages`
+            // (`ApiInteractiveSubmissionService.scala:151-204`): forwards
+            // `packageVettingRequirements` (`parties`, `packageName`), `synchronizerId`, and
+            // `vettingValidAt` (`google.protobuf.Timestamp` RFC-3339 string).
             post("/v2/interactive-submission/preferred-packages", req.clone())
         }
         "interactive.InteractiveSubmissionService/GetPreferredPackageVersion" => {
+            // [CANTON-NOTE: SEMANTICS] Legacy Canton 3.4/3.5 `GetPreferredPackageVersion`
+            // (`server.rs:157-257`): forwards `packageName`, repeated `parties` (comma-joined),
+            // `synchronizerId`, and `vettingValidAt` (`google.protobuf.Timestamp` RFC-3339 string).
             let parties = join_str_list(req.get("parties"));
             get(
                 "/v2/interactive-submission/preferred-package-version".into(),

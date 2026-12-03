@@ -1,0 +1,15 @@
+-- | M-018 fixture: implements `XDar.Asset` in its own DAR.
+module XDar.Coin where
+
+import XDar.Asset
+
+template Coin
+  with
+    owner : Party
+    label : Text
+  where
+    signatory owner
+
+    interface instance Asset for Coin where
+      view = AssetView with owner; label
+      describe = "coin:" <> label

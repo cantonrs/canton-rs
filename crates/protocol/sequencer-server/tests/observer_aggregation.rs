@@ -1,4 +1,4 @@
-//! A sequencer that observes an **official** synchronizer (`canton-rs sequencer bft-peer --observe-sequencing`): it makes events of what
+//! A sequencer that observes an **official** synchronizer (`oltenrs sequencer bft-peer --observe-sequencing`): it makes events of what
 //! the BFT orderer decided, for members it read from the official nodes. Its own topology store is not the synchronizer's, so the
 //! mediator groups, which decide who may send an aggregated verdict, have to be read from the official nodes too.
 //!

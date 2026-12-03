@@ -444,7 +444,7 @@ mod pg {
         Stop,
     }
 
-    /// A PostgreSQL database: the lines of every key of one named node in the table `canton_rs_state` (name, key, sequence number, line).
+    /// A PostgreSQL database: the lines of every key of one named node in the table `oltenrs_state` (name, key, sequence number, line).
     ///
     /// [CANTON-NOTE: SEMANTICS] One node of a name runs at a time: the store holds a **session advisory lock** on the name for as long as it
     /// lives, and a second process that opens the same name is refused (the database is one place, so two writers would interleave lines).
@@ -463,10 +463,10 @@ mod pg {
     }
 
     fn lock_key(name: &str) -> String {
-        format!("canton_rs_state:{name}")
+        format!("oltenrs_state:{name}")
     }
 
-    /// How long a call waits for the database to come back before it fails (`CANTON_RS_STATE_PG_RETRY_SECONDS`, 60 by default).
+    /// How long a call waits for the database to come back before it fails (`OLTENRS_STATE_PG_RETRY_SECONDS`, 60 by default).
     ///
     /// [CANTON-NOTE: SEMANTICS] The official participant survives a 20-second outage of its database and answers again 12 to 14 seconds after the
     /// database is back (measured, `tests/oracle/db-failover`). A journal write cannot be dropped or answered later than the caller can wait,
@@ -520,17 +520,17 @@ mod pg {
             // backwards compatibility with legacy rows (`op_id IS NULL`).
             .batch_execute(
                 "BEGIN;
-                 SELECT pg_advisory_xact_lock(hashtext('canton_rs_state:schema'));
-                 CREATE TABLE IF NOT EXISTS canton_rs_state (
+                 SELECT pg_advisory_xact_lock(hashtext('oltenrs_state:schema'));
+                 CREATE TABLE IF NOT EXISTS oltenrs_state (
                      name text NOT NULL,
                      key text NOT NULL,
                      seq bigserial,
                      line text NOT NULL,
                      op_id text,
                      PRIMARY KEY (name, key, seq));
-                 ALTER TABLE canton_rs_state ADD COLUMN IF NOT EXISTS op_id text;
-                 CREATE UNIQUE INDEX IF NOT EXISTS canton_rs_state_op_id_uq
-                     ON canton_rs_state (name, key, op_id) WHERE op_id IS NOT NULL;
+                 ALTER TABLE oltenrs_state ADD COLUMN IF NOT EXISTS op_id text;
+                 CREATE UNIQUE INDEX IF NOT EXISTS oltenrs_state_op_id_uq
+                     ON oltenrs_state (name, key, op_id) WHERE op_id IS NOT NULL;
                  COMMIT;",
             )
             .map_err(|e| unreachable(e.to_string()))?;
@@ -650,7 +650,7 @@ mod pg {
                 let op_id = format!("{}-{}", std::process::id(), super::random_hex_16());
                 let _ = reply.send(conn.with_retry(|c| {
                     c.execute(
-                        "INSERT INTO canton_rs_state (name, key, line, op_id) VALUES ($1, $2, $3, $4) \
+                        "INSERT INTO oltenrs_state (name, key, line, op_id) VALUES ($1, $2, $3, $4) \
                          ON CONFLICT (name, key, op_id) WHERE op_id IS NOT NULL DO NOTHING",
                         &[&name, &key, &line, &op_id],
                     )
@@ -669,7 +669,7 @@ mod pg {
     fn read(client: &mut Client, name: &str, key: &str) -> Result<Option<String>, String> {
         let rows = client
             .query(
-                "SELECT line FROM canton_rs_state WHERE name = $1 AND key = $2 ORDER BY seq",
+                "SELECT line FROM oltenrs_state WHERE name = $1 AND key = $2 ORDER BY seq",
                 &[&name, &key],
             )
             .map_err(|e| e.to_string())?;
@@ -687,13 +687,13 @@ mod pg {
     fn write(client: &mut Client, name: &str, key: &str, text: &str) -> Result<(), String> {
         let mut tx = client.transaction().map_err(|e| e.to_string())?;
         tx.execute(
-            "DELETE FROM canton_rs_state WHERE name = $1 AND key = $2",
+            "DELETE FROM oltenrs_state WHERE name = $1 AND key = $2",
             &[&name, &key],
         )
         .map_err(|e| e.to_string())?;
         for line in text.lines() {
             tx.execute(
-                "INSERT INTO canton_rs_state (name, key, line) VALUES ($1, $2, $3)",
+                "INSERT INTO oltenrs_state (name, key, line) VALUES ($1, $2, $3)",
                 &[&name, &key, &line],
             )
             .map_err(|e| e.to_string())?;
@@ -705,7 +705,7 @@ mod pg {
         let mut tx = client.transaction().map_err(|e| e.to_string())?;
         let exists: bool = tx
             .query_one(
-                "SELECT EXISTS (SELECT 1 FROM canton_rs_state WHERE name = $1 AND key = $2)",
+                "SELECT EXISTS (SELECT 1 FROM oltenrs_state WHERE name = $1 AND key = $2)",
                 &[&name, &key],
             )
             .map_err(|e| e.to_string())?
@@ -715,7 +715,7 @@ mod pg {
         }
         for line in text.lines() {
             tx.execute(
-                "INSERT INTO canton_rs_state (name, key, line) VALUES ($1, $2, $3)",
+                "INSERT INTO oltenrs_state (name, key, line) VALUES ($1, $2, $3)",
                 &[&name, &key, &line],
             )
             .map_err(|e| e.to_string())?;

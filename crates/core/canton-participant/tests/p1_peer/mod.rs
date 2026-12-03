@@ -17,11 +17,11 @@ pub fn var(name: &str) -> String {
 }
 
 pub fn client() -> SequencerConnect {
-    SequencerConnect::connect(&var("CANTON_RS_SEQUENCER_URL")).expect("connect to the sequencer")
+    SequencerConnect::connect(&var("OLTENRS_SEQUENCER_URL")).expect("connect to the sequencer")
 }
 
 pub fn synchronizer_uid() -> String {
-    let physical = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let physical = var("OLTENRS_EXPECT_SYNCHRONIZER");
     physical
         .rsplit_once("::")
         .map(|(uid, _)| uid.to_string())
@@ -40,7 +40,7 @@ pub fn registered_participant(
     let mut c = client();
     c.register_onboarding(
         &identity.member(),
-        &var("CANTON_RS_EXPECT_SYNCHRONIZER"),
+        &var("OLTENRS_EXPECT_SYNCHRONIZER"),
         identity.onboarding_transactions(&synchronizer_uid()),
     )
     .expect("the synchronizer accepts the identity transactions");
@@ -63,7 +63,7 @@ pub fn authenticated(
 ) {
     use canton_participant::sequencer_connect::AuthKey;
     let (r, mut c) = registered_participant(name);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let challenge = c.challenge(&r.member(), &[37]).expect("challenge");
     let signature = r
         .sequencer_auth_key
@@ -190,7 +190,7 @@ pub fn unique(prefix: &str) -> String {
 /// The log of the sandbox container (the mediator's lines included).
 pub fn node_log() -> String {
     let out = std::process::Command::new("docker")
-        .args(["logs", &var("CANTON_RS_CONTAINER")])
+        .args(["logs", &var("OLTENRS_CONTAINER")])
         .output()
         .expect("docker logs");
     format!(
@@ -223,7 +223,7 @@ pub fn broadcast(
     transactions: &[canton_proto::com::digitalasset::canton::protocol::v30::SignedTopologyTransaction],
 ) {
     use canton_participant::{sequencing_wire as sw, topology_wire as tw};
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let now = c
         .sequencer_time(&r.member(), &synchronizer, Some(token))
         .unwrap()
@@ -257,7 +257,7 @@ pub fn tx_hash_in_log(transaction_bytes: &[u8]) -> String {
 
 /// Asks p1 (through the sandbox's watcher) to co-sign the topology transaction with this hash.
 pub fn have_p1_authorize(tx_hash_multihash: &[u8]) {
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     std::fs::create_dir_all(&dir).unwrap();
     let name = format!("{}.req", unique("authorize"));
     // written under another name first and renamed: the watcher must not read half a file
@@ -275,7 +275,7 @@ pub fn p1_signing_keys(
     r: &canton_participant::topology_wire::ParticipantIdentity,
     token: &canton_participant::sequencer_connect::Token,
 ) -> Vec<SigningKey> {
-    signing_keys_of(c, r, token, &var("CANTON_RS_MEMBER_P1"))
+    signing_keys_of(c, r, token, &var("OLTENRS_MEMBER_P1"))
 }
 
 /// The signing keys the topology state lists for `member`.
@@ -287,7 +287,7 @@ pub fn signing_keys_of(
 ) -> Vec<SigningKey> {
     use canton_proto::com::digitalasset::canton::crypto::v30::public_key::Key;
     let state = c
-        .download_topology_state(&r.member(), &var("CANTON_RS_EXPECT_SYNCHRONIZER"), token)
+        .download_topology_state(&r.member(), &var("OLTENRS_EXPECT_SYNCHRONIZER"), token)
         .unwrap();
     downloaded::decode(&state)
         .iter()
@@ -322,7 +322,7 @@ pub fn runtime_config(
         timeouts,
         submitter_keys: p1_keys,
         mediator_keys,
-        physical_synchronizer_id: var("CANTON_RS_EXPECT_SYNCHRONIZER"),
+        physical_synchronizer_id: var("OLTENRS_EXPECT_SYNCHRONIZER"),
         peer_encryption_keys: Default::default(),
         topology_change_delay_micros: 250_000,
         follow_topology: false,
@@ -351,7 +351,7 @@ pub fn run_until(
 }
 
 pub fn state_dir(label: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("canton-rs-{}-{label}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("oltenrs-{}-{label}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -364,7 +364,7 @@ pub fn host_consortium_party_vetting(
     name: &str,
     packages: &[String],
 ) -> String {
-    let p1_uid = var("CANTON_RS_MEMBER_P1")
+    let p1_uid = var("OLTENRS_MEMBER_P1")
         .trim_start_matches("PAR::")
         .to_string();
     let proposal = r.shared_party_proposal_with(name, &p1_uid, 2, 1, 1);
@@ -407,7 +407,7 @@ pub fn p1_http(
     body: Option<&serde_json::Value>,
 ) -> (u16, serde_json::Value) {
     use std::io::{Read, Write};
-    let addr = var("CANTON_RS_P1_HTTP");
+    let addr = var("OLTENRS_P1_HTTP");
     let mut stream = std::net::TcpStream::connect(&addr).expect("p1's JSON API is reachable");
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(120)))
@@ -492,8 +492,8 @@ pub fn receive_replay(
         reconstruct_rights,
         match_by_template,
     } = options;
-    let dar = var("CANTON_RS_SPLICE_DAR");
-    let updates_path = var("CANTON_RS_SPLICE_UPDATES");
+    let dar = var("OLTENRS_SPLICE_DAR");
+    let updates_path = var("OLTENRS_SPLICE_UPDATES");
     let world = lf_eval::World::open(std::path::Path::new(&dar)).unwrap();
     let (r, mut c, token) = authenticated(&unique(&format!("r-{label}")));
     let packages = world.package_ids();
@@ -503,8 +503,8 @@ pub fn receive_replay(
         .map(|n| host_consortium_party_vetting(&r, &mut c, &token, n, &packages))
         .collect();
     let p1_keys = p1_signing_keys(&mut c, &r, &token);
-    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("CANTON_RS_MEMBER_M1"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("OLTENRS_MEMBER_M1"));
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let start = c
         .sequencer_time(&r.member(), &synchronizer, Some(&token))
         .unwrap()

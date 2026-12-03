@@ -14,7 +14,7 @@ const COMMAND_TRACKING_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// Maximum size (1 MiB) allowed when reading a PEM CA certificate file from CLI flags (`RT-057`).
 pub const MAX_CA_CERT_BYTES: u64 = 1024 * 1024;
 
-/// The options of the JSON API server (the same for `ledger-json-api` and `canton-rs json-api`).
+/// The options of the JSON API server (the same for `ledger-json-api` and `oltenrs json-api`).
 #[derive(clap::Args, Debug)]
 pub struct ServeArgs {
     /// Bind address
@@ -33,13 +33,13 @@ pub struct ServeArgs {
     #[arg(long, group = "jwt_auth", conflicts_with_all = ["jwt_hmac_secret", "auth_cert"])]
     pub jwt_hmac_secret_file: Option<std::path::PathBuf>,
 
-    /// Start on the database of an official Canton 3.7.2 participant (a libpq or JDBC PostgreSQL URL; prefer `CANTON_RS_OFFICIAL_PG_URL`, the URL holds
+    /// Start on the database of an official Canton 3.7.2 participant (a libpq or JDBC PostgreSQL URL; prefer `OLTENRS_OFFICIAL_PG_URL`, the URL holds
     /// a password): the parties of its topology and their metadata are read, read-only, and are this API's parties, so `GET /v2/parties` lists what the
     /// official participant lists (U-47). Nothing is written to that database.
     #[cfg(feature = "protocol")]
     #[arg(
         long,
-        env = "CANTON_RS_OFFICIAL_PG_URL",
+        env = "OLTENRS_OFFICIAL_PG_URL",
         hide_env_values = true,
         hide = true
     )]
@@ -49,7 +49,7 @@ pub struct ServeArgs {
     /// database the API reads its parties, contracts and history from, and its `http-ledger-api` port is the port with
     /// `--conf-port`. Environment substitutions (`${NAME}`) are read from the environment; what the reader does not know (`include`) is an error.
     #[cfg(feature = "protocol")]
-    #[arg(long, env = "CANTON_RS_CANTON_CONF")]
+    #[arg(long, env = "OLTENRS_CANTON_CONF")]
     pub canton_conf: Option<std::path::PathBuf>,
 
     /// With `--canton-conf`: the participant of the file (default: the only one).
@@ -122,7 +122,7 @@ pub struct ServeArgs {
 
     /// Keep the ledger in PostgreSQL instead (a libpq-style URL; prefer the environment variable, a command line is visible to
     /// other users of the machine)
-    #[arg(long, env = "CANTON_RS_PG_URL", conflicts_with = "store")]
+    #[arg(long, env = "OLTENRS_PG_URL", conflicts_with = "store")]
     pub pg_url: Option<String>,
 
     /// The maximum deduplication duration in seconds: an offset younger than this cannot be pruned (Canton's default: 168 hours)
@@ -133,8 +133,8 @@ pub struct ServeArgs {
     #[arg(long, default_value = "default")]
     pub ledger: String,
 
-    /// Save a checkpoint snapshot every N logged requests (`0` disables auto-checkpointing; `CANTON_RS_SNAPSHOT_EVERY`)
-    #[arg(long, env = "CANTON_RS_SNAPSHOT_EVERY", default_value_t = 0)]
+    /// Save a checkpoint snapshot every N logged requests (`0` disables auto-checkpointing; `OLTENRS_SNAPSHOT_EVERY`)
+    #[arg(long, env = "OLTENRS_SNAPSHOT_EVERY", default_value_t = 0)]
     pub snapshot_every: u64,
 
     /// Put a Rust participant behind the API: register with the synchronizer whose sequencer is at this URL and let it judge every
@@ -186,7 +186,7 @@ pub struct ServeArgs {
     /// Keep the participant in PostgreSQL instead of a directory (a libpq-style URL; prefer the environment variable, a command line is visible
     /// to other users of the machine). One participant of a name runs at a time.
     #[cfg(feature = "protocol")]
-    #[arg(long, env = "CANTON_RS_STATE_PG_URL")]
+    #[arg(long, env = "OLTENRS_STATE_PG_URL")]
     pub state_pg_url: Option<String>,
 
     /// The name of the participant's state inside the database (default: the participant's name).
@@ -195,12 +195,12 @@ pub struct ServeArgs {
     pub state_name: Option<String>,
 
     /// Writes every transaction this API commits to this file as a scan update item, one JSON object per line
-    /// (`canton-rs scan serve --history <file>` answers from it).
+    /// (`oltenrs scan serve --history <file>` answers from it).
     #[arg(long)]
     pub scan_history: Option<PathBuf>,
 
     /// The synchronizer id the scan history states for its updates.
-    #[arg(long, default_value = "canton-rs::synchronizer")]
+    #[arg(long, default_value = "oltenrs::synchronizer")]
     pub scan_synchronizer_id: String,
 
     /// Stream privacy-scoped in-process `CantonExEx` post-commit notifications to this JSONL file without external gRPC polling.
@@ -230,7 +230,7 @@ pub struct ServeArgs {
     /// Deterministic trace sampling ratio in integer basis points (`0..=10000`, default `10000` = 100%; error spans always sampled).
     #[arg(
         long,
-        env = "CANTON_RS_OTEL_SAMPLE_RATIO_BPS",
+        env = "OLTENRS_OTEL_SAMPLE_RATIO_BPS",
         default_value_t = crate::otel::DEFAULT_SAMPLE_RATIO_BPS
     )]
     pub otel_sample_ratio_bps: u32,
@@ -238,7 +238,7 @@ pub struct ServeArgs {
     /// Maximum bounded span queue size for async OTLP batch export (default `2048`; excess spans drop without blocking).
     #[arg(
         long,
-        env = "CANTON_RS_OTEL_MAX_QUEUE_SIZE",
+        env = "OLTENRS_OTEL_MAX_QUEUE_SIZE",
         default_value_t = crate::otel::DEFAULT_MAX_QUEUE_SIZE
     )]
     pub otel_max_queue_size: usize,
@@ -251,11 +251,11 @@ pub struct ServeArgs {
 
     /// With `--official-write`: also write the topology transaction of every party this participant starts to host into the topology store of these databases (a
     /// libpq URL each; the daemon gives those of the synchronizer's sequencer and mediator, whose topology the official participant's requests are judged by).
-    /// `CANTON_RS_OFFICIAL_TOPOLOGY_URLS` (one URL per line) keeps the passwords out of the command line.
+    /// `OLTENRS_OFFICIAL_TOPOLOGY_URLS` (one URL per line) keeps the passwords out of the command line.
     #[arg(
         long,
         hide = true,
-        env = "CANTON_RS_OFFICIAL_TOPOLOGY_URLS",
+        env = "OLTENRS_OFFICIAL_TOPOLOGY_URLS",
         hide_env_values = true,
         value_delimiter = '\n'
     )]
@@ -279,8 +279,8 @@ pub struct ServeArgs {
     #[arg(long)]
     pub admin_port: Option<u16>,
 
-    /// Fixed bearer token protecting the participant Admin API (`--admin-port` / `--with-admin-api`; prefer `CANTON_RS_ADMIN_TOKEN`).
-    #[arg(long, env = "CANTON_RS_ADMIN_TOKEN", hide_env_values = true)]
+    /// Fixed bearer token protecting the participant Admin API (`--admin-port` / `--with-admin-api`; prefer `OLTENRS_ADMIN_TOKEN`).
+    #[arg(long, env = "OLTENRS_ADMIN_TOKEN", hide_env_values = true)]
     pub admin_token: Option<String>,
 
     /// Serve the participant's Admin API on the `admin-api` port of `--canton-conf`. [CANTON-NOTE: LIMITATION] The services of
@@ -298,7 +298,7 @@ pub struct ServeArgs {
     pub with_grpc: bool,
 
     /// What serves the gRPC Ledger API for the service when `--grpc-port` or `--with-grpc` is given: set by the program that links the gRPC server
-    /// (`canton-rs`), not an option.
+    /// (`oltenrs`), not an option.
     #[arg(skip)]
     pub grpc_server: Option<GrpcServer>,
 
@@ -313,6 +313,10 @@ pub struct ServeArgs {
     /// Optional warning sink so binaries surface non-fatal startup warnings even when diagnostic logs are quiet (`4.8`).
     #[arg(skip)]
     pub on_warning: Option<BannerSink>,
+
+    /// Optional binary brand/version label displayed in the startup banner (wired by `oltenrs`).
+    #[arg(skip)]
+    pub runtime_label: Option<String>,
 }
 
 /// Sink for user-facing CLI startup banner lines (wired by binary entrypoints).
@@ -480,13 +484,18 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
     let addr = format!("{}:{port}", args.host);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
 
+    let runtime_label = args
+        .runtime_label
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("oltenrs");
     emit_banner(
         &args.on_banner,
         "============================================================",
     );
     emit_banner(
         &args.on_banner,
-        " Daml Ledger API & JSON API Server (Canton-Rust v3.7.2)    ",
+        format_args!(" Daml Ledger API & JSON API Server ({runtime_label} · Canton v3.7.2)"),
     );
     emit_banner(
         &args.on_banner,
@@ -572,7 +581,7 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
             } else if args.official_write {
                 if !crate::official::has_official_schema(&target)? {
                     return Err(
-                        "The official database has no Canton participant schema (lapi_parameters missing): run canton-rs db migrate --role participant first"
+                        "The official database has no Canton participant schema (lapi_parameters missing): run oltenrs db migrate --role participant first"
                             .into(),
                     );
                 }
@@ -1537,7 +1546,7 @@ mod tests {
 
     #[test]
     fn build_transport_config_rejects_missing_ca_file() {
-        let missing = Path::new("/nonexistent/canton-rs-missing-ca.pem");
+        let missing = Path::new("/nonexistent/oltenrs-missing-ca.pem");
         let err = build_sequencer_transport_config(
             "https://localhost:15501",
             Some(missing),

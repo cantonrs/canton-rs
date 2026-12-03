@@ -153,6 +153,16 @@ pub struct ProtocolVettedState {
     pub packages: Vec<ProtocolVettedPackage>,
 }
 
+/// Snapshot of any participant's (local or remote) active `VettedPackages` mapping on one
+/// connected protocol synchronizer (`G3` / `G4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolParticipantVettedState {
+    pub synchronizer_id: String,
+    pub participant_id: String,
+    pub serial: u64,
+    pub packages: Vec<ProtocolVettedPackage>,
+}
+
 /// Read-only snapshot of party hosting and unconverged proposals on one connected synchronizer (`S-DIAG-004`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProtocolRoutingView {
@@ -489,10 +499,49 @@ pub trait ProtocolCommitter: Send + Sync {
         None
     }
 
+    /// Read-only party-hosting read model across all connected synchronizers (`G1` / `G1b`):
+    /// `party -> synchronizer_id -> Vec<(participant_uid, permission)>`.
+    ///
+    /// [CANTON-NOTE: SEMANTICS] Separate from diagnostics-only [`Self::routing_views`]. Preserves
+    /// all active/onboarding hosting entries (including `Observation` permission) so Ledger API
+    /// party listing and `G8` target resolution match Canton 3.7.2 `PartyStorageBackendTemplate.scala:60-90`.
+    #[allow(
+        clippy::type_complexity,
+        reason = "nested deterministic map keyed by party -> synchronizer -> (uid, permission)"
+    )]
+    fn known_party_hosts(
+        &self,
+    ) -> Option<
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<(String, u8)>>>,
+    > {
+        None
+    }
+
+    /// Returns active `VettedPackages` mappings for ALL participants (local + remote) across all
+    /// connected protocol synchronizers (`G3` / `G4`, Canton 3.7.2 `PackageOps.scala:294-389`).
+    ///
+    /// [CANTON-NOTE: SEMANTICS] Defaults to `None` so non-protocol and mock test committers need
+    /// zero edits and fall back cleanly to `all_vetted_states()` or `V2State.packages`.
+    fn known_vetted_packages(&self) -> Option<Vec<ProtocolParticipantVettedState>> {
+        None
+    }
+
+    /// Real `(alias, logical_synchronizer_id)` pairs for every protocol node backing this
+    /// committer (`G4` / `G5`), even when single-node `synchronizers()` omits default aliases.
+    fn protocol_connected_synchronizers(&self) -> Option<Vec<(String, String)>> {
+        None
+    }
+
     /// Read-only synchronizer limit context (`max_request_size`, rate-limit enforcement, and participant
     /// available traffic snapshot) for `POST /_simulate` (`S-SIM-003` + `S-SIM-004`).
     fn simulation_limit_context(&self, _at_micros: i64) -> Option<SimulationLimitContext> {
         None
+    }
+
+    /// Whether the backing protocol runtime emits effective-time `TopologyTransaction` diffs
+    /// via `SharedNode::on_topology` / `take_unshown_topology` (`U-75`).
+    fn emits_runtime_topology_events(&self) -> bool {
+        false
     }
 }
 

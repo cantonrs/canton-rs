@@ -61,15 +61,14 @@ const MAX_MOCK_MSG_BYTES: usize = 64 * 1024 * 1024;
 /// Generates a CA and a leaf certificate for `DNS:localhost,IP:127.0.0.1` using `openssl`.
 /// Returns `(ca_pem, leaf_cert_pem, leaf_key_pkcs8_pem)`.
 fn generate_test_certs(label: &str) -> (String, String, String) {
-    let dir =
-        std::env::temp_dir().join(format!("canton-rs-s006-tls-{}-{label}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("oltenrs-s006-tls-{}-{label}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp cert dir");
     let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
     write(
         "ca.cnf",
         "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = v3_ca\n\
-         [dn]\nCN = canton-rs-s006-test-ca\n\
+         [dn]\nCN = oltenrs-s006-test-ca\n\
          [v3_ca]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\n",
     );
     write(

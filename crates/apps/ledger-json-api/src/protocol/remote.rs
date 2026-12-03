@@ -43,12 +43,36 @@ impl NodeCommitter {
                 .applied_shown(request_id)
                 .map_err(|e| format!("transaction {request_id} could not be marked shown: {e}"))?;
         }
+        let remote_service = std::sync::Arc::clone(&service);
         self.node.on_remote(Box::new(move |tx| {
             let applied = remote_applied(&node, &recorder, tx);
-            service.apply_remote(applied).map_err(|e| {
+            remote_service.apply_remote(applied).map_err(|e| {
                 format!("a transaction of another participant could not be shown: {e}")
             })
         }));
+        // [CANTON-NOTE: INVARIANT] Replay unshown effective topology diffs across EVERY
+        // synchronizer node (`self.all_nodes()`) and fail closed on persistence errors before
+        // installing live `on_topology` handlers (U-75 / M-021).
+        for shared in self.all_nodes() {
+            let unshown_topo = shared.take_unshown_topology().map_err(|e| {
+                format!("the topology transactions not shown yet could not be read: {e}")
+            })?;
+            for tx in unshown_topo {
+                let effective_at = tx.effective_time_micros;
+                crate::v2_topology_events::record_effective_topology_transaction(&service, tx)
+                    .map_err(|e| {
+                        format!("a topology transaction not shown before could not be shown: {e}")
+                    })?;
+                shared.applied_topology_shown(effective_at).map_err(|e| {
+                    format!("topology transaction at {effective_at} could not be marked shown: {e}")
+                })?;
+            }
+            let topo_service = std::sync::Arc::clone(&service);
+            shared.on_topology(Box::new(move |tx| {
+                crate::v2_topology_events::record_effective_topology_transaction(&topo_service, tx)
+                    .map(|_| ())
+            }));
+        }
         Ok(())
     }
 }
@@ -203,7 +227,7 @@ mod tests {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "canton_rs_proto_remote_{label}_{}_{}_{}",
+            "oltenrs_proto_remote_{label}_{}_{}_{}",
             std::process::id(),
             seq,
             std::time::SystemTime::now()

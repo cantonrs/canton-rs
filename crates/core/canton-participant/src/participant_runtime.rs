@@ -100,6 +100,30 @@ impl ToSend {
     }
 }
 
+/// Party-to-participant authorization change kind emitted at effective time (`Update.scala:146-156`, U-75).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum EffectivePartyAuthKind {
+    Added(i32),
+    ChangedTo(i32),
+    Revoked,
+    Onboarding(i32),
+}
+
+/// One party-to-participant authorization diff event (`TopologyEvent.PartyToParticipantAuthorization`, U-75).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EffectivePartyAuthEvent {
+    pub party_id: String,
+    pub participant_id: String,
+    pub kind: EffectivePartyAuthKind,
+}
+
+/// Party authorization diffs that took effect at `effective_time_micros` on a synchronizer (U-75).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EffectiveTopologyTransaction {
+    pub effective_time_micros: i64,
+    pub events: Vec<EffectivePartyAuthEvent>,
+}
+
 /// What one event led to.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Step {
@@ -112,6 +136,8 @@ pub struct Step {
     pub notes: Vec<String>,
     /// An envelope of the event was a topology broadcast: the synchronizer's state may have changed.
     pub topology_changed: bool,
+    /// Party-to-participant authorization diffs that became effective before this event's time (U-75).
+    pub topology_effective: Vec<EffectiveTopologyTransaction>,
     /// `(message id, sequencing time)` when the event is this participant's own submission coming back: the sequencing time is the request
     /// id the verdict will be about.
     pub own_requests: Vec<(String, i64)>,
@@ -571,6 +597,7 @@ impl Runtime {
             self.in_flight
                 .observe(&step, event.timestamp_micros, &self.config.timeouts)?;
         self.outbox.keep(&step.applied)?;
+        self.outbox.keep_topology(&step.topology_effective)?;
         let limit = self.max_request_size();
         self.set_cursor(
             event.timestamp_micros,
@@ -891,17 +918,31 @@ impl Runtime {
             .partition(|(at, _)| *at < now);
         self.pending_topology = later;
         if let Some(tracker) = self.tracker.as_mut() {
-            // the transactions of one event (one broadcast) take effect together and are one batch
-            let mut batch_at = None;
-            for (at, stored) in &due {
-                if batch_at != Some(*at) {
-                    tracker.end_batch();
-                    tracker.begin_batch();
-                    batch_at = Some(*at);
-                }
-                step.notes.push(tracker.apply_stored(stored));
+            // [CANTON-NOTE: SEMANTICS] Group due transactions by `effective_at` and diff
+            // `all_party_can_host()` across each effective-time batch (`TopologyTransactionDiff.scala:41-110`,
+            // `ParticipantTopologyTerminateProcessing.scala:117-135`) so party authorization events are
+            // emitted once at effective time in canonical sorted `(party_id, participant_id)` order.
+            let mut by_effective: std::collections::BTreeMap<i64, Vec<Vec<u8>>> =
+                std::collections::BTreeMap::new();
+            for (at, stored) in due {
+                by_effective.entry(at).or_default().push(stored);
             }
-            tracker.end_batch();
+            for (effective_at, batch) in &by_effective {
+                let before = tracker.all_party_can_host();
+                tracker.begin_batch();
+                for stored in batch {
+                    step.notes.push(tracker.apply_stored(stored));
+                }
+                tracker.end_batch();
+                let after = tracker.all_party_can_host();
+                let events = diff_party_can_host(&before, &after);
+                if !events.is_empty() {
+                    step.topology_effective.push(EffectiveTopologyTransaction {
+                        effective_time_micros: *effective_at,
+                        events,
+                    });
+                }
+            }
         }
         if let Some(tracker) = &self.tracker {
             // the keys follow the topology too: a participant that joins is trusted from its key mapping on
@@ -1150,9 +1191,14 @@ impl Runtime {
                     ) {
                         let mut step = Step::default();
                         self.apply_due_topology(now, &mut step);
-                        if !step.notes.is_empty() {
+                        if !step.notes.is_empty() || !step.topology_effective.is_empty() {
                             step.topology_changed = true;
+                            self.outbox.keep_topology(&step.topology_effective)?;
+                            let done = stop(&step);
                             steps.push(step);
+                            if done {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1327,6 +1373,80 @@ fn submitter_keys(
         }
         _ => configured.to_vec(),
     }
+}
+
+/// Computes deterministic `Added`, `Onboarding`, `ChangedTo`, and `Revoked` authorization events
+/// across two `all_party_can_host()` snapshots (`party -> participant_uid -> (permission, is_onboarding)`).
+///
+/// [CANTON-NOTE: SEMANTICS] Mirrors Canton 3.7.2 `TopologyTransactionDiff.scala:48-74`:
+/// - Absent before & active (`!onboarding_after`) -> `Added(new_perm)`
+/// - Absent before & onboarding (`onboarding_after`) -> `Onboarding(new_perm)`
+/// - Onboarding before & active now -> `Added(new_perm)` (and `ChangedTo(new_perm)` if `old_perm != new_perm`)
+/// - Present before & present after with `old_perm != new_perm` -> `ChangedTo(new_perm)`
+/// - Present before & absent after -> `Revoked`
+fn diff_party_can_host(
+    before: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, (i32, bool)>>,
+    after: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, (i32, bool)>>,
+) -> Vec<EffectivePartyAuthEvent> {
+    let mut events = Vec::new();
+    let parties: std::collections::BTreeSet<&str> = before
+        .keys()
+        .chain(after.keys())
+        .map(String::as_str)
+        .collect();
+    for party in parties {
+        let before_hosts = before.get(party);
+        let after_hosts = after.get(party);
+        let participants: std::collections::BTreeSet<&str> = before_hosts
+            .into_iter()
+            .flat_map(|m| m.keys())
+            .chain(after_hosts.into_iter().flat_map(|m| m.keys()))
+            .map(String::as_str)
+            .collect();
+        for participant in participants {
+            match (
+                before_hosts.and_then(|m| m.get(participant)),
+                after_hosts.and_then(|m| m.get(participant)),
+            ) {
+                (None, Some(&(new_perm, onboarding_after))) => {
+                    events.push(EffectivePartyAuthEvent {
+                        party_id: party.to_string(),
+                        participant_id: participant.to_string(),
+                        kind: if onboarding_after {
+                            EffectivePartyAuthKind::Onboarding(new_perm)
+                        } else {
+                            EffectivePartyAuthKind::Added(new_perm)
+                        },
+                    });
+                }
+                (Some(&(old_perm, onboarding_before)), Some(&(new_perm, onboarding_after))) => {
+                    if onboarding_before && !onboarding_after {
+                        events.push(EffectivePartyAuthEvent {
+                            party_id: party.to_string(),
+                            participant_id: participant.to_string(),
+                            kind: EffectivePartyAuthKind::Added(new_perm),
+                        });
+                    }
+                    if old_perm != new_perm {
+                        events.push(EffectivePartyAuthEvent {
+                            party_id: party.to_string(),
+                            participant_id: participant.to_string(),
+                            kind: EffectivePartyAuthKind::ChangedTo(new_perm),
+                        });
+                    }
+                }
+                (Some(_), None) => {
+                    events.push(EffectivePartyAuthEvent {
+                        party_id: party.to_string(),
+                        participant_id: participant.to_string(),
+                        kind: EffectivePartyAuthKind::Revoked,
+                    });
+                }
+                (None, None) => {}
+            }
+        }
+    }
+    events
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Real-PG integration tests for Cold Archive provenance (R-3), complete `FirstUnsafeOffsetComputation`
 //! pruning safety (R-4), and `db takeover` check-before-commit ordering (R-18f).
 //!
-//! Needs a PostgreSQL server (`CANTON_RS_PG_URL`) and the built `canton-rs` binary for CLI takeover/archive tests.
+//! Needs a PostgreSQL server (`OLTENRS_PG_URL`) and the built `oltenrs` binary for CLI takeover/archive tests.
 //! Compiled only with `--features pg-tests` and executed by `scripts/verify-pg-migrate.sh`.
 #![cfg(feature = "pg-tests")]
 
@@ -21,19 +21,19 @@ fn root() -> PathBuf {
 }
 
 fn pg_url() -> String {
-    std::env::var("CANTON_RS_PG_URL").expect("CANTON_RS_PG_URL must point at a PostgreSQL server")
+    std::env::var("OLTENRS_PG_URL").expect("OLTENRS_PG_URL must point at a PostgreSQL server")
 }
 
-fn canton_rs_bin() -> PathBuf {
+fn oltenrs_bin() -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     let target_debug = exe
         .parent()
         .and_then(|p| p.parent())
         .expect("target/debug dir");
-    let bin = target_debug.join("canton-rs");
+    let bin = target_debug.join("oltenrs");
     assert!(
         bin.exists(),
-        "canton-rs binary not found at {}; run `cargo build -p canton-rs` before running pg_prune_archive",
+        "oltenrs binary not found at {}; run `cargo build -p oltenrs` before running pg_prune_archive",
         bin.display()
     );
     bin
@@ -486,7 +486,7 @@ fn strip_url_password(url: &str) -> (String, String) {
 
 #[test]
 fn r18f_takeover_checks_prune_safety_before_committing_archive_cid() {
-    let bin = canton_rs_bin();
+    let bin = oltenrs_bin();
     let (scratch, mut client) = Scratch::new();
     let _ids = seed_safe_canton_db(&mut client, 36);
 
@@ -508,7 +508,7 @@ fn r18f_takeover_checks_prune_safety_before_committing_archive_cid() {
     let alice = "alice::1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     drop(client);
 
-    let tmp = std::env::temp_dir().join(format!("canton_rs_r18f_pw_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("oltenrs_r18f_pw_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("mkdir");
     let (redacted_url, pw) = strip_url_password(&scratch.url);
@@ -532,7 +532,7 @@ fn r18f_takeover_checks_prune_safety_before_committing_archive_cid() {
             "5",
         ])
         .output()
-        .expect("run canton-rs db takeover");
+        .expect("run oltenrs db takeover");
 
     let _ = std::fs::remove_dir_all(&tmp);
 
@@ -565,12 +565,12 @@ fn r18f_takeover_checks_prune_safety_before_committing_archive_cid() {
 
 #[test]
 fn r3_two_step_jsonl_then_pg_prune_archive_refuses_mixed_archive_dir() {
-    let bin = canton_rs_bin();
+    let bin = oltenrs_bin();
     let (scratch, mut client) = Scratch::new();
     let ids = seed_safe_canton_db(&mut client, 36);
     drop(client);
 
-    let tmp = std::env::temp_dir().join(format!("canton_rs_r3_e2e_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("oltenrs_r3_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("mkdir");
     let arch_dir = tmp.join("cold");

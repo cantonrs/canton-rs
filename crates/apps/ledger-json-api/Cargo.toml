@@ -1,8 +1,8 @@
 [package]
 name = "ledger-json-api"
-version = "0.9.2"
+version = "0.9.4"
 edition = "2021"
-description = "Daml Ledger API and JSON API implementation for canton-rust"
+description = "Daml Ledger API and JSON API implementation for oltenrs"
 license = "Apache-2.0"
 
 [[bin]]
@@ -10,7 +10,7 @@ name = "ledger-json-api"
 path = "src/bin/server.rs"
 
 [features]
-# tests/store_pg.rs needs a PostgreSQL server (CANTON_RS_PG_URL); see scripts/verify-pg-store.sh
+# tests/store_pg.rs needs a PostgreSQL server (OLTENRS_PG_URL); see scripts/verify-pg-store.sh
 pg-tests = []
 # a participant behind the service: transactions are judged by the Rust protocol (src/protocol.rs; needs the sequencer client)
 protocol = ["dep:canton-participant"]

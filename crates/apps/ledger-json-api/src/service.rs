@@ -59,9 +59,10 @@ pub(crate) use types::{
 };
 pub use types::{
     ApiError, DarPackageInfo, GenericContract, HostedParty, LfPackage, PackagesResponse,
-    ProtocolCommitter, ProtocolRoutingView, ProtocolVettedPackage, ProtocolVettedState,
-    ReassignCommand, ReassignOutcome, RemoteApplied, RemoteCreated, RemoteTxEvent,
-    RemoteTxExercise, SignedTopologyRecord, SimulationLimitContext, TransactionCommit,
+    ProtocolCommitter, ProtocolParticipantVettedState, ProtocolRoutingView, ProtocolVettedPackage,
+    ProtocolVettedState, ReassignCommand, ReassignOutcome, RemoteApplied, RemoteCreated,
+    RemoteTxEvent, RemoteTxExercise, SignedTopologyRecord, SimulationLimitContext,
+    TransactionCommit,
 };
 
 /// Default maximum concurrent `POST /_simulate` requests per service (`RT-020`).
@@ -93,6 +94,8 @@ pub struct ExecutionService {
     /// Contract id -> the stamp of the commit that consumed it.
     pub(crate) consumed_at: RwLock<HashMap<String, u64>>,
     pub(crate) lf_packages: RwLock<Vec<Arc<LfPackage>>>,
+    /// Evaluation worlds linked across every loaded DAR, per main package id (`M-018`, see [`Self::exec_world`]).
+    pub(crate) linked_worlds: dar_loader::LinkedWorlds,
     pub(crate) generic_contracts: RwLock<HashMap<String, GenericContract>>,
     pub(crate) creation_seq_counter: AtomicU64,
     pub(crate) v2: crate::v2::V2State,
@@ -187,6 +190,7 @@ impl ExecutionService {
             clock: AtomicU64::new(0),
             consumed_at: RwLock::new(HashMap::new()),
             lf_packages: RwLock::new(Vec::new()),
+            linked_worlds: Default::default(),
             generic_contracts: RwLock::new(HashMap::new()),
             creation_seq_counter: AtomicU64::new(1),
             v2,
@@ -255,6 +259,7 @@ impl ExecutionService {
             clock: AtomicU64::new(0),
             consumed_at: RwLock::new(HashMap::new()),
             lf_packages: RwLock::new(Vec::new()),
+            linked_worlds: Default::default(),
             generic_contracts: RwLock::new(HashMap::new()),
             creation_seq_counter: AtomicU64::new(1),
             v2: crate::v2::V2State::default(),
@@ -391,6 +396,7 @@ impl ExecutionService {
             clock: AtomicU64::new(0),
             consumed_at: RwLock::new(HashMap::new()),
             lf_packages: RwLock::new(lf_packages),
+            linked_worlds: Default::default(),
             generic_contracts: RwLock::new(generic_contracts),
             creation_seq_counter: AtomicU64::new(creation_seq),
             v2,
@@ -1065,6 +1071,41 @@ impl ExecutionService {
             .unwrap_or_default()
     }
 
+    /// Returns authoritative topology vetting states for ALL participants (local + remote) across
+    /// all connected protocol synchronizers (`None` in non-protocol / mock mode).
+    pub fn protocol_known_vetted_packages(&self) -> Option<Vec<ProtocolParticipantVettedState>> {
+        let committer = self.committer.read().ok().and_then(|c| c.clone())?;
+        if let Some(states) = committer.known_vetted_packages() {
+            return Some(states);
+        }
+        let local_states = committer.all_vetted_states();
+        if local_states.is_empty() {
+            return None;
+        }
+        let participant_id = committer
+            .participant_id()
+            .unwrap_or_else(|| self.v2_state().participant_id());
+        Some(
+            local_states
+                .into_iter()
+                .map(|s| ProtocolParticipantVettedState {
+                    synchronizer_id: s.synchronizer_id,
+                    participant_id: participant_id.clone(),
+                    serial: s.serial,
+                    packages: s.packages,
+                })
+                .collect(),
+        )
+    }
+
+    /// Real `(alias, logical_synchronizer_id)` pairs from the attached protocol committer, if any.
+    pub(crate) fn protocol_connected_synchronizers(&self) -> Option<Vec<(String, String)>> {
+        self.committer.read().ok().and_then(|c| {
+            c.as_ref()
+                .and_then(|c| c.protocol_connected_synchronizers())
+        })
+    }
+
     /// Number of pending topology changes waiting to become effective in the protocol runtime.
     pub fn pending_topology_changes(&self) -> usize {
         self.committer
@@ -1088,6 +1129,15 @@ impl ExecutionService {
             .lock()
             .map(|p| p.clone())
             .unwrap_or_default()
+    }
+
+    /// Whether the attached protocol committer emits effective-time `TopologyTransaction` updates.
+    pub fn emits_runtime_topology_events(&self) -> bool {
+        self.committer
+            .read()
+            .ok()
+            .and_then(|c| c.as_ref().map(|c| c.emits_runtime_topology_events()))
+            .unwrap_or(false)
     }
 
     /// The synchronizer's party for `hint`, when there is a synchronizer behind the service.
@@ -1160,6 +1210,7 @@ impl ExecutionService {
                 }
             }
             u.sort_by_key(|x| x.offset);
+            state.seed_recorded_topology_times(&u);
         }
         if let Ok(mut c) = state.completions.lock() {
             for item in completions {
@@ -1303,7 +1354,7 @@ impl ExecutionService {
         }
     }
 
-    /// Writes every transaction this service commits to `recorder` (the update history `canton-rs scan serve` answers from).
+    /// Writes every transaction this service commits to `recorder` (the update history `oltenrs scan serve` answers from).
     pub fn set_update_recorder(&self, recorder: Arc<crate::history::UpdateRecorder>) {
         if let Ok(mut r) = self.recorder.write() {
             *r = Some(recorder);
@@ -1333,6 +1384,32 @@ impl ExecutionService {
         if let Ok(mut c) = self.committer.write() {
             *c = Some(committer);
         }
+    }
+
+    /// Read-only party-hosting read model across all connected protocol synchronizers (`G1` / `G1b`):
+    /// `party -> synchronizer_id -> Vec<(participant_uid, permission)>`.
+    #[allow(
+        clippy::type_complexity,
+        reason = "nested deterministic map keyed by party -> synchronizer -> (uid, permission)"
+    )]
+    pub(crate) fn known_party_hosts(
+        &self,
+    ) -> Option<
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<(String, u8)>>>,
+    > {
+        self.committer
+            .read()
+            .ok()
+            .and_then(|c| c.as_ref().and_then(|c| c.known_party_hosts()))
+    }
+
+    /// Effective local participant UID (`name::namespace`), preferring the attached protocol committer.
+    pub(crate) fn effective_participant_id(&self) -> String {
+        self.committer
+            .read()
+            .ok()
+            .and_then(|c| c.as_ref().and_then(|c| c.participant_id()))
+            .unwrap_or_else(|| self.v2_state().participant_id())
     }
 
     /// Read-only snapshot of `(local_participant_id, routing_views)` for `POST /_diagnose/routing` (`S-DIAG-004`).

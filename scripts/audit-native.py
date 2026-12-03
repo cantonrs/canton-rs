@@ -6,13 +6,13 @@
 
 The checks, one per condition of the gate (JVM-free, no foreign helper, native code accounted for, one executable with every role):
 
-  libraries  every shared library each product binary links is the operating system's (`canton-rs localnet audit --binary`; no JVM library).
+  libraries  every shared library each product binary links is the operating system's (`oltenrs localnet audit --binary`; no JVM library).
   spawns     the product crates start no process except those in tests/oracle/native-audit/allowed-exec.tsv (a source scan of every crate the
              product binaries depend on, for `Command::new` and `process::Command`). An allowed entry nothing uses any more fails too.
   native     the crates in the product's dependency closure that bring C code (a `links` key, or a build dependency on `cc` or `cmake`) are
              exactly those of tests/oracle/native-audit/allowed-native.tsv, each with its reason.
-  roles      for each role of the product, the one executable `canton-rs` serves it: its serving command opens a port. A role no command of
-             `canton-rs` serves, or whose command prints a status and exits, is not served.
+  roles      for each role of the product, the one executable `oltenrs` serves it: its serving command opens a port. A role no command of
+             `oltenrs` serves, or whose command prints a status and exits, is not served.
 
 Nothing here prints a constant: every line comes from a measurement.
 """
@@ -20,7 +20,7 @@ import json, os, re, socket, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AUDIT = os.path.join(ROOT, "tests/oracle/native-audit")
-PRODUCT_BINARIES = ["canton-rs", "rust-sequencer", "ledger-json-api", "ledger-grpc-server"]
+PRODUCT_BINARIES = ["oltenrs", "rust-sequencer", "ledger-json-api", "ledger-grpc-server"]
 # the roles of the product and the command of the one executable that serves each (`{port}` is a free port); None: no such command
 ROLES = [
     ("sequencer", ["sequencer", "run", "--port", "{port}"]),
@@ -49,14 +49,14 @@ def table(path):
 
 
 # ---- libraries ----------------------------------------------------------------------------------------------------------------------
-def libraries(binaries, canton_rs):
+def libraries(binaries, oltenrs_bin):
     problems = []
     for name in binaries:
         path = os.path.join(ROOT, "target/debug", name)
         if not os.path.exists(path):
             problems.append(f"{name}: not built")
             continue
-        out = run([canton_rs, "localnet", "audit", "--binary", path])
+        out = run([oltenrs_bin, "localnet", "audit", "--binary", path])
         linked = [l.strip() for l in out.stdout.splitlines() if l.strip().startswith("links ")]
         print(f"   {name}: {len(linked)} libraries, " + ("all system" if out.returncode == 0 else "FOREIGN"))
         if out.returncode != 0:
@@ -70,7 +70,7 @@ def product_crates():
     meta = json.loads(run(["cargo", "metadata", "--format-version", "1", "--offline", "--filter-platform", host], cwd=ROOT).stdout)
     by_id = {p["id"]: p for p in meta["packages"]}
     resolve = {n["id"]: n for n in meta["resolve"]["nodes"]}
-    roots = [p["id"] for p in meta["packages"] if p["name"] in {"canton-rs", "canton-sequencer-server", "ledger-json-api", "ledger-grpc-api"}]
+    roots = [p["id"] for p in meta["packages"] if p["name"] in {"oltenrs", "canton-sequencer-server", "ledger-json-api", "ledger-grpc-api"}]
     seen, stack = set(), list(roots)
     while stack:
         i = stack.pop()
@@ -200,14 +200,14 @@ def stop(child):
             child.kill()
 
 
-def serves(canton_rs, argv):
+def serves(oltenrs_bin, argv):
     port = free_port()
     sequencer = None
     seq_url = ""
     statedir = tempfile.mkdtemp(prefix="audit-state-") if any("{statedir}" in a for a in argv) else ""
     if any("{sequencer}" in a for a in argv):
         seq_port = free_port()
-        seq_argv = [canton_rs, "sequencer", "run", "--bind", "127.0.0.1", "--port", str(seq_port), "--name", "auditsync"]
+        seq_argv = [oltenrs_bin, "sequencer", "run", "--bind", "127.0.0.1", "--port", str(seq_port), "--name", "auditsync"]
         sequencer = subprocess.Popen(seq_argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if not wait_open(seq_port, sequencer):
             stop(sequencer)
@@ -219,11 +219,11 @@ def serves(canton_rs, argv):
             for step in (["mediator", "init", "--state-dir", statedir],
                          ["mediator", "onboarding", "--state-dir", statedir, "--out", onboarding],
                          ["sequencer", "add-mediator", "--sequencer-url", seq_url, "--onboarding", onboarding, "--group", "0", "--replace"]):
-                if subprocess.run([canton_rs] + step, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+                if subprocess.run([oltenrs_bin] + step, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
                     stop(sequencer)
                     return False
     args = [a.replace("{port}", str(port)).replace("{sequencer}", seq_url).replace("{statedir}", statedir) for a in argv]
-    child = subprocess.Popen([canton_rs] + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=ROOT)
+    child = subprocess.Popen([oltenrs_bin] + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=ROOT)
     try:
         # a participant joins the synchronizer first (about a second), then listens
         return wait_open(port, child, tries=300)
@@ -232,32 +232,32 @@ def serves(canton_rs, argv):
         stop(sequencer)
 
 
-def roles(canton_rs, table):
+def roles(oltenrs_bin, table):
     problems = []
     for role, argv in table:
         if argv is None:
-            print(f"   {role}: no command of canton-rs serves it")
-            problems.append(f"{role}: no command of canton-rs serves it")
-        elif serves(canton_rs, argv):
-            print(f"   {role}: `canton-rs {' '.join(argv[:2])}` listens")
+            print(f"   {role}: no command of oltenrs serves it")
+            problems.append(f"{role}: no command of oltenrs serves it")
+        elif serves(oltenrs_bin, argv):
+            print(f"   {role}: `oltenrs {' '.join(argv[:2])}` listens")
         else:
-            print(f"   {role}: `canton-rs {' '.join(argv[:2])}` does not listen")
-            problems.append(f"{role}: `canton-rs {' '.join(argv[:2])}` opens no port")
+            print(f"   {role}: `oltenrs {' '.join(argv[:2])}` does not listen")
+            problems.append(f"{role}: `oltenrs {' '.join(argv[:2])}` opens no port")
     return problems
 
 
 # ---- the product --------------------------------------------------------------------------------------------------------------------
 def audit():
-    canton_rs = os.path.join(ROOT, "target/debug/canton-rs")
-    build = run(["cargo", "build", "-q", "--offline", "-p", "canton-rs", "-p", "canton-sequencer-server", "-p", "ledger-json-api", "-p", "ledger-grpc-api"], cwd=ROOT)
+    oltenrs_bin = os.path.join(ROOT, "target/debug/oltenrs")
+    build = run(["cargo", "build", "-q", "--offline", "-p", "oltenrs", "-p", "canton-sequencer-server", "-p", "ledger-json-api", "-p", "ledger-grpc-api"], cwd=ROOT)
     if build.returncode != 0:
         sys.exit("the product does not build:\n" + build.stderr)
     failed = {}
     for name, check in [
-        ("libraries", lambda: libraries(PRODUCT_BINARIES, canton_rs)),
+        ("libraries", lambda: libraries(PRODUCT_BINARIES, oltenrs_bin)),
         ("spawns", lambda: spawns(ROOT, table(os.path.join(AUDIT, "allowed-exec.tsv")))),
         ("native", lambda: native(table(os.path.join(AUDIT, "allowed-native.tsv")))),
-        ("roles", lambda: roles(canton_rs, ROLES)),
+        ("roles", lambda: roles(oltenrs_bin, ROLES)),
     ]:
         print(f"== {name}")
         problems = check()
@@ -273,7 +273,7 @@ def audit():
 
 # ---- self test: every check fails on a planted violation ---------------------------------------------------------------------------
 def selftest():
-    canton_rs = os.path.join(ROOT, "target/debug/canton-rs")
+    oltenrs_bin = os.path.join(ROOT, "target/debug/oltenrs")
     ok = True
 
     def expect(label, problems, wanted):
@@ -284,13 +284,13 @@ def selftest():
 
     print("== libraries: a binary that links a JVM library is refused")
     with tempfile.TemporaryDirectory() as d:
-        # canton-rs's own parser, on the output of the platform's tool for a library list that names libjvm: its unit test; here the
+        # oltenrs's own parser, on the output of the platform's tool for a library list that names libjvm: its unit test; here the
         # tool's refusal of a file that is no binary must also be an error and never a pass
         junk = os.path.join(d, "not-a-binary")
         open(junk, "w").write("x")
-        out = run([canton_rs, "localnet", "audit", "--binary", junk])
+        out = run([oltenrs_bin, "localnet", "audit", "--binary", junk])
         expect("a file that is no binary", [out.stderr] if out.returncode != 0 else [], "fail")
-    out = run(["cargo", "test", "-q", "--offline", "-p", "canton-rs", "--bin", "canton-rs", "libraries_are_read_and_a_foreign_one_is_found"], cwd=ROOT)
+    out = run(["cargo", "test", "-q", "--offline", "-p", "oltenrs", "--bin", "oltenrs", "libraries_are_read_and_a_foreign_one_is_found"], cwd=ROOT)
     expect("libjvm in the library list (unit test of the classifier)", [] if out.returncode == 0 else [out.stdout[-200:]], "pass")
 
     print("== spawns: a source that starts a process and is not allowed")
@@ -309,9 +309,9 @@ def selftest():
     expect("a stale entry", native({**table(os.path.join(AUDIT, "allowed-native.tsv")), "nothing-sys": "x"}), "fail")
 
     print("== roles: a command that prints and exits, and a role no command serves")
-    expect("mediator (prints a status and exits)", roles(canton_rs, [("mediator", ["mediator", "run", "--port", "{port}"])]), "fail")
-    expect("a role without a command", roles(canton_rs, [("none", None)]), "fail")
-    expect("sequencer (serves)", roles(canton_rs, [("sequencer", ["sequencer", "run", "--port", "{port}"])]), "pass")
+    expect("mediator (prints a status and exits)", roles(oltenrs_bin, [("mediator", ["mediator", "run", "--port", "{port}"])]), "fail")
+    expect("a role without a command", roles(oltenrs_bin, [("none", None)]), "fail")
+    expect("sequencer (serves)", roles(oltenrs_bin, [("sequencer", ["sequencer", "run", "--port", "{port}"])]), "pass")
     return ok
 
 

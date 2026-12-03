@@ -29,17 +29,30 @@ pub fn block_bft_time(canonical_commit_timestamps: &[i64], previous_block_bft_ti
         .max(previous_block_bft_time + MINIMUM_BLOCK_TIME_GRANULARITY_MICROS)
 }
 
+/// First block BFT time when no previous block is stored (`OutputModule.scala:1558-1563`):
+/// `BftTime.blockBftTime(canonicalCommitSet, CantonTimestamp.Epoch)`, enforcing the `Epoch + 1ms`
+/// (`1_000` microseconds) lower bound.
+pub fn first_block_bft_time(canonical_commit_timestamps: &[i64]) -> i64 {
+    block_bft_time(canonical_commit_timestamps, 0)
+}
+
 /// `requestBftTime`: the time of the request at `transaction_index` in the block.
 pub fn request_bft_time(block_bft_time: i64, transaction_index: usize) -> i64 {
     block_bft_time + REQUEST_TIME_GRANULARITY_MICROS * transaction_index as i64
 }
 
 /// `epochEndBftTime`: the time of the last request of the last block of an epoch, or the time of the block when it has none.
-pub fn epoch_end_bft_time(epoch_last_block_bft_time: i64, epoch_last_block_request_count: usize) -> i64 {
+pub fn epoch_end_bft_time(
+    epoch_last_block_bft_time: i64,
+    epoch_last_block_request_count: usize,
+) -> i64 {
     if epoch_last_block_request_count == 0 {
         epoch_last_block_bft_time
     } else {
-        request_bft_time(epoch_last_block_bft_time, epoch_last_block_request_count - 1)
+        request_bft_time(
+            epoch_last_block_bft_time,
+            epoch_last_block_request_count - 1,
+        )
     }
 }
 

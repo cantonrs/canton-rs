@@ -59,7 +59,11 @@ impl Sequencer {
             .members()
             .into_iter()
             .map(|member| SequencerMemberStatus {
-                registered_at: first.get(&member).copied().unwrap_or(now),
+                registered_at: first
+                    .get(&member)
+                    .copied()
+                    .or_else(|| self.member_registered_timestamp(&member))
+                    .unwrap_or(now),
                 last_acknowledged: acks.get(&member).copied(),
                 enabled: !self.inner.registry.is_disabled(&member),
                 member,
@@ -67,7 +71,12 @@ impl Sequencer {
             .collect();
         SequencerPruningStatus {
             now,
-            earliest_event_timestamp: first.values().copied().min().unwrap_or(now),
+            earliest_event_timestamp: first
+                .values()
+                .copied()
+                .min()
+                .or_else(|| self.lower_bound_micros())
+                .unwrap_or(now),
             members,
         }
     }
@@ -115,6 +124,7 @@ impl Sequencer {
                 .rewrite(|lines| prune_lines(lines, at))
                 .map_err(|e| format!("the journal could not be rewritten: {e}"))?;
         }
+        self.advance_lower_bound_on_prune(at);
         Ok(format!("Removed {removed} events before {}", iso_utc(at)))
     }
 

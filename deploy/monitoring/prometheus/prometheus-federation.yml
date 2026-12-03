@@ -8,21 +8,21 @@ rule_files:
   - /etc/prometheus/alerts.yml
 
 scrape_configs:
-  - job_name: "canton-rs-consortium-az1"
+  - job_name: "oltenrs-consortium-az1"
     static_configs:
       - targets: ["host.docker.internal:9464"]
         labels:
           cluster: "az-seoul-1"
           institution: "sync-consortium"
 
-  - job_name: "canton-rs-bank-a-vpc"
+  - job_name: "oltenrs-bank-a-vpc"
     static_configs:
       - targets: ["host.docker.internal:19464"]
         labels:
           cluster: "vpc-bank-a"
           institution: "bank-a"
 
-  - job_name: "canton-rs-sec-b-vpc"
+  - job_name: "oltenrs-sec-b-vpc"
     static_configs:
       - targets: ["host.docker.internal:29464"]
         labels:

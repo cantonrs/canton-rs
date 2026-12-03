@@ -260,7 +260,7 @@ fn run_unassign_then_restart_and_assign(strip_stored_unassignments: bool) -> (u1
     let (url_a, url_b) = (start("syncA"), start("syncB"));
     let dar = root().join("contracts/target/sample-contract.dar");
     let state_dir = std::env::temp_dir().join(format!(
-        "canton_rs_r6e_no_synth_{strip_stored_unassignments}_{}_{}",
+        "oltenrs_r6e_no_synth_{strip_stored_unassignments}_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

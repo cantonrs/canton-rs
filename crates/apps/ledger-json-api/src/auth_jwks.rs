@@ -511,7 +511,7 @@ fn build_https_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
     let mut roots = rustls::RootCertStore::empty();
     let mut loaded = 0usize;
     let candidates: Vec<String> = [
-        std::env::var("CANTON_RS_JWKS_CA_FILE").ok(),
+        std::env::var("OLTENRS_JWKS_CA_FILE").ok(),
         std::env::var("SSL_CERT_FILE").ok(),
         Some("/etc/ssl/certs/ca-certificates.crt".to_string()),
         Some("/etc/pki/tls/certs/ca-bundle.crt".to_string()),
@@ -535,7 +535,7 @@ fn build_https_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
     }
     if loaded == 0 {
         return Err(
-            "no trusted CA certificates found for HTTPS JWKS (set CANTON_RS_JWKS_CA_FILE or SSL_CERT_FILE)"
+            "no trusted CA certificates found for HTTPS JWKS (set OLTENRS_JWKS_CA_FILE or SSL_CERT_FILE)"
                 .into(),
         );
     }

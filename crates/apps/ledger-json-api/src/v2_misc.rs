@@ -21,6 +21,215 @@ fn ctx_error(
     v2_ctx_error(status, code, cause, category, grpc, None, resources)
 }
 
+fn invalid_field(field: &str, msg: &str) -> HttpResponse {
+    ctx_error(
+        400,
+        "INVALID_FIELD",
+        format!(
+            "The submitted command has a field with invalid value: Invalid field {field}: {msg}"
+        ),
+        8,
+        3,
+        json!([]),
+    )
+}
+
+fn is_valid_party_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | ' ')
+}
+
+fn is_valid_uid_part(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' '))
+}
+
+fn validate_connected_sync_params(
+    req: &HttpRequest,
+) -> Result<(Option<&str>, Option<&str>), HttpResponse> {
+    let party = req
+        .query_params
+        .get("party")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+    if let Some(p) = party {
+        if p.len() > 255 {
+            return Err(invalid_field(
+                "party",
+                &format!("Party string \"{p}\" exceeds maximum length 255"),
+            ));
+        }
+        if let Some(c) = p.chars().find(|c| !is_valid_party_char(*c)) {
+            return Err(invalid_field(
+                "party",
+                &format!(
+                    "non expected character 0x{:x} in Daml-LF Party \"{p}\"",
+                    c as u32
+                ),
+            ));
+        }
+    }
+    let participant_id = req
+        .query_params
+        .get("participant-id")
+        .or_else(|| req.query_params.get("participantId"))
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+    if let Some(pid) = participant_id {
+        let valid = pid.len() <= 255
+            && pid
+                .split_once("::")
+                .is_some_and(|(id, ns)| is_valid_uid_part(id) && is_valid_uid_part(ns));
+        if !valid {
+            return Err(invalid_field(
+                "participant_id",
+                &format!("Invalid unique identifier `{pid}`"),
+            ));
+        }
+    }
+    if let Some(idp) = req
+        .query_params
+        .get("identity-provider-id")
+        .or_else(|| req.query_params.get("identityProviderId"))
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if idp.len() > 255
+            || idp
+                .chars()
+                .any(|c| !(c.is_ascii_alphanumeric() || "._:-#/ ".contains(c)))
+        {
+            return Err(invalid_field(
+                "identity_provider_id",
+                &format!("Invalid identity provider id `{idp}`"),
+            ));
+        }
+    }
+    Ok((party, participant_id))
+}
+
+fn permission_label(perm: u8) -> &'static str {
+    match perm {
+        1 => "PARTICIPANT_PERMISSION_SUBMISSION",
+        2 => "PARTICIPANT_PERMISSION_CONFIRMATION",
+        3 => "PARTICIPANT_PERMISSION_OBSERVATION",
+        _ => "PARTICIPANT_PERMISSION_UNSPECIFIED",
+    }
+}
+
+/// `GET /v2/state/connected-synchronizers` (`ApiStateService.getConnectedSynchronizers`,
+/// `ApiStateService.scala:213-265`; `SynchronizerConnectionsManager.scala:1706-1760`).
+///
+/// [CANTON-NOTE: SEMANTICS]
+/// - When `party` is omitted/empty: returns ALL connected synchronizers with
+///   `permission = "PARTICIPANT_PERMISSION_UNSPECIFIED"`.
+/// - When `party` is present: returns ONLY connected synchronizers on which `(party, target_participant)`
+///   is hosted, with its exact permission (`SUBMISSION`, `CONFIRMATION`, or `OBSERVATION`), where
+///   omitted/empty `participant-id` defaults to this participant's UID.
+pub(crate) fn connected_synchronizers(
+    service: &ExecutionService,
+    req: &HttpRequest,
+) -> HttpResponse {
+    let (party_opt, participant_opt) = match validate_connected_sync_params(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let connected = service.connected_synchronizers();
+    let Some(party) = party_opt else {
+        let items: Vec<Json> = connected
+            .into_iter()
+            .map(|(alias, id)| {
+                json!({
+                    "synchronizerAlias": alias,
+                    "synchronizerId": id,
+                    "permission": "PARTICIPANT_PERMISSION_UNSPECIFIED"
+                })
+            })
+            .collect();
+        return HttpResponse::json(200, &json!({ "connectedSynchronizers": items }));
+    };
+
+    let local_uid_full = service.effective_participant_id();
+    let local_uid = local_uid_full
+        .strip_prefix("PAR::")
+        .unwrap_or(&local_uid_full);
+    let target_uid = participant_opt
+        .map(|p| p.strip_prefix("PAR::").unwrap_or(p))
+        .unwrap_or(local_uid);
+
+    if let Some(hosts_map) = service.known_party_hosts() {
+        let proto_syncs = service.protocol_connected_synchronizers();
+        let Some(by_sync) = hosts_map.get(party) else {
+            return HttpResponse::json(200, &json!({ "connectedSynchronizers": [] }));
+        };
+        let mut items = Vec::new();
+        for (idx, (alias, exposed_id)) in connected.into_iter().enumerate() {
+            let exposed_logical = crate::v2_packages::logical_sync_id(&exposed_id);
+            let proto_logical = proto_syncs
+                .as_ref()
+                .and_then(|v| v.get(idx))
+                .map(|(_, id)| crate::v2_packages::logical_sync_id(id));
+            let matched_hosts = by_sync
+                .iter()
+                .find(|(sync_key, _)| {
+                    crate::v2_packages::logical_sync_id(sync_key) == exposed_logical
+                })
+                .or_else(|| {
+                    proto_logical.as_ref().and_then(|pl| {
+                        by_sync.iter().find(|(sync_key, _)| {
+                            &crate::v2_packages::logical_sync_id(sync_key) == pl
+                        })
+                    })
+                })
+                .map(|(_, hosts)| hosts);
+            if let Some(perm) = matched_hosts.and_then(|hosts| {
+                hosts
+                    .iter()
+                    .find(|(uid, _)| uid.strip_prefix("PAR::").unwrap_or(uid) == target_uid)
+                    .map(|(_, perm)| *perm)
+            }) {
+                items.push(json!({
+                    "synchronizerAlias": alias,
+                    "synchronizerId": exposed_id,
+                    "permission": permission_label(perm)
+                }));
+            }
+        }
+        return HttpResponse::json(200, &json!({ "connectedSynchronizers": items }));
+    }
+
+    // Non-protocol / mock fallback when `known_party_hosts()` is `None`.
+    if target_uid != local_uid {
+        return HttpResponse::json(200, &json!({ "connectedSynchronizers": [] }));
+    }
+    let state = service.v2_state();
+    let is_known = state
+        .parties
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|p| p == party);
+    let is_remote = state
+        .remote_parties
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(party);
+    if !is_known || is_remote {
+        return HttpResponse::json(200, &json!({ "connectedSynchronizers": [] }));
+    }
+    let items: Vec<Json> = connected
+        .into_iter()
+        .map(|(alias, id)| {
+            json!({
+                "synchronizerAlias": alias,
+                "synchronizerId": id,
+                "permission": "PARTICIPANT_PERMISSION_SUBMISSION"
+            })
+        })
+        .collect();
+    HttpResponse::json(200, &json!({ "connectedSynchronizers": items }))
+}
+
 /// `GET /v2/jose/jwks/synchronizer/{synchronizer}/party/{party}`: returns JWK keys for onboarded external parties.
 pub fn jwks(service: &ExecutionService, path: &str) -> Option<HttpResponse> {
     let rest = path.strip_prefix("/v2/jose/jwks/synchronizer/")?;

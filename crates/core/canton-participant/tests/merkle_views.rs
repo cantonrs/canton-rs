@@ -4,9 +4,8 @@
 use canton_participant::merkle_wire as mw;
 
 fn var(name: &str) -> String {
-    std::env::var(format!("CANTON_RS_{name}")).unwrap_or_else(|_| {
-        panic!("CANTON_RS_{name} is not set: run scripts/verify-merkle-views.sh")
-    })
+    std::env::var(format!("OLTENRS_{name}"))
+        .unwrap_or_else(|_| panic!("OLTENRS_{name} is not set: run scripts/verify-merkle-views.sh"))
 }
 
 /// `Array.tabulate(32)(i => (seed + i).toByte)`: the salts the console script uses.

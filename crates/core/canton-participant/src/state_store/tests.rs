@@ -7,7 +7,7 @@ fn temp_dir(label: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "canton_rs_state_store_{label}_{}_{}_{}",
+        "oltenrs_state_store_{label}_{}_{}_{}",
         std::process::id(),
         seq,
         std::time::SystemTime::now()

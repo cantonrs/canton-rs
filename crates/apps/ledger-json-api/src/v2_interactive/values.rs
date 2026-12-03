@@ -174,7 +174,7 @@ fn parse_numeric_text(s: &str) -> Result<(i128, u8), String> {
 }
 
 pub(super) fn derive_node_seed(tx_uuid: &str, node_id: i32) -> Vec<u8> {
-    Sha256::digest(format!("canton-rs:prepare-seed:{tx_uuid}:{node_id}").as_bytes()).to_vec()
+    Sha256::digest(format!("oltenrs:prepare-seed:{tx_uuid}:{node_id}").as_bytes()).to_vec()
 }
 
 pub(super) fn sorted_stakeholders(sigs: &[String], obs: &[String]) -> Vec<String> {

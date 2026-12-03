@@ -357,6 +357,115 @@ impl Traffic {
         members.retain(|member, (_, purchased)| is_registered(member) || purchased.is_some());
         before - members.len()
     }
+
+    /// Exports purchased traffic entries whose sequencing timestamp is `<= at_inclusive` (`SequencerSnapshot.traffic_purchased`).
+    pub(crate) fn snapshot_purchased(
+        &self,
+        at_inclusive: i64,
+    ) -> Vec<crate::snapshot::SnapshotTrafficPurchased> {
+        let members = self
+            .members
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        members
+            .iter()
+            .filter_map(|(member, (_, purchased))| {
+                let p = purchased.as_ref().filter(|p| p.at <= at_inclusive)?;
+                Some(crate::snapshot::SnapshotTrafficPurchased {
+                    member: member.clone(),
+                    serial: p.serial,
+                    extra_traffic_purchased: p.extra_limit,
+                    sequencing_timestamp: p.at,
+                })
+            })
+            .collect()
+    }
+
+    /// Exports consumed traffic entries whose sequencing timestamp is `<= at_inclusive` (`SequencerSnapshot.traffic_consumed`).
+    pub(crate) fn snapshot_consumed(
+        &self,
+        at_inclusive: i64,
+    ) -> Vec<crate::snapshot::SnapshotTrafficConsumed> {
+        let members = self
+            .members
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        members
+            .iter()
+            .filter_map(|(member, (consumed, _))| {
+                if consumed.at > at_inclusive {
+                    return None;
+                }
+                Some(crate::snapshot::SnapshotTrafficConsumed {
+                    member: member.clone(),
+                    extra_traffic_consumed: consumed.extra_consumed,
+                    base_traffic_remainder: consumed.base_remainder,
+                    last_consumed_cost: consumed.last_cost,
+                    sequencing_timestamp: consumed.at,
+                })
+            })
+            .collect()
+    }
+
+    /// Restores purchased and consumed traffic entries from an onboarding snapshot while preserving serial monotonicity.
+    /// Returns the canonical journal `T`/`P` lines for every restored member.
+    pub(crate) fn restore_snapshot_entries(
+        &self,
+        purchased: &[crate::snapshot::SnapshotTrafficPurchased],
+        consumed: &[crate::snapshot::SnapshotTrafficConsumed],
+    ) -> Vec<String> {
+        let mut touched = std::collections::BTreeSet::new();
+        {
+            let mut members = self
+                .members
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for tc in consumed {
+                let restored = Consumed {
+                    at: tc.sequencing_timestamp,
+                    extra_consumed: tc.extra_traffic_consumed,
+                    base_remainder: tc.base_traffic_remainder,
+                    last_cost: tc.last_consumed_cost,
+                };
+                match members.get_mut(&tc.member) {
+                    Some((existing, _)) => {
+                        if restored.at >= existing.at {
+                            *existing = restored;
+                        }
+                    }
+                    None => {
+                        members.insert(tc.member.clone(), (restored, None));
+                    }
+                }
+                touched.insert(tc.member.clone());
+            }
+            for tp in purchased {
+                let entry = members.entry(tp.member.clone()).or_insert_with(|| {
+                    (
+                        Consumed {
+                            at: tp.sequencing_timestamp,
+                            extra_consumed: 0,
+                            base_remainder: 0,
+                            last_cost: 0,
+                        },
+                        None,
+                    )
+                });
+                if entry.1.as_ref().is_none_or(|p| tp.serial > p.serial) {
+                    entry.1 = Some(Purchased {
+                        serial: tp.serial,
+                        extra_limit: tp.extra_traffic_purchased,
+                        at: tp.sequencing_timestamp,
+                    });
+                }
+                touched.insert(tp.member.clone());
+            }
+        }
+        touched
+            .into_iter()
+            .flat_map(|m| self.journal_lines(&m))
+            .collect()
+    }
 }
 
 /// What `member` has spent, as of its last spend: `T <member> <at> <extra consumed> <base remainder> <last cost>`.

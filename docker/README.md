@@ -1,4 +1,4 @@
-# Docker Environment for `canton-rs`
+# Docker Environment for `oltenrs`
 
 This directory provides a Docker Compose environment to build and run the pure-Rust Canton LocalNet, Ledger HTTP JSON API, PostgreSQL database, and official Daml DAR builder without requiring a local JVM.
 
@@ -14,7 +14,7 @@ The Docker stack consists of four services:
 |                                                                          |
 |  +--------------------+         +-------------------------------------+  |
 |  |     canton-db      | <------ |           canton-localnet           |  |
-|  |   (Postgres 16)    |         | (canton-rs: 1s + 1m + 2p in process)|  |
+|  |   (Postgres 16)    |         | (oltenrs: 1s + 1m + 2p in process)|  |
 |  |     Port: 5432     |         | Ports: 5011, 5021, 5018, 5019       |  |
 |  +--------------------+         +-------------------------------------+  |
 |                                                    ^                     |
@@ -35,11 +35,11 @@ The Docker stack consists of four services:
 1. **`canton-db`** (`postgres:16-alpine`):
    - PostgreSQL 16 database for Canton Flyway migrations and persistent state.
    - Port: `5432`
-2. **`canton-localnet`** (`docker/Dockerfile.canton-rs`):
-   - Four-node in-process cluster powered by the single `canton-rs` binary (1 Sequencer + 1 Mediator + 2 Participants).
+2. **`canton-localnet`** (`docker/Dockerfile.oltenrs`):
+   - Four-node in-process cluster powered by the single `oltenrs` binary (1 Sequencer + 1 Mediator + 2 Participants).
    - Lightweight Debian Slim container with zero JVM runtime.
    - Ports: `5011` (Participant 1), `5021` (Participant 2), `5018` (Sequencer), `5019` (Mediator).
-3. **`ledger-json-api`** (`docker/Dockerfile.canton-rs`):
+3. **`ledger-json-api`** (`docker/Dockerfile.oltenrs`):
    - Daml HTTP JSON API server (`/v1/*`, `/v2/*`).
    - Port: `7575`
 4. **`daml-builder`** (`docker/Dockerfile`):

@@ -23,7 +23,7 @@ fn fresh_dir(name: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "canton-rs-splice-{name}-{}-{nanos}",
+        "oltenrs-splice-{name}-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();

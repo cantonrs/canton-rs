@@ -11,8 +11,8 @@ use canton_proto::com::digitalasset::canton::protocol::v30::{
 use prost::Message;
 
 fn var(name: &str) -> String {
-    std::env::var(format!("CANTON_RS_RA_{name}")).unwrap_or_else(|_| {
-        panic!("CANTON_RS_RA_{name} is not set: run scripts/verify-reassignment-wire.sh")
+    std::env::var(format!("OLTENRS_RA_{name}")).unwrap_or_else(|_| {
+        panic!("OLTENRS_RA_{name} is not set: run scripts/verify-reassignment-wire.sh")
     })
 }
 

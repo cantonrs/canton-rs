@@ -1,7 +1,7 @@
 //! Embedded official Canton 3.7.2 PostgreSQL Flyway migrations (`S-REL-001`).
 //!
 //! Vendored byte-for-byte from `references/canton-3.7.2/jar-classes/db/migration/canton/postgres`
-//! so `canton-rs db migrate` and `canton-rs db takeover` operate standalone with zero external
+//! so `oltenrs db migrate` and `oltenrs db takeover` operate standalone with zero external
 //! reference directory lookups.
 
 pub(crate) const STABLE_SQL_FILES: &[(&str, &str)] = &[

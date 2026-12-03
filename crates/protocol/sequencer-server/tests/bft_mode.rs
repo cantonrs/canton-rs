@@ -65,8 +65,7 @@ fn far_future() -> i64 {
 
 #[test]
 fn submissions_are_ordered_by_the_cluster_also_after_the_leader_crashes() {
-    let control =
-        std::env::temp_dir().join(format!("canton-rs-bft-{}.control", std::process::id()));
+    let control = std::env::temp_dir().join(format!("oltenrs-bft-{}.control", std::process::id()));
     let _ = std::fs::write(&control, "");
     let (config, url, runtime) = start_bft(&control);
     let physical = config.physical_synchronizer_id();

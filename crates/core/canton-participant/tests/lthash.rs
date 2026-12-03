@@ -4,9 +4,8 @@
 use canton_participant::lthash::{commitment_digest, digest_element, ordered_pair, LtHash16};
 
 fn var(name: &str) -> String {
-    std::env::var(format!("CANTON_RS_{name}")).unwrap_or_else(|_| {
-        panic!("CANTON_RS_{name} is not set: run scripts/verify-merkle-views.sh")
-    })
+    std::env::var(format!("OLTENRS_{name}"))
+        .unwrap_or_else(|_| panic!("OLTENRS_{name} is not set: run scripts/verify-merkle-views.sh"))
 }
 
 fn long() -> Vec<u8> {

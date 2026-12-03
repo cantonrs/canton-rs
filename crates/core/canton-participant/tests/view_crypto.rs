@@ -9,9 +9,8 @@ use canton_participant::view_crypto::{
 use p256::pkcs8::EncodePublicKey;
 
 fn var(name: &str) -> String {
-    std::env::var(format!("CANTON_RS_{name}")).unwrap_or_else(|_| {
-        panic!("CANTON_RS_{name} is not set: run scripts/verify-merkle-views.sh")
-    })
+    std::env::var(format!("OLTENRS_{name}"))
+        .unwrap_or_else(|_| panic!("OLTENRS_{name} is not set: run scripts/verify-merkle-views.sh"))
 }
 
 /// The recipient's key: the P-256 scalar 1, 2, ..., 32 (the console script holds the same key as DER).

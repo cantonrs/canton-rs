@@ -1,5 +1,5 @@
 //! Immutable Cold Archive Segments (`Static Files` tier before PostgreSQL pruning) and
-//! deterministic 4-stage catch-up replay (`canton-rs db archive | verify-archive | replay | stats | tui`).
+//! deterministic 4-stage catch-up replay (`oltenrs db archive | verify-archive | replay | stats | tui`).
 //!
 //! [CANTON-NOTE: INVARIANT] Every map/set in segment construction, hashing, and replay uses
 //! `BTreeMap` / `BTreeSet` so segment SHA-256 digests and reconstructed ACS commitments are
@@ -227,9 +227,9 @@ impl ColdArchiveSegmentMeta {
     }
 }
 
-/// Deterministic 4-stage replay report reconstructing ACS and a canton-rs self-hash digest from cold segments.
+/// Deterministic 4-stage replay report reconstructing ACS and a oltenrs self-hash digest from cold segments.
 ///
-/// [CANTON-NOTE: LIMITATION] `acs_commitment_sha256` is `canton-rs`'s deterministic SHA-256 over the replayed
+/// [CANTON-NOTE: LIMITATION] `acs_commitment_sha256` is `oltenrs`'s deterministic SHA-256 over the replayed
 /// active contract set, NOT Canton's protocol `AcsCommitment` (which uses homomorphic LtHash16). If
 /// `from_offset > 1`, `is_partial` is `true` because activations prior to `from_offset` are absent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,7 +247,7 @@ pub struct StagedReplayReport {
     pub stages: Vec<ReplayStageMetric>,
 }
 
-/// Table-level PostgreSQL storage diagnostics row for `canton-rs db stats` and `canton-rs db tui`.
+/// Table-level PostgreSQL storage diagnostics row for `oltenrs db stats` and `oltenrs db tui`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageTableStat {
     pub category: String,
@@ -256,7 +256,7 @@ pub struct StorageTableStat {
     pub total_bytes: u64,
 }
 
-/// Unified PostgreSQL + Cold Archive storage snapshot for `canton-rs db stats` and `canton-rs db tui`.
+/// Unified PostgreSQL + Cold Archive storage snapshot for `oltenrs db stats` and `oltenrs db tui`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageOverviewStats {
     pub ledger_end: i64,

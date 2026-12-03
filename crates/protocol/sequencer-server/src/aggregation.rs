@@ -131,10 +131,11 @@ pub(crate) fn aggregation_id(
 /// What the sequencer knows of one aggregation.
 struct InFlight {
     max_sequencing_time: i64,
-    /// The senders that have contributed (in the order of the member names, as `SortedMap[Member, AggregationBySender]`), each with the
-    /// signatures it put on each envelope.
-    senders: BTreeMap<String, Vec<Vec<Signature>>>,
+    /// The senders that have contributed (in the order of the member names, as `SortedMap[Member, AggregationBySender]`),
+    /// each with its sequencing timestamp and the signatures it put on each envelope.
+    senders: BTreeMap<String, (i64, Vec<Vec<Signature>>)>,
     delivered_at: Option<i64>,
+    rule: Option<AggregationRule>,
 }
 
 /// What became of a contribution.
@@ -166,6 +167,13 @@ impl Aggregations {
     }
 
     /// `sender` contributes `signatures` (per envelope) at `at` to the aggregation `id` that `threshold` senders complete.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "kept for direct unit tests; production submit path uses contribute_with_rule"
+        )
+    )]
     pub(crate) fn contribute(
         &mut self,
         id: [u8; 32],
@@ -175,32 +183,65 @@ impl Aggregations {
         threshold: usize,
         at: i64,
     ) -> Contribution {
+        self.contribute_with_rule(
+            id,
+            max_sequencing_time,
+            sender,
+            signatures,
+            threshold,
+            at,
+            None,
+        )
+    }
+
+    /// Like [`Self::contribute`], also recording the [`AggregationRule`] for snapshot serialization (`SequencerSnapshot.scala:61`).
+    pub(crate) fn contribute_with_rule(
+        &mut self,
+        id: [u8; 32],
+        max_sequencing_time: i64,
+        sender: &str,
+        signatures: Vec<Vec<Signature>>,
+        threshold: usize,
+        at: i64,
+        rule: Option<AggregationRule>,
+    ) -> Contribution {
         let entry = self.by_id.entry(id).or_insert_with(|| InFlight {
             max_sequencing_time,
             senders: BTreeMap::new(),
             delivered_at: None,
+            rule: rule.clone(),
         });
+        if entry.rule.is_none() && rule.is_some() {
+            entry.rule = rule;
+        }
         if let Some(at) = entry.delivered_at {
             return Contribution::AlreadyDelivered { at };
         }
         if entry.senders.contains_key(sender) {
             return Contribution::Stubborn;
         }
-        entry.senders.insert(sender.to_string(), signatures);
+        entry.senders.insert(sender.to_string(), (at, signatures));
         if entry.senders.len() < threshold {
             return Contribution::Pending;
         }
         entry.delivered_at = Some(at);
         // [CANTON-NOTE: SEMANTICS] The delivered envelopes carry the signatures of all the senders so far, ordered by sender, not by when
         // the requests were sequenced (`InFlightAggregation.aggregatedSignatures`).
-        let envelopes = entry.senders.values().map(Vec::len).max().unwrap_or(0);
+        let envelopes = entry
+            .senders
+            .values()
+            .map(|(_, sigs)| sigs.len())
+            .max()
+            .unwrap_or(0);
         Contribution::Delivered(
             (0..envelopes)
                 .map(|i| {
                     entry
                         .senders
                         .values()
-                        .flat_map(|per_envelope| per_envelope.get(i).cloned().unwrap_or_default())
+                        .flat_map(|(_, per_envelope)| {
+                            per_envelope.get(i).cloned().unwrap_or_default()
+                        })
                         .collect()
                 })
                 .collect(),
@@ -209,22 +250,118 @@ impl Aggregations {
 
     /// Takes a journaled contribution back (see [`contribution_line`]).
     pub(crate) fn restore(&mut self, line: &str) -> Option<()> {
-        let (id, max, sender, delivered_at, signatures) = decode_contribution(line)?;
+        let (id, max, sender, delivered_at, signatures, seq_ts, rule) = decode_contribution(line)?;
         let entry = self.by_id.entry(id).or_insert_with(|| InFlight {
             max_sequencing_time: max,
             senders: BTreeMap::new(),
             delivered_at: None,
+            rule: rule.clone(),
         });
-        entry.senders.insert(sender, signatures);
+        if entry.rule.is_none() && rule.is_some() {
+            entry.rule = rule;
+        }
+        entry
+            .senders
+            .insert(sender, (seq_ts.or(delivered_at).unwrap_or(0), signatures));
         if delivered_at.is_some() {
             entry.delivered_at = delivered_at;
         }
         Some(())
     }
+
+    /// Projects non-expired in-flight aggregations as of `at` (`InFlightAggregation.scala:223-238`).
+    pub(crate) fn snapshot_at(&self, at: i64) -> Vec<crate::snapshot::SnapshotAggregation> {
+        self.by_id
+            .iter()
+            .filter(|(_, entry)| entry.max_sequencing_time > at)
+            .filter_map(|(id, entry)| {
+                let aggregated_senders: Vec<crate::snapshot::SnapshotAggregationSender> = entry
+                    .senders
+                    .iter()
+                    .filter(|(_, (seq_ts, _))| *seq_ts <= at)
+                    .map(
+                        |(sender, (seq_ts, sigs))| crate::snapshot::SnapshotAggregationSender {
+                            sender: sender.clone(),
+                            sequencing_timestamp: *seq_ts,
+                            signatures_by_envelope: sigs.clone(),
+                        },
+                    )
+                    .collect();
+                if aggregated_senders.is_empty() {
+                    return None;
+                }
+                let mut multihash = Vec::with_capacity(34);
+                multihash.extend_from_slice(&[0x12, 0x20]);
+                multihash.extend_from_slice(id);
+                Some(crate::snapshot::SnapshotAggregation {
+                    aggregation_id: multihash,
+                    aggregation_rule: entry.rule.clone().unwrap_or(AggregationRule {
+                        eligible_members: Vec::new(),
+                        threshold: 0,
+                    }),
+                    max_sequencing_time: entry.max_sequencing_time,
+                    aggregated_senders,
+                })
+            })
+            .collect()
+    }
+
+    /// Restores in-flight aggregations from an onboarding snapshot and returns journal `G` lines.
+    pub(crate) fn restore_snapshot(
+        &mut self,
+        aggs: &[crate::snapshot::SnapshotAggregation],
+        delivered_at_for: impl Fn(&crate::snapshot::SnapshotAggregation) -> Option<i64>,
+    ) -> Result<Vec<String>, String> {
+        let mut journal_lines = Vec::new();
+        for agg in aggs {
+            if agg.aggregation_id.len() != 34 || agg.aggregation_id[0..2] != [0x12, 0x20] {
+                return Err(format!(
+                    "invalid aggregation_id multihash length {} in snapshot",
+                    agg.aggregation_id.len()
+                ));
+            }
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&agg.aggregation_id[2..34]);
+            let delivered_at = delivered_at_for(agg);
+            let mut senders = BTreeMap::new();
+            for s in &agg.aggregated_senders {
+                senders.insert(
+                    s.sender.clone(),
+                    (s.sequencing_timestamp, s.signatures_by_envelope.clone()),
+                );
+                journal_lines.push(contribution_line_with_meta(
+                    &id,
+                    agg.max_sequencing_time,
+                    &s.sender,
+                    delivered_at,
+                    &s.signatures_by_envelope,
+                    s.sequencing_timestamp,
+                    &agg.aggregation_rule,
+                ));
+            }
+            self.by_id.insert(
+                id,
+                InFlight {
+                    max_sequencing_time: agg.max_sequencing_time,
+                    senders,
+                    delivered_at,
+                    rule: Some(agg.aggregation_rule.clone()),
+                },
+            );
+        }
+        Ok(journal_lines)
+    }
 }
 
 /// A contribution to an aggregation: `G <hex id> <max sequencing time> <sender> <delivered at|-> <signatures|->`, the signatures per envelope
 /// comma separated and each envelope's hex signatures joined by `+`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "legacy 6-field format preserved for unit tests; production submit path uses contribution_line_with_meta"
+    )
+)]
 pub(crate) fn contribution_line(
     id: &[u8; 32],
     max_sequencing_time: i64,
@@ -232,7 +369,35 @@ pub(crate) fn contribution_line(
     delivered_at: Option<i64>,
     signatures: &[Vec<Signature>],
 ) -> String {
-    let signatures = if signatures.is_empty() {
+    let signatures = format_signatures(signatures);
+    format!(
+        "G {} {max_sequencing_time} {sender} {} {signatures}",
+        crate::persistence::hex(id),
+        delivered_at.map_or("-".to_string(), |t| t.to_string())
+    )
+}
+
+/// Like [`contribution_line`], appending `<sequencing_timestamp> <hex(AggregationRule)>` for snapshot export & restart recovery.
+pub(crate) fn contribution_line_with_meta(
+    id: &[u8; 32],
+    max_sequencing_time: i64,
+    sender: &str,
+    delivered_at: Option<i64>,
+    signatures: &[Vec<Signature>],
+    sequencing_timestamp: i64,
+    rule: &AggregationRule,
+) -> String {
+    let sig_text = format_signatures(signatures);
+    let rule_hex = crate::persistence::hex(&rule.encode_to_vec());
+    format!(
+        "G {} {max_sequencing_time} {sender} {} {sig_text} {sequencing_timestamp} {rule_hex}",
+        crate::persistence::hex(id),
+        delivered_at.map_or("-".to_string(), |t| t.to_string())
+    )
+}
+
+fn format_signatures(signatures: &[Vec<Signature>]) -> String {
+    if signatures.is_empty() {
         "-".to_string()
     } else {
         signatures
@@ -249,18 +414,21 @@ pub(crate) fn contribution_line(
             })
             .collect::<Vec<_>>()
             .join(",")
-    };
-    format!(
-        "G {} {max_sequencing_time} {sender} {} {signatures}",
-        crate::persistence::hex(id),
-        delivered_at.map_or("-".to_string(), |t| t.to_string())
-    )
+    }
 }
 
 /// An envelope without signatures in a contribution line (a line ends without blanks: the journal trims them).
 const UNSIGNED: &str = "~";
 
-type DecodedContribution = ([u8; 32], i64, String, Option<i64>, Vec<Vec<Signature>>);
+type DecodedContribution = (
+    [u8; 32],
+    i64,
+    String,
+    Option<i64>,
+    Vec<Vec<Signature>>,
+    Option<i64>,
+    Option<AggregationRule>,
+);
 
 fn decode_contribution(line: &str) -> Option<DecodedContribution> {
     let mut f = line.strip_prefix("G ")?.split(' ');
@@ -284,12 +452,17 @@ fn decode_contribution(line: &str) -> Option<DecodedContribution> {
             })
             .collect::<Option<Vec<_>>>()?,
     };
-    Some((id, max, sender, delivered_at, signatures))
+    let seq_ts = f.next().and_then(|s| s.parse::<i64>().ok());
+    let rule = f.next().and_then(|h| {
+        let bytes = crate::persistence::unhex(h)?;
+        canton_proto::depth::decode::<AggregationRule>(bytes.as_slice()).ok()
+    });
+    Some((id, max, sender, delivered_at, signatures, seq_ts, rule))
 }
 
 /// The maximum sequencing time of a journaled contribution: the compaction drops the ones that expired.
 pub(crate) fn contribution_expiry(line: &str) -> Option<i64> {
-    decode_contribution(line).map(|(_, max, _, _, _)| max)
+    decode_contribution(line).map(|(_, max, _, _, _, _, _)| max)
 }
 
 #[cfg(test)]

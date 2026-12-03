@@ -40,6 +40,8 @@ pub(super) struct EpochFiles {
     starts: BTreeMap<i64, i64>,
     /// The epochs on disk.
     completed: BTreeSet<i64>,
+    /// Exclusive upper bound of explicitly pruned epochs (`epoch < pruned_below` reports `EpochLookup::Pruned`).
+    pruned_below: Option<i64>,
 }
 
 impl EpochFiles {
@@ -69,7 +71,27 @@ impl EpochFiles {
             pending: BTreeMap::new(),
             starts: BTreeMap::new(),
             completed,
+            pruned_below: None,
         })
+    }
+
+    /// Deletes completed epoch certificate files strictly older than `min_epoch` and records
+    /// `pruned_below` so lookups for pruned epochs continue returning `EpochLookup::Pruned`.
+    pub(super) fn prune_before(&mut self, min_epoch: i64) -> std::io::Result<usize> {
+        self.pruned_below = Some(self.pruned_below.map_or(min_epoch, |p| p.max(min_epoch)));
+        let to_remove: Vec<i64> = self.completed.range(..min_epoch).copied().collect();
+        let mut pruned = 0usize;
+        for epoch in to_remove {
+            match std::fs::remove_file(self.path_of(epoch)) {
+                Ok(()) => pruned += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            self.completed.remove(&epoch);
+        }
+        self.pending.retain(|e, _| *e >= min_epoch);
+        self.starts.retain(|e, _| *e >= min_epoch);
+        Ok(pruned)
     }
 
     /// The certificate a block of `epoch` was ordered with.
@@ -116,6 +138,18 @@ impl EpochFiles {
         }
         self.starts.retain(|e, _| *e >= epoch.saturating_sub(1));
         Ok(notes)
+    }
+
+    /// Keeps a whole epoch this node got by state transfer (its certificates in block order), as one it ordered itself.
+    pub(super) fn store_complete(
+        &mut self,
+        epoch: i64,
+        certificates: Vec<Vec<u8>>,
+    ) -> std::io::Result<()> {
+        if self.completed.contains(&epoch) || certificates.is_empty() {
+            return Ok(());
+        }
+        self.write(epoch, certificates)
     }
 
     fn path_of(&self, epoch: i64) -> PathBuf {
@@ -167,6 +201,9 @@ impl EpochFiles {
     /// What this node has of `epoch` (`loadCompleteBlocks(epoch, epoch)`).
     pub(super) fn lookup(&self, epoch: i64) -> Result<EpochLookup, String> {
         if !self.completed.contains(&epoch) {
+            if self.pruned_below.is_some_and(|p| epoch < p) {
+                return Ok(EpochLookup::Pruned);
+            }
             return Ok(match self.completed.first() {
                 Some(oldest) if epoch < *oldest => EpochLookup::Pruned,
                 _ => EpochLookup::Unknown,
@@ -453,6 +490,26 @@ mod tests {
         std::fs::write(&path, bytes).expect("write");
         let err = store.lookup(1).expect_err("checksum");
         assert!(err.contains("checksum"), "{err}");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn prune_before_removes_epoch_files_and_marks_epochs_pruned() {
+        let dir = temp_dir("prune-before");
+        let mut store = EpochFiles::open(&dir, 10).expect("open");
+        for e in 0..4i64 {
+            store.epoch_started(e, e).expect("start");
+            store.record(e, e, cert(e));
+        }
+        store.epoch_started(4, 4).expect("start 4");
+        let pruned = store.prune_before(2).expect("prune");
+        assert_eq!(pruned, 2);
+        assert_eq!(store.lookup(0).expect("lookup 0"), EpochLookup::Pruned);
+        assert_eq!(store.lookup(1).expect("lookup 1"), EpochLookup::Pruned);
+        assert_eq!(found_blocks(store.lookup(2).expect("lookup 2")), vec![2]);
+        assert_eq!(store.prune_before(4).expect("prune all"), 2);
+        assert_eq!(store.lookup(3).expect("lookup 3"), EpochLookup::Pruned);
+        assert_eq!(store.lookup(4).expect("lookup 4"), EpochLookup::Unknown);
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

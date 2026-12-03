@@ -4,7 +4,7 @@
 //! The recordings are `tests/oracle/provenance/postgres-flyway-history.tsv` and `postgres-schema-objects.tsv` (`participant_db`),
 //! made from a JVM run (`scripts/oracle-up.sh`).
 //!
-//! Needs a PostgreSQL server (`CANTON_RS_PG_URL`, a role that may create databases) and the fetched Canton references; a missing
+//! Needs a PostgreSQL server (`OLTENRS_PG_URL`, a role that may create databases) and the fetched Canton references; a missing
 //! input panics. Compiled only with the `pg-tests` feature: `scripts/verify-pg-migrate.sh`.
 #![cfg(feature = "pg-tests")]
 
@@ -24,7 +24,7 @@ fn root() -> PathBuf {
 }
 
 fn url() -> String {
-    std::env::var("CANTON_RS_PG_URL").expect("CANTON_RS_PG_URL must point at a PostgreSQL server")
+    std::env::var("OLTENRS_PG_URL").expect("OLTENRS_PG_URL must point at a PostgreSQL server")
 }
 
 /// The recorded rows of one role, from a tsv whose first column is the role.
@@ -156,8 +156,9 @@ fn the_schema_matches_what_a_canton_participant_created() {
 /// `pg_dump -s` of the database `name`, the way `scripts/collect-pg-schema.sh` writes the recordings: without owners, privileges
 /// or comments, with the dump's own noise dropped and runs of blank lines squeezed to one.
 fn dump_schema(name: &str) -> String {
-    let container = std::env::var("CANTON_RS_PG_CONTAINER")
-        .expect("CANTON_RS_PG_CONTAINER names the postgres container (scripts/verify-pg-migrate.sh sets it)");
+    let container = std::env::var("OLTENRS_PG_CONTAINER").expect(
+        "OLTENRS_PG_CONTAINER names the postgres container (scripts/verify-pg-migrate.sh sets it)",
+    );
     let out = std::process::Command::new("docker")
         .args([
             "exec",

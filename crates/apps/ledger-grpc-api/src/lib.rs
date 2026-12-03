@@ -8,6 +8,7 @@ pub mod limits;
 mod live;
 pub mod oracle;
 pub mod otel_layer;
+mod party_grpc;
 pub mod reflection;
 pub mod server;
 mod status_details;

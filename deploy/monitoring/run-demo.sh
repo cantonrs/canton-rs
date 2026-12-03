@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Turnkey Canton-RS + Prometheus + Grafana Observability Lab Runner
+# Turnkey Oltenrs + Prometheus + Grafana Observability Lab Runner
 set -euo pipefail
 
 export PATH="${PATH}:/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:/Applications/Kiri.app/Contents/Resources/bin"
@@ -17,14 +17,14 @@ fi
 
 MON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${MON_DIR}/../.." && pwd)"
-BIN="${CANTON_RS_BIN:-${REPO_ROOT}/target/debug/canton-rs}"
+BIN="${OLTENRS_BIN:-${REPO_ROOT}/target/debug/oltenrs}"
 
 if [[ ! -x "${BIN}" ]]; then
-  if [[ -x "${REPO_ROOT}/target/release/canton-rs" ]]; then
-    BIN="${REPO_ROOT}/target/release/canton-rs"
+  if [[ -x "${REPO_ROOT}/target/release/oltenrs" ]]; then
+    BIN="${REPO_ROOT}/target/release/oltenrs"
   else
-    echo "[*] Building canton-rs..."
-    (cd "${REPO_ROOT}" && cargo build -p canton-rs)
+    echo "[*] Building oltenrs..."
+    (cd "${REPO_ROOT}" && cargo build -p oltenrs)
   fi
 fi
 
@@ -54,7 +54,7 @@ case "${ACTION}" in
   up)
     echo "[1/3] Starting Prometheus (:9095) + Grafana (:3300)..."
     docker compose -f "${MON_DIR}/docker-compose.yml" up -d
-    echo "[2/3] Starting canton-rs stack (${MANIFEST})..."
+    echo "[2/3] Starting oltenrs stack (${MANIFEST})..."
     "${BIN}" daemon up -f "${MANIFEST}" --state-dir "${STATE_DIR}" -d
     echo "[3/3] Seeding initial transactions & privacy proof..."
     if [[ "${CASE}" == "dvp" || "${CASE}" == "1" ]]; then
@@ -67,7 +67,7 @@ case "${ACTION}" in
     fi
     echo ""
     echo "=================================================================="
-    echo " Grafana Dashboard : http://127.0.0.1:${GRAFANA_PORT:-3300}/d/canton-rs-overview"
+    echo " Grafana Dashboard : http://127.0.0.1:${GRAFANA_PORT:-3300}/d/oltenrs-overview"
     echo " Prometheus UI     : http://127.0.0.1:${PROMETHEUS_PORT:-9095}/targets"
     echo " Raw OpenMetrics   : http://127.0.0.1:9464/metrics"
     echo " Terminal TUI      : ${BIN} daemon top --state-dir ${STATE_DIR}"
@@ -92,7 +92,7 @@ case "${ACTION}" in
     ;;
 
   down)
-    echo "[*] Stopping canton-rs stack (${STATE_DIR}) and monitoring containers..."
+    echo "[*] Stopping oltenrs stack (${STATE_DIR}) and monitoring containers..."
     "${BIN}" daemon down --state-dir "${STATE_DIR}" --clean-files || true
     docker compose -f "${MON_DIR}/docker-compose.yml" down -v
     ;;

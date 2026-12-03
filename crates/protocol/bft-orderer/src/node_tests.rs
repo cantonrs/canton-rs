@@ -19,6 +19,9 @@ fn keys_of(names: &[String]) -> KeyLookup {
     })
 }
 
+/// Which messages a node never gets.
+type LostMessages = fn(&bft::SignedMessage) -> bool;
+
 struct Cluster {
     /// Nodes that are away: they neither tick nor receive.
     dead: Vec<bool>,
@@ -29,6 +32,8 @@ struct Cluster {
     bus: Vec<(usize, bft::SignedMessage)>,
     now_ms: u64,
     delivered: usize,
+    /// Messages that never reach a node: (receiver, which messages).
+    lost: Vec<(usize, LostMessages)>,
 }
 
 impl Cluster {
@@ -60,6 +65,7 @@ impl Cluster {
             now_ms: 0,
             delivered: 0,
             dead,
+            lost: Vec::new(),
         }
     }
 
@@ -89,7 +95,10 @@ impl Cluster {
                 )
                 .expect("what a node sends verifies for its peers");
                 for to in 0..self.nodes.len() {
-                    if to != from && !self.dead[to] {
+                    if to != from
+                        && !self.dead[to]
+                        && !self.lost.iter().any(|(t, lose)| *t == to && lose(&m))
+                    {
                         self.delivered += 1;
                         for out in self.nodes[to].on_message(m.clone(), self.now_ms, micros) {
                             self.bus.push((to, out));
@@ -558,6 +567,28 @@ fn the_proofs_of_a_proposal_are_checked() {
     assert!(c.nodes[0].check_proofs(&old.block.unwrap().proofs).is_err());
 }
 
+/// U-74 S1: `PMV:104-105` keeps a batch valid only while `poa.epochNumber > epoch - 500`. In epoch 3 a batch of epoch `3 - 500` (exactly 500 epochs
+/// old) is refused, as the official nodes refuse it; one epoch younger is still valid. Before the fix the exact boundary was accepted.
+#[test]
+fn a_batch_exactly_500_epochs_old_is_refused_as_the_official_nodes_refuse_it() {
+    let c = Cluster::new(&["SEQ::a", "SEQ::b", "SEQ::c"], info());
+    let key_of = |i: usize| ed25519_dalek::SigningKey::from_bytes(&[i as u8 + 1; 32]);
+    let boundary = acked_proposal(&c, &[1, 2], 3 - BATCH_VALIDITY_EPOCHS, key_of);
+    assert!(
+        c.nodes[0]
+            .check_proofs(&boundary.block.unwrap().proofs)
+            .is_err(),
+        "a batch 500 epochs old is expired"
+    );
+    let last_valid = acked_proposal(&c, &[1, 2], 3 - BATCH_VALIDITY_EPOCHS + 1, key_of);
+    assert_eq!(
+        c.nodes[0].check_proofs(&last_valid.block.unwrap().proofs),
+        Ok(())
+    );
+    assert!(!crate::verify::batch_still_valid(0, 500));
+    assert!(crate::verify::batch_still_valid(1, 500));
+}
+
 /// `message` signed by node `signer` with its own key and fingerprint, under its own name.
 fn signed_by(c: &Cluster, signer: usize, message: &bft::ConsensusMessage) -> bft::SignedMessage {
     let evidence = consensus_evidence(message);
@@ -901,6 +932,7 @@ fn a_node_takes_the_topology_in_force_at_every_epoch_boundary() {
             (epoch >= 4).then(|| EpochTopology {
                 nodes: ["SEQ::a", "SEQ::b", "SEQ::c"].map(String::from).to_vec(),
                 length: 9,
+                params: None,
             })
         }));
     }
@@ -1737,4 +1769,932 @@ fn tick_stops_segment_loop_when_view_change_advances_epoch_with_shrunk_segments(
     let _ = c.nodes[1].tick(5_000, 5_000_000);
     assert_eq!(c.nodes[1].epoch_number(), 1);
     assert_eq!(c.nodes[1].segments.len(), 3);
+}
+
+/// U-74 L2 (`IssSegmentModule.scala:304-317, 476-486`): what a leader proposed stays tracked until its block is ordered. A block ordered without
+/// those batches (a bottom block after a view change) gives the still-valid ones back to the front of the queue; a block ordered with them, or an
+/// expired one, gives nothing back. Before the fix proposed proofs were gone once proposed.
+#[test]
+fn proofs_of_a_proposal_that_is_not_ordered_are_proposed_again() {
+    let names: Vec<String> = ["SEQ::a", "SEQ::b", "SEQ::c"]
+        .iter()
+        .map(|n| n.to_string())
+        .collect();
+    let mut node = ConsensusNode::new(
+        "SEQ::b",
+        &names,
+        info(),
+        Signer {
+            key: ed25519_dalek::SigningKey::from_bytes(&[2u8; 32]),
+            fingerprint: "fp-b".into(),
+        },
+        keys_of(&names),
+        0,
+    );
+    let proof = |id: u8, epoch: i64| bft::ProofOfAvailability {
+        batch_id: vec![id; 34],
+        acks: vec![bft::AvailabilityAck {
+            from: "SEQ::b".into(),
+            signature: None,
+        }],
+        epoch_number: epoch,
+    };
+    node.queue_proof(proof(1, 3)).unwrap();
+    node.queue_proof(proof(2, 3 - BATCH_VALIDITY_EPOCHS))
+        .unwrap();
+    let sent = node.tick(20, 20_000);
+    let block = sent
+        .iter()
+        .filter_map(ConsensusNode::decode_consensus)
+        .find(|c| {
+            matches!(
+                c.message,
+                Some(bft::consensus_message::Message::PrePrepare(_))
+            )
+        })
+        .and_then(|c| c.block_metadata)
+        .map(|m| m.block_number)
+        .expect("the leader proposes");
+    assert_eq!(node.pending_proofs_len(), 0, "both went into the proposal");
+    assert_eq!(node.proposed_proofs.get(&block).map(Vec::len), Some(2));
+
+    // ordered with its batches: nothing comes back
+    let mut kept = node.proposed_proofs.clone();
+    let ordered: std::collections::BTreeSet<Vec<u8>> =
+        [vec![1; 34], vec![2; 34]].into_iter().collect();
+    node.return_unordered_proofs(block, &ordered);
+    assert_eq!(node.pending_proofs_len(), 0);
+    assert!(node.proposed_proofs.is_empty());
+
+    // ordered as a bottom block (no batches): the valid one comes back, the one 500 epochs old does not
+    std::mem::swap(&mut node.proposed_proofs, &mut kept);
+    node.return_unordered_proofs(block, &std::collections::BTreeSet::new());
+    assert_eq!(node.pending_proofs_len(), 1);
+    assert_eq!(node.pending_proofs[0].batch_id, vec![1; 34]);
+    assert!(node.proposed_proofs.is_empty());
+}
+
+/// U-74 L1 (`PbftBlockState.messagesToRetransmit`): with one node away, a block needs every other node. A node that lost the leader's proposal
+/// stalls it (no view change within the test: its timeout is long). Its status, answered by the leader with the real retransmission code, brings
+/// the proposal back and the block is ordered. Before the fix the answer was certificates only, so nothing came back for a block not yet ordered.
+#[test]
+fn a_lost_proposal_comes_back_by_retransmission_and_the_block_is_ordered() {
+    let mut c = Cluster::new(&["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"], info());
+    for node in &mut c.nodes {
+        node.set_view_change_timeout(600_000, 0);
+    }
+    c.dead[3] = true;
+    fn proposal_of_a(m: &bft::SignedMessage) -> bool {
+        m.from == "SEQ::a"
+            && ConsensusNode::decode_consensus(m).is_some_and(|c| {
+                matches!(
+                    c.message,
+                    Some(bft::consensus_message::Message::PrePrepare(_))
+                )
+            })
+    }
+    c.lost.push((2, proposal_of_a));
+    let a_first = c.nodes[0].epoch.segment_of("SEQ::a").unwrap().slots[0];
+    c.run(3_000);
+    assert!(
+        (0..3).all(|i| !c.nodes[i].is_ordered(a_first)),
+        "without c's votes a's block cannot be ordered"
+    );
+    assert!(
+        c.nodes[0].is_ordered(c.nodes[0].epoch.segment_of("SEQ::b").unwrap().slots[0]),
+        "the others' blocks go on"
+    );
+
+    let status = c.nodes[2].epoch_status();
+    let answer = c.nodes[0].retransmission_for(&status);
+    let kinds: Vec<&str> = answer
+        .messages
+        .iter()
+        .filter_map(ConsensusNode::decode_consensus)
+        .filter(|m| {
+            m.block_metadata
+                .as_ref()
+                .is_some_and(|b| b.block_number == a_first)
+        })
+        .map(|m| match m.message {
+            Some(bft::consensus_message::Message::PrePrepare(_)) => "pre-prepare",
+            Some(bft::consensus_message::Message::Prepare(_)) => "prepare",
+            Some(bft::consensus_message::Message::Commit(_)) => "commit",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        kinds.first().copied(),
+        Some("pre-prepare"),
+        "the proposal it lacks comes first: {kinds:?}"
+    );
+    let micros = c.now_ms as i64 * 1000;
+    for m in answer.messages {
+        for out in c.nodes[2].on_message(m, c.now_ms, micros) {
+            c.bus.push((2, out));
+        }
+    }
+    c.run(1_000);
+    assert!(
+        (0..3).all(|i| c.nodes[i].is_ordered(a_first)),
+        "with the proposal back, c votes and the block is ordered"
+    );
+}
+
+/// `PbftBlockState.messagesToRetransmit`: votes the peer lacks, at most what completes its strong quorum (3 of 4); nothing it already has, and no
+/// proposal for a peer that has it.
+#[test]
+fn retransmitted_votes_are_capped_at_what_completes_a_strong_quorum() {
+    let mut c = Cluster::new(&["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"], info());
+    for node in &mut c.nodes {
+        node.set_view_change_timeout(600_000, 0);
+    }
+    c.dead[3] = true;
+    fn proposal_of_a(m: &bft::SignedMessage) -> bool {
+        m.from == "SEQ::a"
+            && ConsensusNode::decode_consensus(m).is_some_and(|c| {
+                matches!(
+                    c.message,
+                    Some(bft::consensus_message::Message::PrePrepare(_))
+                )
+            })
+    }
+    c.lost.push((2, proposal_of_a));
+    c.run(3_000);
+    let node = &c.nodes[0];
+    let block = node.epoch.segment_of("SEQ::a").unwrap().slots[0];
+    let state = node.blocks.get(&block).expect("a's stalled block");
+    assert_eq!(state.prepares.len(), 2, "a and b prepared, c could not");
+    let kinds = |messages: &[bft::SignedMessage]| -> Vec<(String, &'static str)> {
+        messages
+            .iter()
+            .filter_map(ConsensusNode::decode_consensus)
+            .map(|m| {
+                let kind = match m.message {
+                    Some(bft::consensus_message::Message::PrePrepare(_)) => "pre-prepare",
+                    Some(bft::consensus_message::Message::Prepare(_)) => "prepare",
+                    Some(bft::consensus_message::Message::Commit(_)) => "commit",
+                    _ => "other",
+                };
+                (m.from, kind)
+            })
+            .collect()
+    };
+    // the peer has c's and d's prepares: one more completes 3, so only one of the two a has goes (a's own, first in node order)
+    let remote = bft::BlockInProgress {
+        pre_prepared: true,
+        prepares_present: vec![false, false, true, true],
+        commits_present: vec![false; 4],
+    };
+    assert_eq!(
+        kinds(&node.block_messages_to_retransmit(state, &remote)),
+        vec![("SEQ::a".to_string(), "prepare")]
+    );
+    // a peer without the proposal gets it first, then both prepares (2 = 3 - 1 it has)
+    let remote = bft::BlockInProgress {
+        pre_prepared: false,
+        prepares_present: vec![false, false, false, true],
+        commits_present: vec![false; 4],
+    };
+    assert_eq!(
+        kinds(&node.block_messages_to_retransmit(state, &remote)),
+        vec![
+            ("SEQ::a".to_string(), "pre-prepare"),
+            ("SEQ::a".to_string(), "prepare"),
+            ("SEQ::b".to_string(), "prepare")
+        ]
+    );
+    let full = bft::BlockInProgress {
+        pre_prepared: true,
+        prepares_present: vec![true; 4],
+        commits_present: vec![true; 4],
+    };
+    assert!(node.block_messages_to_retransmit(state, &full).is_empty());
+}
+
+/// U-74 S6 (`OutputModule.fetchNewEpochTopologyIfNeeded`, `IssConsensusModule.startNewEpochUnlessOffboarded`): a node that defers its epoch start
+/// waits, with every block of the epoch ordered, until it is given the next epoch's topology; a node that topology does not have is off-boarded and
+/// takes no further part, while the others order the new epoch without it.
+#[test]
+fn a_deferred_epoch_starts_on_the_topology_it_is_given_and_a_node_left_out_is_off_boarded() {
+    let mut c = Cluster::new(&["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"], info());
+    for node in &mut c.nodes {
+        node.defer_epoch_start();
+    }
+    c.run(4_000);
+    for node in &c.nodes {
+        assert_eq!(
+            node.epoch_number(),
+            3,
+            "the epoch does not change by itself"
+        );
+        assert!(
+            node.awaiting_next_epoch(),
+            "every block of epoch 3 is ordered"
+        );
+    }
+    let without_d = EpochTopology {
+        nodes: ["SEQ::a", "SEQ::b", "SEQ::c"].map(String::from).to_vec(),
+        length: 9,
+        params: None,
+    };
+    let (now, micros) = (c.now_ms, c.now_ms as i64 * 1000);
+    for i in 0..4 {
+        for m in c.nodes[i].start_next_epoch(Some(without_d.clone()), None, now, micros) {
+            c.bus.push((i, m));
+        }
+    }
+    assert!(c.nodes[3].is_offboarded());
+    assert!(c.nodes[3]
+        .take_events()
+        .iter()
+        .any(|e| matches!(e, Event::OffBoarded { epoch: 4 })));
+    assert!(!c.nodes[0].is_offboarded());
+    c.run(6_000);
+    for i in 0..3 {
+        assert_eq!(c.nodes[i].epoch_number(), 4);
+        assert!(
+            c.nodes[i].awaiting_next_epoch(),
+            "{} ordered the nine blocks of epoch 4 without d",
+            c.names[i]
+        );
+    }
+    assert!(
+        c.nodes[3].tick(c.now_ms + 60_000, 0).is_empty(),
+        "d proposes nothing"
+    );
+    let prepare = c.nodes[0].sign(&prepare_message(4, 72, 0, "SEQ::a", vec![1; 32]));
+    assert!(
+        c.nodes[3].on_message(prepare, now, micros).is_empty(),
+        "d votes on nothing"
+    );
+}
+
+/// U-74 S6 (`IssConsensusSignatureVerifier.scala:147-166`): the canonical commits of the epoch before are verified with that epoch's keys. With the
+/// keys rotated at the boundary, the first proposal of the new epoch holds with the previous keys kept, and not without them.
+#[test]
+fn canonical_commits_of_the_epoch_before_are_verified_with_its_keys() {
+    let mut c = Cluster::new(&["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"], info());
+    for node in &mut c.nodes {
+        node.defer_epoch_start();
+    }
+    c.run(4_000);
+    let a = &mut c.nodes[0];
+    let (now, micros) = (c.now_ms, c.now_ms as i64 * 1000);
+    // the keys all rotated: none of the old fingerprints is known any more
+    let rotated: KeyLookup = Box::new(|_, _| None);
+    let _ = a.start_next_epoch(None, Some(rotated), now, micros);
+    let commits = a.last_epoch_last_commits.clone();
+    assert!(!commits.is_empty());
+    let pp = bft::PrePrepare {
+        block: Some(bft::OrderingBlock { proofs: vec![] }),
+        bft_time_canonical_commit_set: Some(bft::CanonicalCommitSet {
+            canonical_commits: commits,
+        }),
+    };
+    let nodes = a.nodes.clone();
+    let place = |previous_keys| crate::verify::ProposalPlace {
+        epoch: 4,
+        block: 72,
+        epoch_start_block: 72,
+        previous_in_segment: None,
+        current: &nodes,
+        previous: Some(&nodes),
+        previous_keys,
+        max_proofs: crate::verify::MAX_PROOFS_PER_PROPOSAL,
+    };
+    assert_eq!(
+        crate::verify::check_pre_prepare(&pp, &place(a.previous_keys.as_ref()), &a.keys),
+        Ok(())
+    );
+    assert!(
+        crate::verify::check_pre_prepare(&pp, &place(None), &a.keys).is_err(),
+        "with only the rotated keys the old commits do not verify"
+    );
+}
+
+/// U-74 S9 (`IssConsensusModule.processNewEpochTopology`, `BlacklistLeaderSelectionPolicyState.updateBlacklist`): an epoch runs on the sequencing
+/// parameters of its topology. Its view change timeouts and blacklisting are the new ones, and an epoch whose topology has none keeps them.
+#[test]
+fn an_epoch_runs_on_the_sequencing_parameters_of_its_topology() {
+    use crate::blacklist::{BlacklistConfig, HowLongToBlacklist, HowManyCanWeBlacklist};
+    use crate::sequencing_parameters::SequencingParameters;
+    let mut c = Cluster::new(&["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"], info());
+    for node in &mut c.nodes {
+        node.defer_epoch_start();
+    }
+    c.run(4_000);
+    let params = SequencingParameters {
+        view_change_timeout_ms: 3_000,
+        view_change_timeout_step_ms: 500,
+        view_change_timeout_upper_bound_ms: 1_000,
+        segment_length: 2,
+        blacklist: BlacklistConfig {
+            how_long: HowLongToBlacklist::Exponential {
+                maximum: Some(5),
+                initial_value: 0,
+            },
+            how_many: HowManyCanWeBlacklist::NoBlacklisting,
+        },
+        max_requests_in_batch: 4,
+        max_batches_per_proposal: 2,
+        stricter_detection_of_requests_potentially_changing_ordering_topology: true,
+    };
+    let nodes: Vec<String> = ["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"]
+        .map(String::from)
+        .to_vec();
+    let (now, micros) = (c.now_ms, c.now_ms as i64 * 1000);
+    let a = &mut c.nodes[0];
+    assert_eq!(a.sequencing_parameters(), SequencingParameters::default());
+    let _ = a.start_next_epoch(
+        Some(EpochTopology {
+            nodes,
+            length: params.epoch_length(4),
+            params: Some(params),
+        }),
+        None,
+        now,
+        micros,
+    );
+    assert_eq!(a.epoch_number(), 4);
+    assert_eq!(a.sequencing_parameters(), params);
+    assert_eq!(a.policy_state().config, params.blacklist);
+    assert_eq!(
+        a.policy_state().epoch_length,
+        8,
+        "segment length 2 × 4 nodes"
+    );
+    assert_eq!(a.timeout_for_view(0), 3_000);
+    assert_eq!(a.timeout_for_view(4), 4_000, "3 s + at most 1 s of steps");
+}
+
+/// U-74 S8 (`OriginalLeaderSegmentState.scala:84-89, 122-129, 211-213`; `IssSegmentModule.scala:435, 471-475`):
+/// an original leader still in view 0 stops proposing new view-0 slots once any block in its own
+/// segment is ordered with `view_number > 0`, resumes proposing in the next epoch, and also sets
+/// the guard during startup PBFT replay of a `view > 0` block.
+#[test]
+fn s8_leader_stops_proposing_after_observing_nonzero_view_ordered_block() {
+    use crate::blacklist::{BlacklistConfig, HowLongToBlacklist, HowManyCanWeBlacklist};
+    use crate::sequencing_parameters::SequencingParameters;
+
+    let mut c = Cluster::new(&["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"], info());
+    let no_blacklist = SequencingParameters {
+        blacklist: BlacklistConfig {
+            how_long: HowLongToBlacklist::NoBlacklisting,
+            how_many: HowManyCanWeBlacklist::NoBlacklisting,
+        },
+        ..SequencingParameters::default()
+    };
+    c.nodes[0].set_sequencing_parameters(no_blacklist);
+    c.nodes[0].set_view_change_timeout(600_000, 0);
+
+    let si = c.nodes[0]
+        .epoch()
+        .segments
+        .iter()
+        .position(|s| s.original_leader == "SEQ::a")
+        .unwrap();
+    let a_slots = c.nodes[0].epoch().segments[si].slots.clone();
+    let view1_leader = c.nodes[0].leader_in_view(si, 1).unwrap();
+    let view1_idx = c.names.iter().position(|n| n == &view1_leader).unwrap();
+
+    let cert_for = |c: &Cluster, block: i64, view: i64, leader_idx: usize, leader_name: &str| {
+        let pp = signed_by(
+            c,
+            leader_idx,
+            &pre_prepare_message(
+                3,
+                block,
+                view,
+                leader_name,
+                bft::OrderingBlock { proofs: vec![] },
+                bft::CanonicalCommitSet {
+                    canonical_commits: vec![],
+                },
+            ),
+        );
+        let hash = block_hash_of_evidence(&pp.message).unwrap();
+        let commits: Vec<bft::SignedMessage> = [1, 2, 3]
+            .into_iter()
+            .map(|i| {
+                signed_by(
+                    c,
+                    i,
+                    &commit_message(3, block, view, &c.names[i], hash.clone(), 1_000),
+                )
+            })
+            .collect();
+        bft::CommitCertificate {
+            pre_prepare: Some(pp),
+            commits,
+        }
+    };
+
+    // 1. Leader `SEQ::a` is still in view 0 and receives a CommitCertificate with view 1 for slot 0.
+    let cert_slot0_v1 = cert_for(&c, a_slots[0], 1, view1_idx, &view1_leader);
+    c.nodes[0]
+        .on_commit_certificate(cert_slot0_v1.clone(), 100, 100_000)
+        .unwrap();
+    assert!(c.nodes[0].is_ordered(a_slots[0]));
+    assert_eq!(c.nodes[0].segments[si].view, 0, "leader stayed in view 0");
+    assert!(c.nodes[0].observed_nonzero_view_block);
+
+    // Queue a valid signed proof and advance clock far past EMPTY_BLOCK_CREATION_MILLIS.
+    let key_of = |i: usize| ed25519_dalek::SigningKey::from_bytes(&[i as u8 + 1; 32]);
+    let proof = acked_proposal(&c, &[0, 1], 3, key_of)
+        .block
+        .unwrap()
+        .proofs
+        .pop()
+        .unwrap();
+    c.nodes[0].queue_proof(proof.clone()).unwrap();
+    let sent = c.nodes[0].tick(10_000, 10_000_000);
+    assert!(
+        !sent
+            .iter()
+            .filter_map(ConsensusNode::decode_consensus)
+            .any(|m| {
+                matches!(
+                    m.message,
+                    Some(bft::consensus_message::Message::PrePrepare(_))
+                )
+            }),
+        "must not propose slot 1 in epoch 3 after observing view > 0 ordered block in own segment"
+    );
+    assert_eq!(c.nodes[0].pending_proofs_len(), 1);
+
+    // 2. Complete the remaining blocks of epoch 3 so `SEQ::a` enters epoch 4, then verify resumption.
+    for block in 60..72 {
+        if c.nodes[0].is_ordered(block) {
+            continue;
+        }
+        let leader_name = c.nodes[0].epoch().leader_of(block).unwrap().to_string();
+        let leader_idx = c.names.iter().position(|n| n == &leader_name).unwrap();
+        let cert = cert_for(&c, block, 0, leader_idx, &leader_name);
+        c.nodes[0]
+            .on_commit_certificate(cert, 10_100, 10_100_000)
+            .unwrap();
+    }
+    assert_eq!(c.nodes[0].epoch_number(), 4);
+    assert!(!c.nodes[0].observed_nonzero_view_block);
+    assert_eq!(c.nodes[0].pending_proofs_len(), 1);
+
+    let next_epoch_sent = c.nodes[0].tick(11_000, 11_000_000);
+    let next_pp = next_epoch_sent
+        .iter()
+        .filter_map(ConsensusNode::decode_consensus)
+        .find_map(|m| match m.message {
+            Some(bft::consensus_message::Message::PrePrepare(pp)) => Some((m.block_metadata, pp)),
+            _ => None,
+        })
+        .expect("leader resumes proposing in the next epoch");
+    assert_eq!(next_pp.0.unwrap().epoch_number, 4);
+    assert_eq!(next_pp.1.block.unwrap().proofs.len(), 1);
+
+    // 3. Startup PBFT replay of a view > 0 block (both `Commit`+`NewView` replay and `CommitCertificate` replay).
+    let mut restarted = ConsensusNode::new(
+        "SEQ::a",
+        &c.names,
+        info(),
+        Signer {
+            key: key_of(0),
+            fingerprint: "fp-SEQ::a".into(),
+        },
+        keys_of(&c.names),
+        0,
+    );
+    restarted.set_view_change_timeout(600_000, 0);
+    let view_changes: Vec<bft::SignedMessage> = [1, 2, 3]
+        .into_iter()
+        .map(|i| {
+            signed_by(
+                &c,
+                i,
+                &bft::ConsensusMessage {
+                    block_metadata: Some(bft::BlockMetadata {
+                        epoch_number: 3,
+                        block_number: a_slots[0],
+                    }),
+                    view_number: 1,
+                    from: c.names[i].clone(),
+                    message: Some(bft::consensus_message::Message::ViewChange(
+                        bft::ViewChange {
+                            consensus_certs: Vec::new(),
+                        },
+                    )),
+                },
+            )
+        })
+        .collect();
+    let pre_prepares: Vec<bft::SignedMessage> = a_slots
+        .iter()
+        .map(|&block| {
+            signed_by(
+                &c,
+                view1_idx,
+                &pre_prepare_message(
+                    3,
+                    block,
+                    1,
+                    &view1_leader,
+                    bft::OrderingBlock { proofs: vec![] },
+                    bft::CanonicalCommitSet {
+                        canonical_commits: vec![],
+                    },
+                ),
+            )
+        })
+        .collect();
+    let hash_replay = block_hash_of_evidence(&pre_prepares[0].message).unwrap();
+    for i in [1, 2, 3] {
+        let commit = signed_by(
+            &c,
+            i,
+            &commit_message(3, a_slots[0], 1, &c.names[i], hash_replay.clone(), 1_000),
+        );
+        let _ = restarted.on_message(commit, 10, 10_000);
+    }
+    let nv = signed_by(
+        &c,
+        view1_idx,
+        &bft::ConsensusMessage {
+            block_metadata: Some(bft::BlockMetadata {
+                epoch_number: 3,
+                block_number: a_slots[0],
+            }),
+            view_number: 1,
+            from: view1_leader,
+            message: Some(bft::consensus_message::Message::NewView(bft::NewView {
+                view_changes,
+                pre_prepares,
+            })),
+        },
+    );
+    let _ = restarted.on_message(nv, 20, 20_000);
+    assert!(restarted.is_ordered(a_slots[0]));
+    assert!(restarted.observed_nonzero_view_block);
+    restarted.queue_proof(proof.clone()).unwrap();
+    let replay_sent = restarted.tick(10_000, 10_000_000);
+    assert!(
+        !replay_sent
+            .iter()
+            .filter_map(ConsensusNode::decode_consensus)
+            .any(|m| matches!(
+                m.message,
+                Some(bft::consensus_message::Message::PrePrepare(_))
+            )),
+        "restarted node must not propose after PBFT replay of view > 0 block"
+    );
+
+    let mut restarted_cert = ConsensusNode::new(
+        "SEQ::a",
+        &c.names,
+        info(),
+        Signer {
+            key: key_of(0),
+            fingerprint: "fp-SEQ::a".into(),
+        },
+        keys_of(&c.names),
+        0,
+    );
+    restarted_cert.set_view_change_timeout(600_000, 0);
+    restarted_cert
+        .on_commit_certificate(cert_slot0_v1, 20, 20_000)
+        .unwrap();
+    assert!(restarted_cert.observed_nonzero_view_block);
+    restarted_cert.queue_proof(proof).unwrap();
+    let replay_cert_sent = restarted_cert.tick(10_000, 10_000_000);
+    assert!(replay_cert_sent.is_empty());
+}
+
+/// U-74 S12a (`ViewChangeMessageValidator.scala:70-83, 182-187`): both standalone `ViewChange`
+/// and `NewView` embedding a `ViewChange` must reject duplicate consensus certificates for the
+/// same `block_number`.
+#[test]
+fn s12_view_change_with_duplicate_block_certificates_is_rejected() {
+    let mut c = Cluster::new(&["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"], info());
+    let slots = c.nodes[0].epoch().segments[0].slots.clone();
+    let first_block = slots[0];
+    let orig_leader = c.nodes[0].epoch().segments[0].original_leader.clone();
+    let orig_idx = c.names.iter().position(|n| n == &orig_leader).unwrap();
+    let view1_leader = c.nodes[0].leader_in_view(0, 1).unwrap();
+    let view1_idx = c.names.iter().position(|n| n == &view1_leader).unwrap();
+    let view2_leader = c.nodes[0].leader_in_view(0, 2).unwrap();
+    let view2_idx = c.names.iter().position(|n| n == &view2_leader).unwrap();
+
+    let make_prepare_cert = |view: i64, leader_idx: usize, leader_name: &str, voters: &[usize]| {
+        let pp = signed_by(
+            &c,
+            leader_idx,
+            &pre_prepare_message(
+                3,
+                first_block,
+                view,
+                leader_name,
+                bft::OrderingBlock { proofs: vec![] },
+                bft::CanonicalCommitSet {
+                    canonical_commits: vec![],
+                },
+            ),
+        );
+        let hash = block_hash_of_evidence(&pp.message).unwrap();
+        let prepares = voters
+            .iter()
+            .map(|&i| {
+                signed_by(
+                    &c,
+                    i,
+                    &prepare_message(3, first_block, view, &c.names[i], hash.clone()),
+                )
+            })
+            .collect();
+        (
+            pp.clone(),
+            bft::ConsensusCertificate {
+                certificate: Some(bft::consensus_certificate::Certificate::PrepareCertificate(
+                    bft::PrepareCertificate {
+                        pre_prepare: Some(pp),
+                        prepares,
+                    },
+                )),
+            },
+        )
+    };
+
+    let (_pp_v0, cert_v0) = make_prepare_cert(0, orig_idx, &orig_leader, &[0, 1, 2]);
+    let (pp_v1, cert_v1) = make_prepare_cert(1, view1_idx, &view1_leader, &[1, 2, 3]);
+    assert_eq!(c.nodes[0].verify_certificate(&cert_v0, 2), Ok(()));
+    assert_eq!(c.nodes[0].verify_certificate(&cert_v1, 2), Ok(()));
+
+    // 1. Standalone ViewChange carrying two valid certificates for `first_block`.
+    let evil_idx = 3;
+    let evil_name = c.names[evil_idx].clone();
+    let dup_vc_msg = bft::ConsensusMessage {
+        block_metadata: Some(bft::BlockMetadata {
+            epoch_number: 3,
+            block_number: first_block,
+        }),
+        view_number: 2,
+        from: evil_name.clone(),
+        message: Some(bft::consensus_message::Message::ViewChange(
+            bft::ViewChange {
+                consensus_certs: vec![cert_v0, cert_v1],
+            },
+        )),
+    };
+    let signed_dup_vc = signed_by(&c, evil_idx, &dup_vc_msg);
+    let _ = c.nodes[0].on_message(signed_dup_vc.clone(), 100, 100_000);
+    assert!(
+        c.nodes[0].segments[0]
+            .view_changes
+            .get(&2)
+            .is_none_or(|vs| !vs.view_changes.contains_key(&evil_name)),
+        "standalone ViewChange with duplicate certs for one block must not be stored"
+    );
+    let vc_events = c.nodes[0].take_events();
+    assert!(
+        vc_events.iter().any(|e| matches!(
+            e,
+            Event::Dropped(msg) if msg.contains("more than one consensus certificate for block")
+        )),
+        "expected duplicate certificate drop event, got {vc_events:?}"
+    );
+
+    // 2. Embedded ViewChange inside NewView carrying the same duplicate certificates.
+    let mut view_changes = vec![signed_dup_vc];
+    for i in [1usize, 2usize] {
+        view_changes.push(signed_by(
+            &c,
+            i,
+            &bft::ConsensusMessage {
+                block_metadata: Some(bft::BlockMetadata {
+                    epoch_number: 3,
+                    block_number: first_block,
+                }),
+                view_number: 2,
+                from: c.names[i].clone(),
+                message: Some(bft::consensus_message::Message::ViewChange(
+                    bft::ViewChange {
+                        consensus_certs: Vec::new(),
+                    },
+                )),
+            },
+        ));
+    }
+    let mut pre_prepares = vec![pp_v1];
+    for &block in &slots[1..] {
+        pre_prepares.push(signed_by(
+            &c,
+            view2_idx,
+            &pre_prepare_message(
+                3,
+                block,
+                2,
+                &view2_leader,
+                bft::OrderingBlock { proofs: vec![] },
+                bft::CanonicalCommitSet {
+                    canonical_commits: vec![],
+                },
+            ),
+        ));
+    }
+    let nv_msg = bft::ConsensusMessage {
+        block_metadata: Some(bft::BlockMetadata {
+            epoch_number: 3,
+            block_number: first_block,
+        }),
+        view_number: 2,
+        from: view2_leader,
+        message: Some(bft::consensus_message::Message::NewView(bft::NewView {
+            view_changes,
+            pre_prepares,
+        })),
+    };
+    let err = c.nodes[0].validate_new_view(0, 2, &nv_msg).unwrap_err();
+    assert!(
+        err.contains("more than one consensus certificate for block"),
+        "expected duplicate block certificate error from validate_new_view, got: {err}"
+    );
+    let signed_nv = signed_by(&c, view2_idx, &nv_msg);
+    let _ = c.nodes[0].on_message(signed_nv, 150, 150_000);
+    assert_eq!(c.nodes[0].segments[0].view, 0);
+    let nv_events = c.nodes[0].take_events();
+    assert!(
+        nv_events.iter().any(|e| matches!(
+            e,
+            Event::Dropped(msg) if msg.contains("more than one consensus certificate for block")
+        )),
+        "expected NewView drop event, got {nv_events:?}"
+    );
+}
+
+/// U-74 S11 (`DisseminationStatus.scala:78-107`, `AvailabilityModule.scala:821-901`):
+/// `revalidate_pending_proofs` on epoch transition strips acks from removed or unverified nodes,
+/// retains proofs still meeting the new weak quorum with trimmed acks, moves proofs below weak
+/// quorum to `regressed_proofs`, and drops expired proofs.
+#[test]
+fn s11_pending_proofs_revalidated_across_epoch_topology_change() {
+    let names_0 = ["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::d"];
+    let info_0 = EpochInfo {
+        number: 0,
+        start_block_number: 0,
+        length: 4,
+    };
+    let mut c = Cluster::new(&names_0, info_0);
+    for node in &mut c.nodes {
+        node.defer_epoch_start();
+    }
+    c.run(2_000);
+    assert!(c.nodes.iter().all(|n| n.awaiting_next_epoch()));
+
+    let sign_proof = |payload: &[u8], epoch: i64, ackers: &[usize]| -> bft::ProofOfAvailability {
+        let batch = crate::availability::batch_id(
+            &[crate::availability::Request {
+                tag: "send".into(),
+                payload: payload.to_vec(),
+            }],
+            epoch,
+            37,
+        )
+        .unwrap();
+        let acks = ackers
+            .iter()
+            .map(|&i| {
+                let key = ed25519_dalek::SigningKey::from_bytes(&[i as u8 + 1; 32]);
+                let sig = crate::availability::sign_ack(
+                    &batch,
+                    epoch,
+                    &c.names[i],
+                    &key,
+                    &format!("fp-{}", c.names[i]),
+                )
+                .unwrap();
+                bft::AvailabilityAck {
+                    from: c.names[i].clone(),
+                    signature: Some(sig),
+                }
+            })
+            .collect();
+        bft::ProofOfAvailability {
+            batch_id: batch.0,
+            acks,
+            epoch_number: epoch,
+        }
+    };
+
+    // In epoch 0 (`{a, b, c, d}`, weak = 2), both {a, b, d} and {a, d} are valid.
+    let proof1 = sign_proof(b"keep-after-removal", 0, &[0, 1, 3]);
+    let proof2 = sign_proof(b"regress-after-removal", 0, &[0, 3]);
+    assert_eq!(
+        c.nodes[0].check_proofs(&[proof1.clone(), proof2.clone()]),
+        Ok(())
+    );
+    c.nodes[0].queue_proof(proof1.clone()).unwrap();
+    c.nodes[0].queue_proof(proof2.clone()).unwrap();
+    assert_eq!(c.nodes[0].pending_proofs_len(), 2);
+
+    // Advance to epoch 1 removing `d` and adding `e` (`{a, b, c, e}`, n = 4 => weak = 2).
+    // Note `weak_quorum_size(3) == 1` per `OrderingTopology.scala:168-181`, so 4-node `{a, b, c, e}`
+    // preserves `weak = 2` where `{a, b}` stays valid and `{a}` falls below weak quorum.
+    let names_1 = ["SEQ::a", "SEQ::b", "SEQ::c", "SEQ::e"]
+        .map(String::from)
+        .to_vec();
+    let keys_1 = || -> KeyLookup {
+        let names = names_1.clone();
+        Box::new(move |from, fp| {
+            let seed = match from {
+                "SEQ::a" => 1u8,
+                "SEQ::b" => 2u8,
+                "SEQ::c" => 3u8,
+                "SEQ::e" => 5u8,
+                _ => return None,
+            };
+            let _ = names.iter().find(|n| n.as_str() == from)?;
+            (fp == format!("fp-{from}")).then(|| {
+                crate::wire::test_key(
+                    &ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key(),
+                    Some(fp),
+                )
+            })
+        })
+    };
+    let topo_1 = EpochTopology {
+        nodes: names_1.clone(),
+        length: 4,
+        params: None,
+    };
+    let (now, micros) = (c.now_ms, c.now_ms as i64 * 1000);
+    for i in 0..4 {
+        let _ = c.nodes[i].start_next_epoch(Some(topo_1.clone()), Some(keys_1()), now, micros);
+    }
+    assert!(c.nodes[3].is_offboarded());
+    assert_eq!(c.nodes[0].epoch_number(), 1);
+    assert_eq!(c.nodes[0].pending_proofs_len(), 1);
+
+    let regressed = c.nodes[0].take_regressed_proofs();
+    assert_eq!(regressed.len(), 1);
+    assert_eq!(regressed[0].batch_id, proof2.batch_id);
+    let reg_ackers: Vec<&str> = regressed[0].acks.iter().map(|a| a.from.as_str()).collect();
+    assert_eq!(
+        reg_ackers,
+        vec!["SEQ::a"],
+        "removed node d must be stripped"
+    );
+    assert!(c.nodes[0].take_regressed_proofs().is_empty());
+
+    // `proof1` stays queued with `{a, b}` (`d` stripped) and is proposed validly in epoch 1.
+    let sent = c.nodes[0].tick(now + 100, micros + 100_000);
+    let pp_signed = sent
+        .iter()
+        .find(|m| {
+            ConsensusNode::decode_consensus(m).is_some_and(|cm| {
+                matches!(
+                    cm.message,
+                    Some(bft::consensus_message::Message::PrePrepare(_))
+                )
+            })
+        })
+        .cloned()
+        .expect("SEQ::a proposes proof1 in epoch 1");
+    let pp = match ConsensusNode::decode_consensus(&pp_signed).unwrap().message {
+        Some(bft::consensus_message::Message::PrePrepare(pp)) => pp,
+        _ => unreachable!(),
+    };
+    let proposed_proofs = &pp.block.unwrap().proofs;
+    assert_eq!(proposed_proofs.len(), 1);
+    assert_eq!(proposed_proofs[0].batch_id, proof1.batch_id);
+    let kept_ackers: Vec<&str> = proposed_proofs[0]
+        .acks
+        .iter()
+        .map(|a| a.from.as_str())
+        .collect();
+    assert_eq!(kept_ackers, vec!["SEQ::a", "SEQ::b"]);
+    assert_eq!(c.nodes[1].check_proofs(proposed_proofs), Ok(()));
+    let _ = c.nodes[1].on_message(pp_signed, now + 100, micros + 100_000);
+    let peer_events = c.nodes[1].take_events();
+    assert!(
+        !peer_events.iter().any(|e| matches!(e, Event::Dropped(_))),
+        "peer must accept trimmed proof proposal without dropping: {peer_events:?}"
+    );
+
+    // Expired proofs (> BATCH_VALIDITY_EPOCHS old) are dropped outright, not regressed.
+    let mut aged = ConsensusNode::new(
+        "SEQ::a",
+        &names_1,
+        EpochInfo {
+            number: BATCH_VALIDITY_EPOCHS,
+            start_block_number: BATCH_VALIDITY_EPOCHS * 4,
+            length: 4,
+        },
+        Signer {
+            key: ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]),
+            fingerprint: "fp-SEQ::a".into(),
+        },
+        keys_1(),
+        0,
+    );
+    aged.queue_proof(proof1).unwrap();
+    aged.revalidate_pending_proofs();
+    assert_eq!(aged.pending_proofs_len(), 0);
+    assert!(aged.take_regressed_proofs().is_empty());
 }

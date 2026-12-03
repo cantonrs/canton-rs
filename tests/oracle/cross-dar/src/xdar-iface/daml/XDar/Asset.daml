@@ -1,0 +1,18 @@
+-- | M-018 fixture: template-free interface package shared by two DARs.
+module XDar.Asset where
+
+data AssetView = AssetView with
+    owner : Party
+    label : Text
+  deriving (Eq, Show)
+
+interface Asset where
+  viewtype AssetView
+  describe : Text
+
+  nonconsuming choice Asset_Describe : Text
+    with
+      actor : Party
+    controller actor
+    do
+      pure (describe this)

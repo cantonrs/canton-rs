@@ -1,9 +1,9 @@
 apiVersion: 1
 
 providers:
-  - name: "Canton-RS Dashboards"
+  - name: "Oltenrs Dashboards"
     orgId: 1
-    folder: "Canton-RS"
+    folder: "Oltenrs"
     type: file
     disableDeletion: false
     updateIntervalSeconds: 10

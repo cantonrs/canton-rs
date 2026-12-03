@@ -76,11 +76,11 @@ fn a_storage_config_means_the_target_the_official_node_used() {
     assert_eq!(checked, 4);
 }
 
-/// The target's schema and application name are the session's (`CANTON_RS_PG_URL`, run by `scripts/verify-pg-migrate.sh`).
+/// The target's schema and application name are the session's (`OLTENRS_PG_URL`, run by `scripts/verify-pg-migrate.sh`).
 #[cfg(feature = "pg-tests")]
 #[test]
 fn a_connection_has_the_schema_and_the_name_its_config_says() {
-    let url = std::env::var("CANTON_RS_PG_URL").expect("CANTON_RS_PG_URL");
+    let url = std::env::var("OLTENRS_PG_URL").expect("OLTENRS_PG_URL");
     let rest = url.strip_prefix("postgres://").unwrap();
     let (cred, hostdb) = rest.split_once('@').unwrap();
     let (user, password) = cred.split_once(':').unwrap();
@@ -98,16 +98,13 @@ fn a_connection_has_the_schema_and_the_name_its_config_says() {
             .unwrap();
         (r.get(0), r.get(1))
     };
-    assert_eq!(
-        (schema.as_str(), name.as_str()),
-        ("pg_catalog", "canton-rs")
-    );
+    assert_eq!((schema.as_str(), name.as_str()), ("pg_catalog", "oltenrs"));
 }
 
 #[cfg(feature = "pg-tests")]
 #[test]
 fn connection_init_sql_runs_on_connect_and_rejects_bad_sql() {
-    let url = std::env::var("CANTON_RS_PG_URL").expect("CANTON_RS_PG_URL");
+    let url = std::env::var("OLTENRS_PG_URL").expect("OLTENRS_PG_URL");
     let target = PgTarget::from_url_or_jdbc(
         &url,
         None,

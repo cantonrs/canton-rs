@@ -4,7 +4,7 @@
 //! the completion. Held ([`SharedNode::hold_until_shown`]), they are handed over again after a restart until marked shown: an approval of
 //! another participant as a [`RemoteTransaction`] ([`SharedNode::take_unshown`]), a fate of this node's own submission as a late fate with
 //! its transaction.
-use super::{RemoteTransaction, SharedNode};
+use super::{RemoteTopologyTransaction, RemoteTransaction, SharedNode};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
@@ -146,6 +146,33 @@ impl SharedNode {
             // startup `take_unshown()` already handed to the service (`RT-059`).
             n.remote.retain(|tx| tx.request_id != request_id);
             n.runtime.applied_shown(request_id)
+        })?
+    }
+
+    /// Effective topology authorization diffs kept and not yet marked shown, oldest effective time first (U-75).
+    /// Each is marked shown with [`SharedNode::applied_topology_shown`] once recorded.
+    pub fn take_unshown_topology(&self) -> Result<Vec<RemoteTopologyTransaction>, String> {
+        self.with(|n| {
+            if let Some(err) = n.board.storage_fault()? {
+                return Err(err);
+            }
+            let unshown = n.runtime.unshown_topology();
+            Ok(unshown.into_iter().map(|tx| n.show_topology(tx)).collect())
+        })?
+    }
+
+    /// The effective topology transaction at `effective_time_micros` was recorded by whoever shows it (U-75).
+    pub fn applied_topology_shown(&self, effective_time_micros: i64) -> Result<(), String> {
+        self.with(|n| {
+            // [CANTON-NOTE: INVARIANT] Drop any queued in-memory `topology_remote` copy once `outbox`
+            // marks it shown so eager readers never re-deliver an update startup `take_unshown_topology()`
+            // already handed to the service.
+            n.topology_remote
+                .retain(|tx| tx.effective_time_micros != effective_time_micros);
+            if let Err(err) = n.runtime.mark_topology_shown(effective_time_micros) {
+                return Err(n.board.note_storage_fault(&err));
+            }
+            Ok(())
         })?
     }
 

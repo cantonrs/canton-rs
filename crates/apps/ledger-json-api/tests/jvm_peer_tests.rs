@@ -9,8 +9,8 @@
 //! [CANTON-NOTE: LIMITATION] The party has threshold 1 and the Rust node confirms for it too, so the **verdict** alone does not show that p1
 //! agreed: p1's own `Phase 4` line does. A rejection by p1 would not turn the verdict (the node's approval meets the threshold).
 //!
-//! Needs the sandbox's facts in the environment (`CANTON_RS_SEQUENCER_URL`, `CANTON_RS_MEMBER_P1`, `CANTON_RS_CONTAINER`,
-//! `CANTON_RS_WORK_DIR`); compiled only with the `jvm-peer-tests` feature, run by `scripts/verify-sequencer-connect.sh`.
+//! Needs the sandbox's facts in the environment (`OLTENRS_SEQUENCER_URL`, `OLTENRS_MEMBER_P1`, `OLTENRS_CONTAINER`,
+//! `OLTENRS_WORK_DIR`); compiled only with the `jvm-peer-tests` feature, run by `scripts/verify-sequencer-connect.sh`.
 #![cfg(feature = "jvm-peer-tests")]
 #![allow(clippy::unwrap_used, reason = "integration test helper")]
 
@@ -123,7 +123,7 @@ fn unique(prefix: &str) -> String {
 /// The log of the sandbox container (every node's lines).
 fn node_log() -> String {
     let out = std::process::Command::new("docker")
-        .args(["logs", &var("CANTON_RS_CONTAINER")])
+        .args(["logs", &var("OLTENRS_CONTAINER")])
         .output()
         .expect("docker logs");
     format!(
@@ -152,7 +152,7 @@ fn log_line_with(needles: &[&str], secs: u32) -> Option<String> {
 /// [CANTON-NOTE: WHY] p1 can authorize only a proposal it has stored: a request that arrives before the broadcast reached p1 fails
 /// (`SCF authorize_failed`, measured on the first run). The request is repeated until p1 says `authorized`.
 fn have_p1_authorize(hash: &[u8]) {
-    let dir = Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     std::fs::create_dir_all(&dir).unwrap();
     let hex_hash = hex::encode(hash);
     let count = |what: &str| {
@@ -193,10 +193,10 @@ struct Peer {
 
 fn peer(name: &str, shared: &str, uploads: &[&str]) -> Peer {
     let boot = dar("contracts/target/sample-contract.dar");
-    let mut node = Node::connect(&var("CANTON_RS_SEQUENCER_URL"), &unique(name), &boot)
+    let mut node = Node::connect(&var("OLTENRS_SEQUENCER_URL"), &unique(name), &boot)
         .expect("the node joins the official synchronizer");
     let member = node.identity.member();
-    let p1_uid = var("CANTON_RS_MEMBER_P1")
+    let p1_uid = var("OLTENRS_MEMBER_P1")
         .trim_start_matches("PAR::")
         .to_string();
     let party = node
@@ -735,7 +735,7 @@ fn post(
 #[test]
 fn the_json_api_reports_the_veto_of_the_official_participant_as_a_failed_completion() {
     let boot = dar("contracts/target/sample-contract.dar");
-    let mut node = Node::connect(&var("CANTON_RS_SEQUENCER_URL"), &unique("json-veto"), &boot)
+    let mut node = Node::connect(&var("OLTENRS_SEQUENCER_URL"), &unique("json-veto"), &boot)
         .expect("the node joins the official synchronizer");
     let me = node.identity.uid();
     // vetted on the synchronizer, so that p1's only objection is the contract it never saw (measured without: p1 also noted
@@ -772,7 +772,7 @@ fn the_json_api_reports_the_veto_of_the_official_participant_as_a_failed_complet
         .ok()
         .expect("nobody else holds the committer")
         .into_node();
-    let p1_uid = var("CANTON_RS_MEMBER_P1")
+    let p1_uid = var("OLTENRS_MEMBER_P1")
         .trim_start_matches("PAR::")
         .to_string();
     node.rehost_party(
@@ -948,7 +948,7 @@ fn p1_http_bytes(
     payload: &[u8],
 ) -> (u16, serde_json::Value) {
     use std::io::{Read, Write};
-    let addr = var("CANTON_RS_P1_HTTP");
+    let addr = var("OLTENRS_P1_HTTP");
     let mut stream = std::net::TcpStream::connect(&addr).expect("p1 JSON API is reachable");
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(60)))
@@ -1082,7 +1082,7 @@ fn p1_prepare_cost_estimation_shapes_are_recorded() {
         ),
     );
     assert_eq!(st_sigs, 200, "prepare with expected signatures: {sigs}");
-    write_inputs("K-01-K-07", None, json!({"p1": var("CANTON_RS_MEMBER_P1")}));
+    write_inputs("K-01-K-07", None, json!({"p1": var("OLTENRS_MEMBER_P1")}));
     // what the shape is decides K-07; it is printed so the run log shows it even without SIM_ORACLE_OUT
     println!(
         "SIM001 no-hints costEstimation={}",
@@ -1110,7 +1110,7 @@ fn sim001_k07_hint_validation_answers_as_the_official_participant() {
         &["contracts/target/sample-contract.dar"],
     );
     let party = peer.party.clone();
-    let logical = canton_participant::multi_node::logical(&var("CANTON_RS_EXPECT_SYNCHRONIZER"));
+    let logical = canton_participant::multi_node::logical(&var("OLTENRS_EXPECT_SYNCHRONIZER"));
     peer.service
         .v2_state()
         .set_synchronizer_id_for_test(&logical);
@@ -1201,7 +1201,7 @@ fn sim001_k07_hint_validation_answers_as_the_official_participant() {
     write_inputs(
         "K-07-hints",
         None,
-        json!({"p1": var("CANTON_RS_MEMBER_P1"), "rust": peer.member}),
+        json!({"p1": var("OLTENRS_MEMBER_P1"), "rust": peer.member}),
     );
     if let Ok(out) = std::env::var("SIM_ORACLE_OUT") {
         std::fs::create_dir_all(&out).unwrap();
@@ -1221,7 +1221,7 @@ fn sim001_k07_hint_validation_answers_as_the_official_participant() {
 #[test]
 #[ignore = "turns traffic control on for the shared sandbox; run it alone"]
 fn p1_prepare_cost_estimation_with_traffic_control_on() {
-    let dir = Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     std::fs::create_dir_all(&dir).unwrap();
     let traffic = |command: &str| -> String {
         let file = format!("{}.trafficcmd", unique("sim001tc"));
@@ -1286,7 +1286,7 @@ fn p1_prepare_cost_estimation_with_traffic_control_on() {
     write_inputs(
         "traffic-on",
         Some(&enabled),
-        json!({"p1": var("CANTON_RS_MEMBER_P1")}),
+        json!({"p1": var("OLTENRS_MEMBER_P1")}),
     );
     let cost = &answer["costEstimation"];
     println!("SIM001 traffic-on costEstimation={cost}");
@@ -1297,8 +1297,8 @@ fn p1_prepare_cost_estimation_with_traffic_control_on() {
             "status": 200,
             "response": answer,
             "traffic": {"readVsWriteScalingFactor": 200, "baseEventCost": 7, "freeConfirmationResponses": false},
-            "member": var("CANTON_RS_MEMBER_P1"),
-            "physicalSynchronizerId": var("CANTON_RS_EXPECT_SYNCHRONIZER"),
+            "member": var("OLTENRS_MEMBER_P1"),
+            "physicalSynchronizerId": var("OLTENRS_EXPECT_SYNCHRONIZER"),
         });
         std::fs::write(
             format!("{out}/traffic-on.json"),
@@ -1314,7 +1314,7 @@ fn p1_prepare_cost_estimation_with_traffic_control_on() {
         "traffic control reached p1: {answer}"
     );
     // the executing participant confirms for its admin party and the submitting party it hosts; the sandbox has one mediator
-    let member = var("CANTON_RS_MEMBER_P1");
+    let member = var("OLTENRS_MEMBER_P1");
     let admin = member.strip_prefix("PAR::").unwrap_or(&member).to_string();
     let mut confirming = vec![admin, party];
     confirming.sort();
@@ -1324,7 +1324,7 @@ fn p1_prepare_cost_estimation_with_traffic_control_on() {
         .unwrap()
         .as_micros() as i64;
     let envelope = canton_participant::participant_runtime::mock_confirmation_response(
-        &var("CANTON_RS_EXPECT_SYNCHRONIZER"),
+        &var("OLTENRS_EXPECT_SYNCHRONIZER"),
         &member,
         &confirming,
         at,
@@ -1366,7 +1366,7 @@ fn rust_prepare_estimates_the_request_cost_the_official_sequencer_charges() {
     let payload = json!({"bank": sima, "owner": sima, "auditor": sima, "assetSymbol": "USD", "amount": "1.0"});
     // the contract the exercise rounds use, created while traffic control is off; the paid exercises are refused, so it stays active
     let held = create(&peer.service, &sima, holding, payload.clone());
-    let dir = Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     std::fs::create_dir_all(&dir).unwrap();
     let traffic = |command: &str| -> String {
         let file = format!("{}.trafficcmd", unique("sim001rq"));
@@ -1504,7 +1504,7 @@ fn rust_prepare_estimates_the_request_cost_the_official_sequencer_charges() {
     write_inputs(
         "K-08",
         Some(&enabled),
-        json!({"p1": var("CANTON_RS_MEMBER_P1"), "rust": peer.member}),
+        json!({"p1": var("OLTENRS_MEMBER_P1"), "rust": peer.member}),
     );
     if let Ok(out) = std::env::var("SIM_ORACLE_OUT") {
         std::fs::create_dir_all(&out).unwrap();
@@ -1525,7 +1525,7 @@ fn rust_prepare_estimates_the_request_cost_the_official_sequencer_charges() {
 fn rust_participant_pays_its_traffic_and_is_approved() {
     let peer = peer("sim001-pay", "simp", &[]);
     let simp = peer.party.clone();
-    let dir = Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     std::fs::create_dir_all(&dir).unwrap();
     let traffic = |command: &str| -> String {
         let file = format!("{}.trafficcmd", unique("sim001pay"));
@@ -1633,8 +1633,7 @@ fn p1_externally_signed_create_reaches_the_rust_observer_with_its_authorization(
     // the rest of `peer` (its service and node, which receive the requests) lives to the end of the test
     let observer = peer.party;
     canton_participant::view_decision::external_trees::start();
-    let logical_sync =
-        canton_participant::multi_node::logical(&var("CANTON_RS_EXPECT_SYNCHRONIZER"));
+    let logical_sync = canton_participant::multi_node::logical(&var("OLTENRS_EXPECT_SYNCHRONIZER"));
     let hint = unique("u56ext");
     let seed: [u8; 32] = Sha256::digest(hint.as_bytes()).into();
     let sk = SigningKey::from_bytes(&seed);
@@ -1889,7 +1888,7 @@ fn p1_externally_signed_create_reaches_the_rust_observer_with_its_authorization(
                 "prepareAnswer": prepared,
                 "signature": signature,
                 "executeAnswer": executed,
-                "physicalSynchronizerId": var("CANTON_RS_EXPECT_SYNCHRONIZER"),
+                "physicalSynchronizerId": var("OLTENRS_EXPECT_SYNCHRONIZER"),
                 "trees": trees.iter().map(|t| encode_base64(t)).collect::<Vec<_>>(),
             });
             std::fs::write(
@@ -1939,7 +1938,7 @@ impl ExternalOnP1 {
         use ed25519_dalek::{pkcs8::EncodePublicKey, SigningKey};
         use sha2::{Digest, Sha256};
         let logical_sync =
-            canton_participant::multi_node::logical(&var("CANTON_RS_EXPECT_SYNCHRONIZER"));
+            canton_participant::multi_node::logical(&var("OLTENRS_EXPECT_SYNCHRONIZER"));
         let seed: [u8; 32] = Sha256::digest(hint.as_bytes()).into();
         let key = SigningKey::from_bytes(&seed);
         let spki = key
@@ -2026,7 +2025,7 @@ fn rust_executes_an_externally_signed_create_the_official_participant_confirms()
     peer.service
         .v2_state()
         .set_synchronizer_id_for_test(&canton_participant::multi_node::logical(&var(
-            "CANTON_RS_EXPECT_SYNCHRONIZER",
+            "OLTENRS_EXPECT_SYNCHRONIZER",
         )));
     canton_participant::view_decision::external_trees::start();
     let external = ExternalOnP1::onboard(&unique("u56snd"));
@@ -2273,7 +2272,7 @@ fn rust_prepare_estimates_an_externally_signed_request_the_official_sequencer_ch
     peer.service
         .v2_state()
         .set_synchronizer_id_for_test(&canton_participant::multi_node::logical(&var(
-            "CANTON_RS_EXPECT_SYNCHRONIZER",
+            "OLTENRS_EXPECT_SYNCHRONIZER",
         )));
     let external = ExternalOnP1::onboard(&unique("simext"));
     let party = external.party.clone();
@@ -2364,7 +2363,7 @@ fn rust_prepare_estimates_an_externally_signed_request_the_official_sequencer_ch
         })
         .expect("the held contract's id")
         .to_string();
-    let dir = Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     std::fs::create_dir_all(&dir).unwrap();
     let traffic = |command: &str| -> String {
         let file = format!("{}.trafficcmd", unique("simexttc"));
@@ -2450,7 +2449,7 @@ fn rust_prepare_estimates_an_externally_signed_request_the_official_sequencer_ch
     write_inputs(
         "K-02",
         Some(&enabled),
-        json!({"p1": var("CANTON_RS_MEMBER_P1"), "rust": peer.member}),
+        json!({"p1": var("OLTENRS_MEMBER_P1"), "rust": peer.member}),
     );
     if let Ok(out) = std::env::var("SIM_ORACLE_OUT") {
         std::fs::create_dir_all(&out).unwrap();
@@ -2474,13 +2473,13 @@ fn sim001_k06_free_confirmation_responses_cost_nothing_on_both_participants() {
         &["contracts/target/sample-contract.dar"],
     );
     let observer = peer.party.clone();
-    let logical = canton_participant::multi_node::logical(&var("CANTON_RS_EXPECT_SYNCHRONIZER"));
+    let logical = canton_participant::multi_node::logical(&var("OLTENRS_EXPECT_SYNCHRONIZER"));
     peer.service
         .v2_state()
         .set_synchronizer_id_for_test(&logical);
     let external = ExternalOnP1::onboard(&unique("simk06"));
     let party = external.party;
-    let dir = Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     std::fs::create_dir_all(&dir).unwrap();
     let traffic = |command: &str| -> String {
         let file = format!("{}.trafficcmd", unique("simk06tc"));
@@ -2573,7 +2572,7 @@ fn sim001_k06_free_confirmation_responses_cost_nothing_on_both_participants() {
     write_inputs(
         "K-06",
         Some(&enabled),
-        json!({"p1": var("CANTON_RS_MEMBER_P1"), "rust": peer.member}),
+        json!({"p1": var("OLTENRS_MEMBER_P1"), "rust": peer.member}),
     );
     if let Ok(out) = std::env::var("SIM_ORACLE_OUT") {
         std::fs::create_dir_all(&out).unwrap();
@@ -2603,7 +2602,7 @@ fn sim001_k04_k09_k10_nested_exercise_estimate_determinism_and_no_side_effects()
         ],
     );
     let observer = peer.party.clone();
-    let logical = canton_participant::multi_node::logical(&var("CANTON_RS_EXPECT_SYNCHRONIZER"));
+    let logical = canton_participant::multi_node::logical(&var("OLTENRS_EXPECT_SYNCHRONIZER"));
     peer.service
         .v2_state()
         .set_synchronizer_id_for_test(&logical);
@@ -2711,7 +2710,7 @@ fn sim001_k04_k09_k10_nested_exercise_estimate_determinism_and_no_side_effects()
         .to_string();
     let forward = json!([{"ExerciseCommand": {"templateId": "#nested-chain:Chain:Hop", "contractId": hop,
         "choice": "Forward", "choiceArgument": {}}}]);
-    let dir = Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     std::fs::create_dir_all(&dir).unwrap();
     let traffic = |command: &str| -> String {
         let file = format!("{}.trafficcmd", unique("simk04tc"));
@@ -2975,7 +2974,7 @@ fn sim001_k04_k09_k10_nested_exercise_estimate_determinism_and_no_side_effects()
     write_inputs(
         "K-04-K-09-K-10",
         Some(&enabled),
-        json!({"p1": var("CANTON_RS_MEMBER_P1"), "rust": peer.member}),
+        json!({"p1": var("OLTENRS_MEMBER_P1"), "rust": peer.member}),
     );
     if let Ok(out) = std::env::var("SIM_ORACLE_OUT") {
         std::fs::create_dir_all(&out).unwrap();
@@ -3010,13 +3009,13 @@ fn sim001_k03_k05_what_a_change_adds_is_what_it_adds_on_the_official_participant
         "simk03b",
         &["contracts/target/sample-contract.dar"],
     );
-    let logical = canton_participant::multi_node::logical(&var("CANTON_RS_EXPECT_SYNCHRONIZER"));
+    let logical = canton_participant::multi_node::logical(&var("OLTENRS_EXPECT_SYNCHRONIZER"));
     peer.service
         .v2_state()
         .set_synchronizer_id_for_test(&logical);
     let external = ExternalOnP1::onboard(&unique("simk03"));
     let party = external.party.clone();
-    let dir = Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     std::fs::create_dir_all(&dir).unwrap();
     let traffic = |command: &str| -> String {
         let file = format!("{}.trafficcmd", unique("simk03tc"));
@@ -3215,7 +3214,7 @@ fn sim001_k03_k05_what_a_change_adds_is_what_it_adds_on_the_official_participant
     write_inputs(
         "K-03-K-05",
         Some(&format!("{enabled_high} | {enabled}")),
-        json!({"p1": var("CANTON_RS_MEMBER_P1"), "rust": peer.member, "furtherRust": other.member}),
+        json!({"p1": var("OLTENRS_MEMBER_P1"), "rust": peer.member, "furtherRust": other.member}),
     );
     deltas.insert("k03Charged".into(), json!(charged_rounds));
     if let Ok(out) = std::env::var("SIM_ORACLE_OUT") {
@@ -3309,7 +3308,7 @@ fn topology_transaction_stream_matches_official_canton_p1() {
         .unwrap_or_else(|| panic!("expected ParticipantAuthorizationAdded on p1: {p1_topo}"));
 
     let svc = ExecutionService::new();
-    let expected_sync = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let expected_sync = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let logical_sync = canton_participant::multi_node::logical(&expected_sync);
     svc.v2_state().set_synchronizer_id_for_test(&logical_sync);
     let rust_before = svc.v2_ledger_end();
@@ -3393,7 +3392,7 @@ fn topology_transaction_stream_matches_official_canton_p1() {
     let p1_pid = p1_added["participantId"]
         .as_str()
         .expect("p1 participantId");
-    let expected_p1_uid = var("CANTON_RS_MEMBER_P1");
+    let expected_p1_uid = var("OLTENRS_MEMBER_P1");
     let expected_p1_bare = expected_p1_uid
         .strip_prefix("PAR::")
         .unwrap_or(&expected_p1_uid);
@@ -3447,7 +3446,7 @@ fn topology_transaction_stream_matches_official_canton_p1() {
             }
         })
     };
-    let alice = var("CANTON_RS_ALICE");
+    let alice = var("OLTENRS_ALICE");
     for (who, (st, resp)) in [
         (
             "p1",
@@ -3839,7 +3838,7 @@ fn r14_topology_change_revoke_proposal_and_external_party_match_official_canton_
         panic!("timed out waiting for p1 {kind} TopologyTransaction for {party} after {begin}");
     };
     let run_ptpcmd = |cmd: &str| {
-        let dir = Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+        let dir = Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
         let fname = format!("{}.ptpcmd", unique("ptp"));
         std::fs::write(dir.join(format!("{fname}.tmp")), cmd).expect("write ptpcmd tmp");
         std::fs::rename(dir.join(format!("{fname}.tmp")), dir.join(&fname)).expect("rename ptpcmd");
@@ -3851,9 +3850,9 @@ fn r14_topology_change_revoke_proposal_and_external_party_match_official_canton_
         );
     };
 
-    let expected_sync = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let expected_sync = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let logical_sync = canton_participant::multi_node::logical(&expected_sync);
-    let expected_p1_uid = var("CANTON_RS_MEMBER_P1");
+    let expected_p1_uid = var("OLTENRS_MEMBER_P1");
     let expected_p1_bare = expected_p1_uid
         .strip_prefix("PAR::")
         .unwrap_or(&expected_p1_uid)

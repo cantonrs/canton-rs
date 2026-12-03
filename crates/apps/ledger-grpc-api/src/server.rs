@@ -706,6 +706,22 @@ fn submission_id(req: &Json) -> Option<&str> {
     .filter(|s| !s.is_empty())
 }
 
+fn http_status_to_grpc_code(http_status: u16) -> Code {
+    match http_status {
+        400 => Code::InvalidArgument,
+        401 => Code::Unauthenticated,
+        403 => Code::PermissionDenied,
+        404 => Code::NotFound,
+        409 => Code::AlreadyExists,
+        429 => Code::ResourceExhausted,
+        501 => Code::Unimplemented,
+        503 => Code::Unavailable,
+        504 => Code::DeadlineExceeded,
+        500..=599 => Code::Internal,
+        _ => Code::Unknown,
+    }
+}
+
 /// The gRPC status Canton's error body maps to: the gRPC code, `CODE(category,correlation): cause` as the message
 /// (Canton's own format), and the error's `google.rpc.Status` details.
 pub fn status_of(http_status: u16, body: &[u8]) -> Status {
@@ -713,16 +729,35 @@ pub fn status_of(http_status: u16, body: &[u8]) -> Status {
 }
 
 fn status_correlated(http_status: u16, body: &[u8], correlation_id: Option<&str>) -> Status {
+    let fallback_code = http_status_to_grpc_code(http_status);
     let Ok(j) = serde_json::from_slice::<Json>(body) else {
-        return Status::invalid_argument(String::from_utf8_lossy(body).into_owned());
+        let code = if fallback_code == Code::Unknown {
+            Code::InvalidArgument
+        } else {
+            fallback_code
+        };
+        return Status::new(code, String::from_utf8_lossy(body).into_owned());
     };
     let (Some(code), Some(cause)) = (
         j.get("code").and_then(Json::as_str),
         j.get("cause").and_then(Json::as_str),
     ) else {
-        return Status::new(Code::Unknown, format!("HTTP {http_status}: {j}"));
+        let msg = match &j {
+            Json::String(s) => s.clone(),
+            _ => j
+                .get("cause")
+                .or_else(|| j.get("message"))
+                .or_else(|| j.get("error"))
+                .and_then(Json::as_str)
+                .map_or_else(|| format!("HTTP {http_status}: {j}"), String::from),
+        };
+        return Status::new(fallback_code, msg);
     };
-    let grpc = j.get("grpcCodeValue").and_then(Json::as_i64).unwrap_or(2) as i32;
+    let grpc = j
+        .get("grpcCodeValue")
+        .and_then(Json::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or_else(|| i32::from(fallback_code));
     // authentication and permission failures are reported without a reason (measured): an opaque message naming the request
     let message = if code == "NA" {
         let id = j.get("correlationId").and_then(Json::as_str).unwrap_or("0");
@@ -760,7 +795,7 @@ fn to_json(msg: &DynamicMessage) -> Json {
         .unwrap_or(Json::Null)
 }
 
-fn from_json(desc: &MessageDescriptor, v: Json) -> Result<DynamicMessage, Status> {
+pub(crate) fn from_json(desc: &MessageDescriptor, v: Json) -> Result<DynamicMessage, Status> {
     let opts = DeserializeOptions::new().deny_unknown_fields(false);
     DynamicMessage::deserialize_with_options(desc.clone(), v, &opts)
         .map_err(|e| Status::internal(format!("response conversion: {e}")))
@@ -897,7 +932,14 @@ fn invoke(
     let canton_req = proto_to_canton(&method.input(), &proto_req);
     validate_execute_hashing_scheme(&short, &proto_req, submission_id(&canton_req))?;
     if short == "admin.PartyManagementService/GetParties" {
-        return get_parties(state, method, &canton_req, &authorization);
+        return crate::party_grpc::get_parties(
+            &state.ledger,
+            method,
+            &canton_req,
+            authorization.as_deref(),
+            traceparent.as_deref(),
+            otel_parent.as_deref(),
+        );
     }
     let plan = table::plan(&short, &canton_req, &proto_req).ok_or_else(|| {
         Status::unimplemented(format!("{short} is not implemented by this server"))
@@ -987,54 +1029,6 @@ pub(crate) fn response_messages(
 fn started_at() -> std::time::Instant {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     *START.get_or_init(std::time::Instant::now)
-}
-
-/// `GetParties` asks for several parties at once; the JSON API answers one party per request.
-fn get_parties(
-    state: &State,
-    method: &MethodDescriptor,
-    req: &Json,
-    authorization: &Option<String>,
-) -> Result<Vec<DynamicMessage>, Status> {
-    let mut details: Vec<Json> = Vec::new();
-    for p in req
-        .get("parties")
-        .and_then(Json::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let party = p.as_str().unwrap_or("");
-        let http = HttpRequest {
-            method: "GET".into(),
-            path: format!("/v2/parties/{}", table::encode(party)),
-            query_params: HashMap::new(),
-            headers: authorization
-                .iter()
-                .map(|a| ("authorization".to_string(), a.clone()))
-                .chain(std::iter::once((
-                    ledger_json_api::observability::VIA_GRPC_HEADER.to_string(),
-                    "1".to_string(),
-                )))
-                .collect(),
-            body: Vec::new(),
-        };
-        let resp = dispatch_request(&state.ledger, &http);
-        if resp.status >= 400 {
-            return Err(status_of(resp.status, &resp.body));
-        }
-        let parsed: Json = serde_json::from_slice(&resp.body).unwrap_or(Json::Null);
-        details.extend(
-            parsed["partyDetails"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default(),
-        );
-    }
-    let out = serde_json::json!({ "partyDetails": details });
-    Ok(vec![from_json(
-        &method.output(),
-        canton_to_proto(&method.output(), &out),
-    )?])
 }
 
 // [CANTON-NOTE: INVARIANT] Synchronous ledger/admin dispatch can enter `ProtocolCommitter` (which runs its own

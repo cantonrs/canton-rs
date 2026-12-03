@@ -231,7 +231,7 @@ pub fn start_own_with_options(
     let identity =
         crate::mediator_identity::MediatorIdentity::load(own.as_ref())?.ok_or_else(|| {
             format!(
-                "no mediator identity in {} (`canton-rs mediator init` makes one)",
+                "no mediator identity in {} (`oltenrs mediator init` makes one)",
                 own.describe()
             )
         })?;
@@ -274,7 +274,7 @@ fn start_as_with_options(
     // authenticate: the challenge answered with the mediator's authentication key (the key mapping the sequencer knows lists it)
     let challenge = client.challenge(&member, &[37]).map_err(|e| {
         format!(
-            "the sequencer does not know the mediator {member} (is it in a mediator group? `canton-rs mediator onboarding` prints what \
+            "the sequencer does not know the mediator {member} (is it in a mediator group? `oltenrs mediator onboarding` prints what \
              the synchronizer's operator has to authorize): {e}"
         )
     })?;

@@ -59,20 +59,20 @@ pub fn handle_splice_http(
         let updates = rt.updates().len();
         let node = escape_prom_label(&rt.config().sv_party);
         let mut body = String::from(
-            "# HELP canton_rs_splice_open_round Current OpenMiningRound number observed by Splice\n\
-             # TYPE canton_rs_splice_open_round gauge\n",
+            "# HELP oltenrs_splice_open_round Current OpenMiningRound number observed by Splice\n\
+             # TYPE oltenrs_splice_open_round gauge\n",
         );
         if !round.is_empty() {
             body.push_str(&format!(
-                "canton_rs_splice_open_round{{node=\"{node}\"}} {round}\n"
+                "oltenrs_splice_open_round{{node=\"{node}\"}} {round}\n"
             ));
         }
         body.push_str(
-            "# HELP canton_rs_scan_updates_ingested_total Cumulative ledger updates ingested by Scan / Splice apps\n\
-             # TYPE canton_rs_scan_updates_ingested_total counter\n",
+            "# HELP oltenrs_scan_updates_ingested_total Cumulative ledger updates ingested by Scan / Splice apps\n\
+             # TYPE oltenrs_scan_updates_ingested_total counter\n",
         );
         body.push_str(&format!(
-            "canton_rs_scan_updates_ingested_total{{node=\"{node}\"}} {updates}\n"
+            "oltenrs_scan_updates_ingested_total{{node=\"{node}\"}} {updates}\n"
         ));
         return Response {
             status: 200,

@@ -426,8 +426,8 @@ fn ops2_04_default_disabled_zero_overhead_and_metrics_unchanged() {
     assert_eq!(svc.observability.otel_stats().active_workers, 0);
 
     let prom = svc.observability.render_prometheus(&svc);
-    assert!(prom.contains("canton_rs_node_up{"));
-    assert!(prom.contains("canton_rs_api_requests_total{"));
+    assert!(prom.contains("oltenrs_node_up{"));
+    assert!(prom.contains("oltenrs_api_requests_total{"));
     assert!(prom.contains("daml_health_status{component=\"participant\"}"));
     assert!(prom.contains("daml_http_requests_total{"));
     assert!(prom.contains("daml_http_requests_duration_seconds_count{"));

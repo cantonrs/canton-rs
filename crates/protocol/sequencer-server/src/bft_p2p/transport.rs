@@ -30,9 +30,7 @@ async fn connect_p2p_channel(
     } else {
         format!("{scheme}://{address}:{port}")
     };
-    let mut endpoint = tonic::transport::Endpoint::from_shared(url.clone())
-        .map_err(|e| e.to_string())?
-        .connect_timeout(std::time::Duration::from_secs(10));
+    let mut endpoint = super::p2p_retry::configure_p2p_endpoint(&url)?;
     if let Some(cfg) = tls {
         let mut client_tls =
             tonic::transport::ClientTlsConfig::new().domain_name(address.to_string());
@@ -143,7 +141,7 @@ impl P2pService {
             .challenge(ChallengeRequest {
                 member: self.member.clone(),
                 member_protocol_versions: vec![crate::PROTOCOL_VERSION],
-                client_version: concat!("canton-rs-", env!("CARGO_PKG_VERSION")).into(),
+                client_version: concat!("oltenrs-", env!("CARGO_PKG_VERSION")).into(),
             })
             .await?
             .into_inner();
@@ -176,6 +174,9 @@ impl BftOrderingService for P2pService {
                 "P2P connections require a sequencer identity",
             ));
         }
+        if member == self.member {
+            return Err(Status::failed_precondition("P2P self-connection rejected"));
+        }
         // the peer says where its authentication service is: no endpoint, no stream (the official node answers `INTERNAL`)
         let endpoint = request
             .metadata()
@@ -183,62 +184,120 @@ impl BftOrderingService for P2pService {
             .and_then(|v| v.to_bytes().ok())
             .and_then(|b| canton_proto::depth::decode::<PeerEndpoint>(b.as_ref()).ok())
             .ok_or_else(|| Status::internal("No authenticated endpoint header found"))?;
+        let endpoint_key = BftPeerConfig::from_proto(&endpoint)
+            .ok()
+            .map(|cfg| cfg.endpoint_id());
         crate::diag::diag_eprintln!(
             "P2P peer {member} authenticated; its endpoint is {}:{}",
             endpoint.address,
             endpoint.port
         );
-        let token = match self.token_at(&endpoint).await {
-            Ok(t) => t,
-            Err(e) => {
+        let token = match tokio::time::timeout(
+            super::p2p_retry::P2P_AUTH_TIMEOUT,
+            self.token_at(&endpoint),
+        )
+        .await
+        {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
                 crate::diag::diag_eprintln!(
                     "P2P this node could not authenticate to {member}: {}",
                     e.message()
                 );
                 return Err(e);
             }
+            Err(_) => {
+                let msg = format!(
+                    "P2P authentication to {member} timed out after {:?}",
+                    super::p2p_retry::P2P_AUTH_TIMEOUT
+                );
+                crate::diag::diag_eprintln!("{msg}");
+                return Err(Status::deadline_exceeded(msg));
+            }
         };
         crate::diag::diag_eprintln!("P2P this node authenticated to {member}");
-        if let Some(pm) = &self.peer_manager {
-            pm.record_incoming(member.clone());
-        }
-        // what the peer reads: the same headers as a client's call; holding `resp_tx` in the inbound reader task
-        // guarantees the outbound stream closes immediately once the peer disconnects (`U-51`).
-        let mut inbound = request.into_inner();
+        // what the peer reads: the same headers as a client's call; bridging `out_rx` into `resp_tx`
+        // lets replies and broadcasts flow back on the incoming stream when the peer deduplicates
+        // our reverse outgoing stream (`P2PGrpcConnectionState.scala:771`), and dropping `resp_tx`
+        // closes the outbound stream immediately once the peer disconnects (`U-51`).
         let (resp_tx, resp_rx) =
-            tokio::sync::mpsc::channel::<Result<BftOrderingMessage, Status>>(1);
-        let registry = std::sync::Arc::clone(&self.registry);
-        let consensus = self.consensus.clone();
-        let admin_url = self.admin_url.clone();
-        let physical = self.physical_synchronizer_id.clone();
-        let peer_manager = self.peer_manager.clone();
-        let peer_member = member.clone();
-        let srv_shutdown = self.shutdown.clone();
-        tokio::spawn(async move {
-            let _keep_open = resp_tx;
-            let wait_stop = async {
-                match &srv_shutdown {
-                    Some(s) => s.notified().await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            tokio::pin!(wait_stop);
-            loop {
-                tokio::select! {
-                    msg = inbound.message() => match msg {
-                        Ok(Some(message)) => {
-                            dispatch(&registry, &consensus, &admin_url, &physical, message).await;
-                        }
-                        _ => break,
-                    },
-                    _ = &mut wait_stop => break,
-                }
+            tokio::sync::mpsc::channel::<Result<BftOrderingMessage, Status>>(1024);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<BftOrderingMessage>(1024);
+        let won = match &self.consensus {
+            Some(c) => c.try_register_incoming_stream(&member, out_tx),
+            None => self
+                .peer_manager
+                .as_ref()
+                .is_none_or(|pm| !pm.has_active_incoming_for(&member)),
+        };
+        if !won {
+            crate::diag::diag_eprintln!(
+                "P2P {member}: closing duplicate incoming stream because an active stream already exists"
+            );
+            drop(out_rx);
+            drop(resp_tx);
+        } else {
+            let (inc_closed_tx, inc_closed_rx) = tokio::sync::watch::channel(false);
+            if let Some(pm) = &self.peer_manager {
+                pm.on_incoming_authenticated(&member, endpoint_key, inc_closed_rx);
             }
-            if let Some(pm) = &peer_manager {
-                pm.remove_incoming(&peer_member);
-            }
-            crate::diag::diag_eprintln!("P2P the stream of the peer ended");
-        });
+            let mut inbound = request.into_inner();
+            let registry = std::sync::Arc::clone(&self.registry);
+            let consensus = self.consensus.clone();
+            let admin_url = self.admin_url.clone();
+            let physical = self.physical_synchronizer_id.clone();
+            let peer_manager = self.peer_manager.clone();
+            let peer_member = member.clone();
+            let srv_shutdown = self.shutdown.clone();
+            tokio::spawn(async move {
+                let wait_stop = async {
+                    match &srv_shutdown {
+                        Some(s) => s.notified().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::pin!(wait_stop);
+                loop {
+                    tokio::select! {
+                        msg = inbound.message() => match msg {
+                            Ok(Some(message)) => {
+                                if !sent_by_matches(&peer_member, &message) {
+                                    if let Some(c) = &consensus {
+                                        c.emit_non_compliance(
+                                            &peer_member,
+                                            super::NonComplianceType::WrongGrpcMessageSentByBftNodeId,
+                                        );
+                                    }
+                                    break;
+                                }
+                                dispatch(&registry, &consensus, &admin_url, &physical, message).await;
+                            }
+                            _ => break,
+                        },
+                        out = out_rx.recv() => match out {
+                            Some(m) => {
+                                if resp_tx.send(Ok(m)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        },
+                        _ = &mut wait_stop => break,
+                    }
+                }
+                drop(out_rx);
+                drop(resp_tx);
+                let _ = inc_closed_tx.send(true);
+                if let Some(pm) = &peer_manager {
+                    pm.on_incoming_disconnected(&peer_member, &inc_closed_tx);
+                }
+                if let Some(c) = &consensus {
+                    c.remove_incoming_peer(&peer_member);
+                    c.prune_closed_senders();
+                }
+                crate::diag::diag_eprintln!("P2P the stream of the peer ended");
+            });
+        }
         let mut response = Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(
             resp_rx,
         )) as Messages);
@@ -297,6 +356,63 @@ fn dump_acks(registry: &Registry, signed: &SignedMessage) {
     }
 }
 
+/// The member a stream that this node opened is answered by: the `memberid` of the answer's headers, if the `authtoken-bin` beside it is a token
+/// `authentication` (this node's own P2P authentication service) gave that member and it is a sequencer (`P2PCheckAuthenticationGrpcClientInterceptor`:
+/// otherwise the call is cancelled as `UNAUTHENTICATED`).
+pub(super) fn verify_answering_peer(
+    authentication: &Authentication,
+    headers: &tonic::metadata::MetadataMap,
+) -> Result<String, String> {
+    let member = headers
+        .get("memberid")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("Authentication headers have not been set by server")?;
+    let token = headers
+        .get_bin("authtoken-bin")
+        .and_then(|v| v.to_bytes().ok())
+        .ok_or("Authentication headers have not been set by server")?;
+    match authentication.member_of(&token) {
+        Some(holder) if holder == member => {}
+        Some(holder) => return Err(format!("the token was given to {holder}, not to {member}")),
+        None => {
+            return Err(format!(
+                "the token of {member} is not one this node gave, or it expired"
+            ))
+        }
+    }
+    if !member.starts_with("SEQ::") {
+        return Err(format!("{member} is not a sequencer"));
+    }
+    Ok(member.to_string())
+}
+
+/// Whether a message on a stream authenticated as `authenticated` says it was sent by that node (`P2PGrpcStreamingReceiver.validateNodeId`): one that
+/// does not is dropped and the stream is failed.
+///
+/// [CANTON-NOTE: SEMANTICS] Signatures are checked against the signed `from`, so `sentBy` is only trusted once it matches the authenticated peer; the
+/// catch-up detector and peer routing rely on it (U-74 S4).
+pub(super) fn sent_by_matches(authenticated: &str, message: &BftOrderingMessage) -> bool {
+    if message.sent_by == authenticated {
+        return true;
+    }
+    crate::diag::diag_eprintln!(
+        "P2P sequencer id {authenticated} from authentication and sentBy {} do not match: the stream is failed",
+        message.sent_by
+    );
+    false
+}
+
+/// Dispatches a verified-stream `BftOrderingMessage` through [`dispatch`] (exposed for protocol tests).
+pub async fn dispatch_p2p_message(
+    registry: &Registry,
+    consensus: &Option<Arc<Consensus>>,
+    admin_url: &str,
+    physical: &str,
+    message: BftOrderingMessage,
+) {
+    dispatch(registry, consensus, admin_url, physical, message).await;
+}
+
 /// What a node does with a message a peer sent it, on a stream the peer opened or on the answer side of one this node opened.
 async fn dispatch(
     registry: &Registry,
@@ -312,40 +428,17 @@ async fn dispatch(
     let sent_by = message.sent_by.clone();
     match message.body.and_then(|b| b.message) {
         Some(Message::ConnectionOpened(_)) => {
-            crate::diag::diag_eprintln!("P2P {sent_by}: connection opened")
+            crate::diag::diag_eprintln!("P2P {sent_by}: connection opened");
+            if let Some(c) = &consensus {
+                c.on_peer_connected(&sent_by);
+            }
         }
         Some(Message::RetransmissionMessage(m)) => match m.message {
             Some(retransmission_message::Message::RetransmissionRequest(signed)) => {
-                if let (Some(c), Ok(())) = (
-                    &consensus,
-                    verify_signed_message(registry, Kind::BftSignedRetransmissionMessage, &signed),
-                ) {
-                    if !c.is_started() && !admin_url.is_empty() {
-                        if let Ok(r) = sequencer_registry(admin_url, physical).await {
-                            c.set_nodes(r.members());
-                        }
-                    }
-                    // the epoch the requester is in (`EpochStatus`): a running node that peers left behind catches up (U-71)
-                    if let Some(epoch) = super::catchup_detector::status_epoch_of(&signed) {
-                        if let Err(err) = c.observe_peer_epoch(&signed.from, epoch) {
-                            crate::diag::diag_eprintln!(
-                                "P2P {sent_by}: catch-up detection halted on poisoned state: {err}"
-                            );
-                        }
-                    }
-                    c.on_status(&signed);
-                }
-                crate::diag::diag_eprintln!(
-                    "P2P {sent_by}: epoch status, signature {}",
-                    match verify_signed_message(
-                        registry,
-                        Kind::BftSignedRetransmissionMessage,
-                        &signed
-                    ) {
-                        Ok(()) => "VERIFIED".to_string(),
-                        Err(e) => format!("NOT verified: {e}"),
-                    }
-                );
+                super::retransmission_server::handle_incoming_retransmission_request(
+                    registry, consensus, admin_url, physical, &sent_by, signed,
+                )
+                .await;
             }
             Some(retransmission_message::Message::RetransmissionResponse(response)) => {
                 // [CANTON-NOTE: RETRANSMISSION] A node that answers a status sends the commit certificates (the pre-prepare and the commits) of the blocks
@@ -428,6 +521,12 @@ async fn dispatch(
                     }
                 }
                 Err(e) => {
+                    if let Some(c) = &consensus {
+                        c.emit_non_compliance(
+                            &signed.from,
+                            super::NonComplianceType::ConsensusInvalidMessage,
+                        );
+                    }
                     crate::diag::diag_eprintln!(
                         "P2P {sent_by}: consensus message NOT verified: {e}"
                     )
@@ -446,6 +545,7 @@ async fn dispatch(
                 );
                 match (consensus.as_ref(), verified) {
                     (Some(c), Ok(())) => {
+                        c.metrics.record_state_transfer_request_in();
                         let c = Arc::clone(c);
                         let from = signed.from.clone();
                         let served = tokio::task::spawn_blocking(move || {
@@ -458,9 +558,17 @@ async fn dispatch(
                             );
                         }
                     }
-                    (_, Err(e)) => crate::diag::diag_eprintln!(
-                        "P2P {sent_by}: a block transfer request NOT verified: {e}"
-                    ),
+                    (_, Err(e)) => {
+                        if let Some(c) = &consensus {
+                            c.emit_non_compliance(
+                                &signed.from,
+                                super::NonComplianceType::StateTransferInvalidMessage,
+                            );
+                        }
+                        crate::diag::diag_eprintln!(
+                            "P2P {sent_by}: a block transfer request NOT verified: {e}"
+                        );
+                    }
                     (None, Ok(())) => {}
                 }
                 return;
@@ -497,7 +605,7 @@ async fn dispatch(
                 .is_ok();
                 if certificates.is_empty() {
                     if outer_verified {
-                        if let Err(err) = c.on_empty_transferred_epoch() {
+                        if let Err(err) = c.on_empty_transferred_epoch(&signed.from) {
                             crate::diag::diag_eprintln!(
                                 "P2P {sent_by}: state transfer halted on poisoned state: {err}"
                             );
@@ -511,57 +619,113 @@ async fn dispatch(
             }
         }
         Some(Message::AvailabilityMessage(signed)) => {
-            use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::{availability_message, AvailabilityMessage};
-            let verified =
-                verify_signed_message(registry, Kind::BftSignedAvailabilityMessage, &signed);
-            crate::diag::diag_eprintln!(
-                "P2P {sent_by}: availability message, signature {}",
-                match &verified {
-                    Ok(()) => "VERIFIED".to_string(),
-                    Err(e) => format!("NOT verified: {e}"),
-                }
-            );
-            // [CANTON-NOTE: AVAILABILITY] A peer asks this node to store a batch: the node stores it and acks (the weak quorum of acks a proposal needs counts it).
-            // (`BFT_NO_STORE_ACK` turns the answer off: a way to tell what the acks change)
-            if verified.is_ok() && std::env::var_os("BFT_NO_STORE_ACK").is_none() {
-                if let Some(c) = &consensus {
-                    match canton_bft_orderer::wire::unwrap_versioned(&signed.message, 30)
-                        .ok()
-                        .and_then(|i| {
-                            canton_proto::depth::decode::<AvailabilityMessage>(i.as_slice()).ok()
-                        })
-                        .and_then(|m| m.message)
-                    {
-                        Some(availability_message::Message::StoreRequest(request)) => {
-                            if let Err(err) = c.on_store_request(&signed.from, request) {
-                                crate::diag::diag_eprintln!(
-                                    "P2P {sent_by}: store_request halted on poisoned state: {err}"
-                                );
-                            }
-                        }
-                        Some(availability_message::Message::BatchRequest(request)) => {
-                            c.on_batch_request(&signed.from, request)
-                        }
-                        Some(availability_message::Message::BatchResponse(response)) => {
-                            if let Err(err) = c.on_batch_response(response) {
-                                crate::diag::diag_eprintln!(
-                                    "P2P {sent_by}: batch_response halted on poisoned state: {err}"
-                                );
-                            }
-                        }
-                        Some(availability_message::Message::StoreResponse(response)) => {
-                            if let Err(err) = c.on_store_response(&signed.from, response) {
-                                crate::diag::diag_eprintln!(
-                                    "P2P {sent_by}: store_response halted on poisoned state: {err}"
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
+            if let Some(c) = &consensus {
+                if let Err(err) = handle_availability_signed_message(registry, c, &sent_by, signed)
+                {
+                    crate::diag::diag_eprintln!(
+                        "P2P {sent_by}: an availability message failed: {err}"
+                    );
                 }
             }
         }
         None => crate::diag::diag_eprintln!("P2P {sent_by}: no body"),
+    }
+}
+
+/// Dispatches an incoming signed `AvailabilityMessage` (`AvailabilityModule.scala:193-249`).
+///
+/// [CANTON-NOTE: SEMANTICS] `BatchResponse` (`RemoteBatchDataFetched`) intentionally omits
+/// signature verification during key rotation as long as `signed.from` is in the currently known
+/// ordering topology and a signature envelope is present (`AvailabilityModule.scala:193-213`),
+/// because `Consensus::on_batch_response` verifies the content hash against `batch_id`. All other
+/// availability messages (`StoreRequest`, `BatchRequest`, `StoreResponse`) require full signature
+/// verification against `registry`.
+pub fn handle_availability_signed_message(
+    registry: &Registry,
+    consensus: &Consensus,
+    sent_by: &str,
+    signed: SignedMessage,
+) -> Result<bool, String> {
+    use canton_bft_orderer::wire::AuthenticatedMessageType as Kind;
+    use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::{
+        availability_message, AvailabilityMessage,
+    };
+    let verified = verify_signed_message(registry, Kind::BftSignedAvailabilityMessage, &signed);
+    crate::diag::diag_eprintln!(
+        "P2P {sent_by}: availability message, signature {}",
+        match &verified {
+            Ok(()) => "VERIFIED".to_string(),
+            Err(e) => format!("NOT verified: {e}"),
+        }
+    );
+    // [CANTON-NOTE: AVAILABILITY] (`BFT_NO_STORE_ACK` disables availability handling for testing)
+    if std::env::var_os("BFT_NO_STORE_ACK").is_some() {
+        return Ok(false);
+    }
+    let Some(msg) = canton_bft_orderer::wire::unwrap_versioned(&signed.message, 30)
+        .ok()
+        .and_then(|i| canton_proto::depth::decode::<AvailabilityMessage>(i.as_slice()).ok())
+        .and_then(|m| m.message)
+    else {
+        return Ok(false);
+    };
+    match msg {
+        availability_message::Message::BatchResponse(response) => {
+            if signed.signature.is_none() || !consensus.is_topology_member(&signed.from) {
+                consensus.emit_non_compliance(
+                    &signed.from,
+                    super::NonComplianceType::AvailabilityInvalidMessage,
+                );
+                crate::diag::diag_eprintln!(
+                    "P2P {sent_by}: dropping BatchResponse from '{}' outside known ordering topology or unsigned",
+                    signed.from
+                );
+                return Ok(false);
+            }
+            if let Err(err) = consensus.on_batch_response(response) {
+                consensus.trip_health(&err);
+                crate::diag::diag_eprintln!(
+                    "P2P {sent_by}: batch_response halted on poisoned state: {err}"
+                );
+                return Err(err);
+            }
+            Ok(true)
+        }
+        other => {
+            if verified.is_err() {
+                consensus.emit_non_compliance(
+                    &signed.from,
+                    super::NonComplianceType::AvailabilityInvalidMessage,
+                );
+                return Ok(false);
+            }
+            match other {
+                availability_message::Message::StoreRequest(request) => {
+                    if let Err(err) = consensus.on_store_request(&signed.from, request) {
+                        crate::diag::diag_eprintln!(
+                            "P2P {sent_by}: store_request halted on poisoned state: {err}"
+                        );
+                        return Err(err);
+                    }
+                    Ok(true)
+                }
+                availability_message::Message::BatchRequest(request) => {
+                    consensus.on_batch_request(&signed.from, request);
+                    Ok(true)
+                }
+                availability_message::Message::StoreResponse(response) => {
+                    if let Err(err) = consensus.on_store_response(&signed.from, response) {
+                        crate::diag::diag_eprintln!(
+                            "P2P {sent_by}: store_response halted on poisoned state: {err}"
+                        );
+                        return Err(err);
+                    }
+                    Ok(true)
+                }
+                availability_message::Message::BatchResponse(_)
+                | availability_message::Message::Ping(_) => Ok(false),
+            }
+        }
     }
 }
 
@@ -605,8 +769,13 @@ pub fn build_peer_manager(
     let authentication_key = Arc::new(canton_participant::topology_wire::Ed25519Key::from_seed(
         identity.authentication_key.seed(),
     ));
+    let authentication = Arc::new(Authentication::new(
+        physical_synchronizer_id.clone(),
+        Arc::clone(&registry),
+    ));
     let outgoing = Arc::new(Outgoing {
         member: identity.member(),
+        authentication,
         authentication_key,
         physical_synchronizer_id,
         own_address: own_endpoint.0,
@@ -682,10 +851,6 @@ pub async fn serve_with_options(
     use canton_proto::com::digitalasset::canton::sequencer::api::v30::sequencer_authentication_service_server::SequencerAuthenticationServiceServer;
     use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::bft_ordering_service_server::BftOrderingServiceServer;
     let members = registry.members();
-    let authentication = Arc::new(Authentication::new(
-        physical_synchronizer_id.clone(),
-        std::sync::Arc::clone(&registry),
-    ));
     let authentication_key = Arc::new(canton_participant::topology_wire::Ed25519Key::from_seed(
         identity.authentication_key.seed(),
     ));
@@ -706,6 +871,8 @@ pub async fn serve_with_options(
             options.shutdown.clone(),
         )
     });
+    // one token store for the authentication service served below and the check of the peers' answers on the streams this node opens
+    let authentication = peer_manager.authentication();
     if let (Some(c), false) = (&consensus, admin_url.is_empty()) {
         let c = std::sync::Arc::clone(c);
         let stop = options.shutdown.clone();
@@ -731,6 +898,8 @@ pub async fn serve_with_options(
         });
     }
     if let Some(c) = &consensus {
+        c.set_mempool_batch_wait(true);
+        c.set_quorum_gating(true);
         let c = std::sync::Arc::clone(c);
         let tick_stop = options.shutdown.clone();
         tokio::spawn(async move {
@@ -743,6 +912,7 @@ pub async fn serve_with_options(
                     None => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
                 }
                 if let Err(err) = c.tick() {
+                    c.trip_health(&err);
                     crate::diag::diag_eprintln!(
                         "BFT_P2P halting tick loop on poisoned state: {err}"
                     );
@@ -785,7 +955,8 @@ pub async fn serve_with_options(
                 peer_manager: Some(peer_manager),
                 shutdown: options.shutdown.clone(),
             })
-            .max_decoding_message_size(crate::transport::MAX_INBOUND_MESSAGE_SIZE),
+            .max_decoding_message_size(super::p2p_retry::P2P_MAX_GRPC_MESSAGE_SIZE)
+            .max_encoding_message_size(super::p2p_retry::P2P_MAX_GRPC_MESSAGE_SIZE),
         );
     match options.shutdown {
         Some(stop) => {
@@ -813,6 +984,9 @@ pub async fn serve_with_options(
 /// endpoint header, `P2PAddEndpointHeaderGrpcClientInterceptor`).
 pub struct Outgoing {
     pub member: String,
+    /// The authentication service this node's P2P endpoint serves: a peer that answers a stream this node opened authenticated to it (back to the
+    /// endpoint this node advertised), and the token in the answer's headers is checked here (`P2PCheckAuthenticationGrpcClientInterceptor`).
+    pub authentication: Arc<Authentication>,
     pub authentication_key: Arc<canton_participant::topology_wire::Ed25519Key>,
     pub physical_synchronizer_id: String,
     /// This node's endpoint as the peers reach it.
@@ -824,6 +998,16 @@ pub struct Outgoing {
     pub registry: Arc<Registry>,
     pub consensus: Option<Arc<Consensus>>,
     pub admin_url: String,
+}
+
+/// Outcome of an outgoing consolidated connection attempt (`BftPeerManager`).
+pub(super) enum OutgoingConnectResult {
+    Connected {
+        sender: tokio::sync::mpsc::Sender<BftOrderingMessage>,
+        peer_member: String,
+        closed: tokio::sync::oneshot::Receiver<()>,
+    },
+    DuplicateExisting(String),
 }
 
 impl Outgoing {
@@ -859,6 +1043,34 @@ impl Outgoing {
         self.connect_endpoint_with_cancel(endpoint_cfg, None).await
     }
 
+    /// Connects with an explicit authentication handshake timeout (for L11 timeout tests).
+    pub async fn connect_endpoint_with_timeout(
+        &self,
+        endpoint_cfg: &BftPeerConfig,
+        auth_timeout: std::time::Duration,
+    ) -> Result<
+        (
+            tokio::sync::mpsc::Sender<BftOrderingMessage>,
+            Option<String>,
+            tokio::sync::oneshot::Receiver<()>,
+        ),
+        String,
+    > {
+        match self
+            .connect_endpoint_inner(endpoint_cfg, None, auth_timeout, false)
+            .await?
+        {
+            OutgoingConnectResult::Connected {
+                sender,
+                peer_member,
+                closed,
+            } => Ok((sender, Some(peer_member), closed)),
+            OutgoingConnectResult::DuplicateExisting(peer_member) => Err(format!(
+                "duplicate connection: active stream already exists for {peer_member}"
+            )),
+        }
+    }
+
     /// Like [`Self::connect_endpoint`], closing both outbound and inbound stream tasks immediately when `cancel` is notified.
     pub async fn connect_endpoint_with_cancel(
         &self,
@@ -872,58 +1084,169 @@ impl Outgoing {
         ),
         String,
     > {
+        match self
+            .connect_endpoint_inner(
+                endpoint_cfg,
+                cancel,
+                super::p2p_retry::P2P_AUTH_TIMEOUT,
+                false,
+            )
+            .await?
+        {
+            OutgoingConnectResult::Connected {
+                sender,
+                peer_member,
+                closed,
+            } => Ok((sender, Some(peer_member), closed)),
+            OutgoingConnectResult::DuplicateExisting(peer_member) => Err(format!(
+                "duplicate connection: active stream already exists for {peer_member}"
+            )),
+        }
+    }
+
+    pub(super) async fn connect_endpoint_consolidated(
+        &self,
+        endpoint_cfg: &BftPeerConfig,
+        cancel: Option<Arc<tokio::sync::Notify>>,
+    ) -> Result<OutgoingConnectResult, String> {
+        self.connect_endpoint_inner(
+            endpoint_cfg,
+            cancel,
+            super::p2p_retry::P2P_AUTH_TIMEOUT,
+            true,
+        )
+        .await
+    }
+
+    async fn connect_endpoint_inner(
+        &self,
+        endpoint_cfg: &BftPeerConfig,
+        cancel: Option<Arc<tokio::sync::Notify>>,
+        auth_timeout: std::time::Duration,
+        consolidate: bool,
+    ) -> Result<OutgoingConnectResult, String> {
         use canton_participant::sequencer_connect::AuthKey;
         use canton_proto::com::digitalasset::canton::sequencer::api::v30::{
             sequencer_authentication::{AuthenticateRequest, ChallengeRequest},
             sequencer_authentication_service_client::SequencerAuthenticationServiceClient,
         };
         use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30::{
-            bft_ordering_message_body::Message, bft_ordering_service_client::BftOrderingServiceClient,
-            BftOrderingMessageBody, ConnectionOpened,
+            bft_ordering_message_body::Message, BftOrderingMessageBody, ConnectionOpened,
         };
         let url = endpoint_cfg.url();
-        let channel = connect_p2p_channel(
-            &endpoint_cfg.address,
-            endpoint_cfg.port,
-            endpoint_cfg.tls.as_ref(),
-            self.own_tls.as_ref(),
-        )
-        .await?;
-        let mut auth = SequencerAuthenticationServiceClient::new(channel.clone());
-        let challenge = auth
-            .challenge(ChallengeRequest {
-                member: self.member.clone(),
-                member_protocol_versions: vec![crate::PROTOCOL_VERSION],
-                client_version: concat!("canton-rs-", env!("CARGO_PKG_VERSION")).into(),
-            })
-            .await
-            .map_err(|e| format!("challenge at {url}: {}", e.message()))?
-            .into_inner();
-        let hash = AuthKey::challenge_hash(&challenge.nonce, &self.physical_synchronizer_id)
-            .map_err(|e| format!("the challenge hash at {url}: {e:?}"))?;
-        let signature = self.authentication_key.sign_bytes(&hash);
-        let token = auth
-            .authenticate(AuthenticateRequest {
-                member: self.member.clone(),
-                signature: Some(signature),
-                nonce: challenge.nonce,
-            })
-            .await
-            .map_err(|e| format!("authenticate at {url}: {}", e.message()))?
-            .into_inner()
-            .token;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<BftOrderingMessage>(1024);
         let (wire_tx, wire_rx) = tokio::sync::mpsc::channel::<BftOrderingMessage>(1024);
         let stop_outbound = Arc::new(tokio::sync::Notify::new());
-        let opened = BftOrderingMessage {
-            trace_context: String::new(),
-            body: Some(BftOrderingMessageBody {
-                message: Some(Message::ConnectionOpened(ConnectionOpened {})),
-            }),
-            sent_by: self.member.clone(),
-            sent_at: None,
+        let handshake = async {
+            let channel = connect_p2p_channel(
+                &endpoint_cfg.address,
+                endpoint_cfg.port,
+                endpoint_cfg.tls.as_ref(),
+                self.own_tls.as_ref(),
+            )
+            .await?;
+            let mut auth = SequencerAuthenticationServiceClient::new(channel.clone());
+            let challenge = auth
+                .challenge(ChallengeRequest {
+                    member: self.member.clone(),
+                    member_protocol_versions: vec![crate::PROTOCOL_VERSION],
+                    client_version: concat!("oltenrs-", env!("CARGO_PKG_VERSION")).into(),
+                })
+                .await
+                .map_err(|e| format!("challenge at {url}: {}", e.message()))?
+                .into_inner();
+            let hash = AuthKey::challenge_hash(&challenge.nonce, &self.physical_synchronizer_id)
+                .map_err(|e| format!("the challenge hash at {url}: {e:?}"))?;
+            let signature = self.authentication_key.sign_bytes(&hash);
+            let token = auth
+                .authenticate(AuthenticateRequest {
+                    member: self.member.clone(),
+                    signature: Some(signature),
+                    nonce: challenge.nonce,
+                })
+                .await
+                .map_err(|e| format!("authenticate at {url}: {}", e.message()))?
+                .into_inner()
+                .token;
+            let opened = BftOrderingMessage {
+                trace_context: String::new(),
+                body: Some(BftOrderingMessageBody {
+                    message: Some(Message::ConnectionOpened(ConnectionOpened {})),
+                }),
+                sent_by: self.member.clone(),
+                sent_at: None,
+            };
+            wire_tx.send(opened).await.map_err(|e| e.to_string())?;
+            let mut request = Request::new(tokio_stream::wrappers::ReceiverStream::new(wire_rx));
+            let metadata = request.metadata_mut();
+            for (key, value) in [
+                ("synchronizerid", self.physical_synchronizer_id.as_str()),
+                ("memberid", self.member.as_str()),
+            ] {
+                if let Ok(v) = value.parse() {
+                    metadata.insert(key, v);
+                }
+            }
+            metadata.insert_bin(
+                "authtoken-bin",
+                tonic::metadata::MetadataValue::from_bytes(&token),
+            );
+            let advertised = BftPeerConfig {
+                address: self.own_address.clone(),
+                port: self.own_port,
+                tls: self.own_tls.clone(),
+            };
+            let endpoint = advertised.to_proto(None);
+            metadata.insert_bin(
+                "cantonbft-p2p-endpoint-bin",
+                tonic::metadata::MetadataValue::from_bytes(&prost::Message::encode_to_vec(
+                    &endpoint,
+                )),
+            );
+            let mut client = super::p2p_retry::configure_bft_p2p_client(channel);
+            let response = client
+                .receive(request)
+                .await
+                .map_err(|e| format!("opening the stream at {url}: {}", e.message()))?;
+            let peer_member = verify_answering_peer(&self.authentication, response.metadata())
+                .map_err(|why| {
+                    crate::diag::diag_eprintln!(
+                        "P2P {url}: the answer is not authenticated: {why}"
+                    );
+                    format!("UNAUTHENTICATED at {url}: {why}")
+                })?;
+            Ok::<_, String>((peer_member, response))
         };
-        wire_tx.send(opened).await.map_err(|e| e.to_string())?;
+        let (peer_member, response) = match tokio::time::timeout(auth_timeout, handshake).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
+                stop_outbound.notify_waiters();
+                return Err(err);
+            }
+            Err(_) => {
+                stop_outbound.notify_waiters();
+                return Err(format!(
+                    "P2P authentication handshake to {url} timed out after {auth_timeout:?}"
+                ));
+            }
+        };
+        if peer_member == self.member {
+            stop_outbound.notify_waiters();
+            return Err(format!("self-connection to {url} ({peer_member}) rejected"));
+        }
+        if consolidate {
+            if let Some(c) = &self.consensus {
+                if !c.try_register_outgoing_stream(&peer_member, tx.clone()) {
+                    stop_outbound.notify_waiters();
+                    crate::diag::diag_eprintln!(
+                        "P2P {url}: closing duplicate outgoing stream to {peer_member} (active stream already exists)"
+                    );
+                    return Ok(OutgoingConnectResult::DuplicateExisting(peer_member));
+                }
+            }
+        } else if let Some(c) = &self.consensus {
+            c.register_peer(&peer_member, tx.clone());
+        }
         let stop_watch = Arc::clone(&stop_outbound);
         let bridge_cancel = cancel.clone();
         tokio::spawn(async move {
@@ -947,51 +1270,16 @@ impl Outgoing {
                 }
             }
         });
-        let mut request = Request::new(tokio_stream::wrappers::ReceiverStream::new(wire_rx));
-        let metadata = request.metadata_mut();
-        for (key, value) in [
-            ("synchronizerid", self.physical_synchronizer_id.as_str()),
-            ("memberid", self.member.as_str()),
-        ] {
-            if let Ok(v) = value.parse() {
-                metadata.insert(key, v);
-            }
-        }
-        metadata.insert_bin(
-            "authtoken-bin",
-            tonic::metadata::MetadataValue::from_bytes(&token),
+        crate::diag::diag_eprintln!(
+            "P2P connected to {url}: the stream is open, answered by {peer_member}"
         );
-        let advertised = BftPeerConfig {
-            address: self.own_address.clone(),
-            port: self.own_port,
-            tls: self.own_tls.clone(),
-        };
-        let endpoint = advertised.to_proto(None);
-        metadata.insert_bin(
-            "cantonbft-p2p-endpoint-bin",
-            tonic::metadata::MetadataValue::from_bytes(&prost::Message::encode_to_vec(&endpoint)),
-        );
-        let mut client = BftOrderingServiceClient::new(channel);
-        let response = client.receive(request).await.map_err(|e| {
-            stop_outbound.notify_waiters();
-            format!("opening the stream at {url}: {}", e.message())
-        })?;
-        crate::diag::diag_eprintln!("P2P connected to {url}: the stream is open");
-        // who answers on this stream: the member id in its headers; replies to that peer go through the stream this node opened
-        let peer_member = response
-            .metadata()
-            .get("memberid")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        if let (Some(member), Some(c)) = (&peer_member, &self.consensus) {
-            c.register_peer(member, tx.clone());
-        }
         let mut inbound = response.into_inner();
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
         let registry = std::sync::Arc::clone(&self.registry);
         let consensus = self.consensus.clone();
         let admin_url = self.admin_url.clone();
         let physical = self.physical_synchronizer_id.clone();
+        let authenticated = peer_member.clone();
         tokio::spawn(async move {
             let wait_ext = async {
                 match &cancel {
@@ -1004,6 +1292,15 @@ impl Outgoing {
                 tokio::select! {
                     msg = inbound.message() => match msg {
                         Ok(Some(m)) => {
+                            if !sent_by_matches(&authenticated, &m) {
+                                if let Some(c) = &consensus {
+                                    c.emit_non_compliance(
+                                        &authenticated,
+                                        super::NonComplianceType::WrongGrpcMessageSentByBftNodeId,
+                                    );
+                                }
+                                break;
+                            }
                             dispatch(&registry, &consensus, &admin_url, &physical, m).await;
                         }
                         _ => break,
@@ -1018,6 +1315,10 @@ impl Outgoing {
             crate::diag::diag_eprintln!("P2P the stream of {url} ended");
             let _ = closed_tx.send(());
         });
-        Ok((tx, peer_member, closed_rx))
+        Ok(OutgoingConnectResult::Connected {
+            sender: tx,
+            peer_member,
+            closed: closed_rx,
+        })
     }
 }

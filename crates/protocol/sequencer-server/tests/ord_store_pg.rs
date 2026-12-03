@@ -1,6 +1,6 @@
 //! PostgreSQL integration test for `ord_*` persistence and recovery (`OrdStore`).
 //!
-//! Runs when `CANTON_RS_ORD_PG_TEST_URL` points at a reachable PostgreSQL database; returns immediately when unset so default unit runs stay offline.
+//! Runs when `OLTENRS_ORD_PG_TEST_URL` points at a reachable PostgreSQL database; returns immediately when unset so default unit runs stay offline.
 
 use std::collections::BTreeMap;
 
@@ -30,7 +30,7 @@ fn truncate_ord_tables(url: &str) {
 
 #[test]
 fn ord_store_round_trips_epochs_batches_pbft_policy_and_output_in_postgres() {
-    let Ok(url) = std::env::var("CANTON_RS_ORD_PG_TEST_URL") else {
+    let Ok(url) = std::env::var("OLTENRS_ORD_PG_TEST_URL") else {
         return;
     };
     let _guard = PG_TEST_LOCK.lock().expect("pg lock");
@@ -83,6 +83,7 @@ fn ord_store_round_trips_epochs_batches_pbft_policy_and_output_in_postgres() {
             blacklist,
             nodes: nodes.clone(),
             epoch_length: 20,
+            config: canton_bft_orderer::blacklist::BlacklistConfig::default(),
         });
         store.save_batch(b"\x04\x05\x06", 1, b"batch-1".to_vec());
         store.save_pbft_in_progress(20, 1, 0, 0, nodes[0].clone(), b"pp-20".to_vec());
@@ -134,7 +135,7 @@ fn ord_store_round_trips_epochs_batches_pbft_policy_and_output_in_postgres() {
 
 #[test]
 fn ord_store_pruning_schedules_and_p2p_endpoints_in_postgres() {
-    let Ok(url) = std::env::var("CANTON_RS_ORD_PG_TEST_URL") else {
+    let Ok(url) = std::env::var("OLTENRS_ORD_PG_TEST_URL") else {
         return;
     };
     let _guard = PG_TEST_LOCK.lock().expect("pg lock");

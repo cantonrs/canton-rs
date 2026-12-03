@@ -380,7 +380,7 @@ impl RetryPolicy {
 
     pub fn from_env() -> Self {
         let mut policy = Self::canton_default();
-        if let Some(secs) = std::env::var("CANTON_RS_STATE_PG_RETRY_SECONDS")
+        if let Some(secs) = std::env::var("OLTENRS_STATE_PG_RETRY_SECONDS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
         {

@@ -81,13 +81,13 @@ G9	verify-pg-migrate.sh	run		3600
 G9	verify-pg-store.sh	run		3600	
 G9	verify-pg-versions.sh	run		3600	
 G9	verify-conf-auth.sh	run		300	json-api and ledger-api started from a canton.conf with a jwt-rs-256-crt service check the RS256 tokens of its certificate (U-47)
-G9	oracle-party-parity.sh	run		900	canton-rs json-api --official-pg-url lists the parties of an official participant's database as its own API does (U-47)
+G9	oracle-party-parity.sh	run		900	oltenrs json-api --official-pg-url lists the parties of an official participant's database as its own API does (U-47)
 G9	verify-state-pg.sh	run		3600	
 G10	verify-console.sh	run		3600	
 G10	verify-script-remote.sh	run		3600	
 G10	verify-dev-tools.sh	run		3600	
-G10	compare-wallet-sdk-traces.py	run		900	the official Wallet SDK's HTTP exchanges against canton-rs and against the official participant of the Splice LocalNet (F3, S-SDK-001); NOT_RUN without the LocalNet
-G10	verify-wallet-sdk.sh	run		900	the official Wallet SDK (npm, pinned) against canton-rs json-api (F3, S-SDK-001); NOT_RUN without npm install in tests/oracle/wallet-sdk
+G10	compare-wallet-sdk-traces.py	run		900	the official Wallet SDK's HTTP exchanges against oltenrs and against the official participant of the Splice LocalNet (F3, S-SDK-001); NOT_RUN without the LocalNet
+G10	verify-wallet-sdk.sh	run		900	the official Wallet SDK (npm, pinned) against oltenrs json-api (F3, S-SDK-001); NOT_RUN without npm install in tests/oracle/wallet-sdk
 G10	oracle-codegen.sh	deferred		0	downloads the official codegen component (AT-K05): deferred to the very end by the user
 G11	verify-localnet.sh	run		3600	
 G11	verify-localnet-up.sh	run		3600	
@@ -97,7 +97,7 @@ G11	oracle-grpc-mtls.sh	run		3600
 G11	audit-native.py	run		1800	libraries, spawns, native, roles
 G11	audit-native.py	run	--selftest	1800	each check fails on a planted violation
 G11	localnet_process_audit.py	run	--self-test	600	the process audit refuses its five planted violations
-helper	verify-localnet-restart.py	helper		0	run by verify-localnet-pg.sh (needs CANTON_RS_STATE_PG_URL)
+helper	verify-localnet-restart.py	helper		0	run by verify-localnet-pg.sh (needs OLTENRS_STATE_PG_URL)
 helper	verify-state-pg-outage.py	helper		0	run by verify-state-pg.sh (needs a database)
 helper	oracle-splice-apps.py	helper		0	run by oracle-splice-apps.sh
 helper	oracle-splice-localnet.sh	helper		0	starts and stops the official Splice LocalNet; the Splice oracles use it

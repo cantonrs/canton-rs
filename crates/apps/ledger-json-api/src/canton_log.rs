@@ -197,18 +197,18 @@ mod tests {
             micros: AT,
             thread: "main",
             level: "WARN",
-            logger: "canton-rs",
+            logger: "oltenrs",
             context: "",
             trace: None,
             message: "hello",
         };
         assert_eq!(
             line.render(LogEncoder::Plain),
-            "2026-11-17 12:19:17,420 [main] WARN  canton-rs - hello"
+            "2026-11-17 12:19:17,420 [main] WARN  oltenrs - hello"
         );
         assert!(line
             .render(LogEncoder::Json)
-            .contains("\"logger_name\":\"canton-rs\""));
+            .contains("\"logger_name\":\"oltenrs\""));
         assert!(!line.render(LogEncoder::Json).contains("trace-id"));
         assert_eq!(line.render(LogEncoder::Text), "hello");
     }

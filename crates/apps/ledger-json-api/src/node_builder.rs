@@ -3,7 +3,7 @@
 //! Allows SI, custody, HSM, and trading systems to embed a single-node in-process Canton ExecutionService
 //! + `lf-eval` engine + privacy-scoped [`CantonExEx`](crate::exex) hooks inside a host Rust process.
 //!
-//! For multi-node Canton synchronizer protocol participation, attach a real `ProtocolCommitter` / `canton-rs json-api --sequencer`.
+//! For multi-node Canton synchronizer protocol participation, attach a real `ProtocolCommitter` / `oltenrs json-api --sequencer`.
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -49,7 +49,7 @@ impl CantonNodeBuilder {
     pub fn new() -> Self {
         Self {
             service: Arc::new(ExecutionService::new()),
-            synchronizer_id: "embedded-sync::1220cantonrs".to_string(),
+            synchronizer_id: "embedded-sync::1220oltenrs".to_string(),
             dar_files: Vec::new(),
             dar_blobs: Vec::new(),
             max_dedup: None,

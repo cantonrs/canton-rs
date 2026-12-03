@@ -69,7 +69,7 @@ fn fresh_uuid() -> String {
 
 fn node_log() -> String {
     let out = std::process::Command::new("docker")
-        .args(["logs", &var("CANTON_RS_CONTAINER")])
+        .args(["logs", &var("OLTENRS_CONTAINER")])
         .output()
         .expect("docker logs");
     format!(
@@ -103,7 +103,7 @@ enum MemberAckStatus {
 }
 
 fn query_s1_last_acknowledged(member: &str) -> MemberAckStatus {
-    let dir = Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let fname = format!("{}.pruningstatus", unique("pruning"));
     std::fs::write(dir.join(format!("{fname}.tmp")), member).unwrap();
     std::fs::rename(dir.join(format!("{fname}.tmp")), dir.join(&fname)).unwrap();
@@ -141,13 +141,13 @@ fn tx_hash_in_log(transaction_bytes: &[u8]) -> String {
 }
 
 fn authenticated_participant(name: &str) -> (ParticipantIdentity, SequencerConnect, Token) {
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let logical = synchronizer
         .rsplit_once("::")
         .map(|(uid, _)| uid.to_string())
         .expect("physical synchronizer id");
     let identity = ParticipantIdentity::generate(name);
-    let mut client = SequencerConnect::connect(&var("CANTON_RS_SEQUENCER_URL"))
+    let mut client = SequencerConnect::connect(&var("OLTENRS_SEQUENCER_URL"))
         .expect("connect to official sequencer");
     client
         .register_onboarding(
@@ -207,7 +207,7 @@ fn broadcast(
 }
 
 fn have_p1_authorize(tx_hash_multihash: &[u8]) {
-    let dir = Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     std::fs::create_dir_all(&dir).unwrap();
     let hex_hash = hex(tx_hash_multihash);
     let count = |what: &str| {
@@ -236,7 +236,7 @@ fn have_p1_authorize(tx_hash_multihash: &[u8]) {
 }
 
 fn register_mediator_group_on_s1(group: u32, med_uid: &str) {
-    let dir = Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     std::fs::create_dir_all(&dir).unwrap();
     let name = format!("{}.medgroup", unique("rust-medgroup"));
     let done_needle = format!("SCF medgroup_done={name}={group}");
@@ -295,7 +295,7 @@ fn subscribe_until(
 
 fn p1_http_raw(method: &str, path: &str, body: Option<&str>) -> (u16, String) {
     use std::io::{Read, Write};
-    let addr = var("CANTON_RS_P1_HTTP");
+    let addr = var("OLTENRS_P1_HTTP");
     let mut stream = std::net::TcpStream::connect(&addr).expect("p1 JSON API is reachable");
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
@@ -554,7 +554,7 @@ fn build_create_for_mediator_group(
 
 /// One console command of the sandbox (`<n>.trafficcmd`), answered with what the console printed.
 fn traffic_command(command: &str) -> String {
-    let dir = Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     std::fs::create_dir_all(&dir).unwrap();
     let file = format!("{}.trafficcmd", unique("u58"));
     std::fs::write(dir.join(format!("{file}.tmp")), command).unwrap();
@@ -589,15 +589,15 @@ fn standalone_rust_mediator_pays_its_traffic_on_official_jvm_sequencer() {
 }
 
 fn standalone(traffic: bool) {
-    let sequencer_url = var("CANTON_RS_SEQUENCER_URL");
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let p1_member = var("CANTON_RS_MEMBER_P1");
+    let sequencer_url = var("OLTENRS_SEQUENCER_URL");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let p1_member = var("OLTENRS_MEMBER_P1");
     let p1_uid = p1_member.trim_start_matches("PAR::").to_string();
-    let p1_enc_fp = var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT");
-    let alice = var("CANTON_RS_ALICE");
-    let sample_pkg = var("CANTON_RS_SAMPLE_PACKAGE");
+    let p1_enc_fp = var("OLTENRS_P1_ENCRYPTION_FINGERPRINT");
+    let alice = var("OLTENRS_ALICE");
+    let sample_pkg = var("OLTENRS_SAMPLE_PACKAGE");
 
-    let state_dir = std::env::temp_dir().join(unique("canton-rs-jvm-med"));
+    let state_dir = std::env::temp_dir().join(unique("oltenrs-jvm-med"));
     let _ = std::fs::remove_dir_all(&state_dir);
     let store: Arc<dyn canton_participant::state_store::StateStore> =
         FileStore::new(&state_dir).unwrap();

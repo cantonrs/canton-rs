@@ -57,7 +57,11 @@ fn default_max_unacked_events() -> usize {
 }
 
 mod compaction;
+mod ordered_recovery;
+pub(crate) use ordered_recovery::decode_taken_line as ordered_recovery_line;
 mod pruning;
+mod snapshot_state;
+pub(crate) use snapshot_state::decode_member_prev_ts_line as member_previous_timestamp_line;
 mod submit;
 mod subscription;
 mod traffic_control;
@@ -121,6 +125,8 @@ struct Inner {
     confirmation_rates: crate::rate_limit::ConfirmationRates,
     /// Post-ordering topology tick tracking across BFT blocks (`BlockUpdateGenerator.MaybeTopologyTickChunk`).
     block_ticks: Mutex<BlockTickState>,
+    /// The ordered blocks taken before a restart, as the journal says (U-74 L9a).
+    ordered_recovery: Mutex<ordered_recovery::OrderedRecovery>,
     /// How far the mediators inside may take the time as passed.
     mediator_clock: crate::mediator_clock::MediatorClock,
     /// Quiesce flag rejecting new `SendAsync` submissions while taking a consistent snapshot.
@@ -135,6 +141,20 @@ struct Inner {
     next_subscription_id: std::sync::atomic::AtomicU64,
     /// Live count of spawned subscription tasks currently executing (`RT-002`).
     active_subscription_tasks: std::sync::atomic::AtomicUsize,
+    /// Latest finalized BFT block height (`SequencerSnapshot.last_block_height`, U-74 L9b).
+    latest_block_height: std::sync::atomic::AtomicU64,
+    /// Completed BFT blocks `(block_last_ts -> block_height)` for `awaitContainingBlockLastTimestamp`.
+    completed_blocks: Mutex<BTreeMap<i64, u64>>,
+    /// Pre-onboarding/pruned previous event timestamps per member (`M <member> <prev_ts>`, U-74 L9b).
+    member_previous_timestamps: Mutex<BTreeMap<String, i64>>,
+    /// Member registration timestamps imported from onboarding snapshots.
+    member_registered_at: Mutex<BTreeMap<String, i64>>,
+    /// Disabled members imported from onboarding snapshots.
+    adopted_disabled: Mutex<std::collections::BTreeSet<String>>,
+    /// Onboarding (traffic-only) members imported from onboarding snapshots.
+    adopted_onboarding: Mutex<std::collections::BTreeSet<String>>,
+    /// Earliest event lower bound set by onboarding snapshot adoption or pruning.
+    lower_bound: Mutex<Option<i64>>,
 }
 
 pub(crate) struct SubmissionGuard(Arc<Inner>);
@@ -274,6 +294,7 @@ impl Sequencer {
                 self_member: std::sync::OnceLock::new(),
                 confirmation_rates: Default::default(),
                 block_ticks: Mutex::new(BlockTickState::default()),
+                ordered_recovery: Mutex::new(ordered_recovery::OrderedRecovery::default()),
                 mediator_clock: Default::default(),
                 quiesced: std::sync::atomic::AtomicBool::new(false),
                 in_flight_submissions: std::sync::atomic::AtomicUsize::new(0),
@@ -283,6 +304,13 @@ impl Sequencer {
                 active_subscriptions: Default::default(),
                 next_subscription_id: std::sync::atomic::AtomicU64::new(1),
                 active_subscription_tasks: std::sync::atomic::AtomicUsize::new(0),
+                latest_block_height: std::sync::atomic::AtomicU64::new(0),
+                completed_blocks: Default::default(),
+                member_previous_timestamps: Default::default(),
+                member_registered_at: Default::default(),
+                adopted_disabled: Default::default(),
+                adopted_onboarding: Default::default(),
+                lower_bound: Default::default(),
             }),
         }
     }
@@ -554,6 +582,29 @@ impl Sequencer {
         advance_clock_to(floor_micros);
     }
 
+    /// A request sequenced at `timestamp` (delivered, not refused nor waiting for its aggregation) moves the block's chunk clock, and a broadcast
+    /// to every member is a topology transaction the block's end may tick for.
+    pub(super) fn note_sequenced_chunk(&self, timestamp: i64, sends_to_all: bool) {
+        let mut bt = self
+            .inner
+            .block_ticks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !bt.initialized {
+            bt.initialized = true;
+            bt.last_block_ts = timestamp - 1;
+        }
+        bt.last_chunk_ts = bt.last_chunk_ts.max(timestamp);
+        bt.latest_bft_block_ts = Some(
+            bt.latest_bft_block_ts
+                .map_or(timestamp, |t| t.max(timestamp)),
+        );
+        if sends_to_all {
+            bt.latest_pending_topology_tx_ts = Some(timestamp);
+            bt.latest_topology_tx_ts = Some(timestamp);
+        }
+    }
+
     /// Advances the observer sequencer's BFT block clock and local monotonic clock after recovery.
     pub fn advance_bft_time_to(&self, ts: i64) {
         advance_clock_to(ts);
@@ -724,7 +775,9 @@ impl Sequencer {
         tick_topology_at_least: Option<i64>,
     ) -> (Option<(&'static str, i64)>, bool) {
         let epsilon = crate::synchronizer_state::TOPOLOGY_CHANGE_DELAY_MICROS;
-        let (emit_spec, has_pending) = {
+        // a block taken before a restart moves the state of the ticks as it did then, and makes nothing again (U-74 L9a)
+        let end = self.block_end(block_height, base_block_time);
+        let (emit_spec, has_pending, block_last_ts) = {
             let mut bt = self
                 .inner
                 .block_ticks
@@ -762,14 +815,26 @@ impl Sequencer {
                 bt.latest_topology_tx_ts
                     .is_some_and(|tx_ts| tx_ts + epsilon > epoch_end)
             });
-            (emit_spec, has_pending)
+            (emit_spec, has_pending, floor)
         };
-
-        if let Some((scope, tick_ts, sequencers_only)) = emit_spec {
-            self.emit_tick_to(block_height, tick_ts, sequencers_only);
-            return (Some((scope, tick_ts)), has_pending);
+        if block_height >= 0 {
+            self.record_completed_block(block_height as u64, block_last_ts);
         }
-        (None, has_pending)
+
+        if end == ordered_recovery::BlockEnd::AlreadyTaken {
+            return (None, has_pending);
+        }
+        let ticked = emit_spec.map(|(scope, tick_ts, sequencers_only)| {
+            self.emit_tick_to(block_height, tick_ts, sequencers_only);
+            (scope, tick_ts)
+        });
+        // [CANTON-NOTE: INVARIANT] journaled after the block's events and tick: a restart before it gives the block again, and the events say
+        // how far it got. A block with no request and no tick made nothing and leaves no line (an idle synchronizer orders blocks all the time):
+        // taken again it makes nothing again.
+        if ticked.is_some() || self.had_ordered_requests(block_height) {
+            self.record_taken_block(block_height);
+        }
+        (ticked, has_pending)
     }
 
     fn emit_tick_to(&self, block_height: i64, timestamp: i64, sequencers_only: bool) {
@@ -792,8 +857,11 @@ impl Sequencer {
         advance_clock_to(timestamp);
         let trace = std::env::var_os("BFT_SEQUENCED_TRACE").is_some();
         for member in members {
+            let previous = events
+                .get(&member)
+                .and_then(|log| log.last().map(|e| e.timestamp))
+                .or_else(|| self.member_previous_timestamp(&member));
             let log = events.entry(member.clone()).or_default();
-            let previous = log.last().map(|e| e.timestamp);
             let message_id = (self_member == Some(member.as_str()))
                 .then(|| format!("topology-tick-{block_height}"));
             if trace {
@@ -835,8 +903,11 @@ impl Sequencer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let timestamp = now_micros();
         for member in self.inner.registry.members() {
+            let previous = events
+                .get(&member)
+                .and_then(|log| log.last().map(|e| e.timestamp))
+                .or_else(|| self.member_previous_timestamp(&member));
             let log = events.entry(member.clone()).or_default();
-            let previous = log.last().map(|e| e.timestamp);
             self.push_event(
                 &member,
                 log,
@@ -937,8 +1008,11 @@ impl Sequencer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let timestamp = now_micros();
         for member in self.inner.registry.members() {
+            let previous = events
+                .get(&member)
+                .and_then(|log| log.last().map(|e| e.timestamp))
+                .or_else(|| self.member_previous_timestamp(&member));
             let log = events.entry(member.clone()).or_default();
-            let previous = log.last().map(|e| e.timestamp);
             self.push_event(
                 &member,
                 log,
@@ -972,8 +1046,11 @@ impl Sequencer {
             if !self.inner.registry.is_registered(member) {
                 continue;
             }
+            let previous = events
+                .get(member)
+                .and_then(|log| log.last().map(|e| e.timestamp))
+                .or_else(|| self.member_previous_timestamp(member));
             let log = events.entry(member.clone()).or_default();
-            let previous = log.last().map(|e| e.timestamp);
             self.push_event(
                 member,
                 log,
@@ -1070,6 +1147,7 @@ impl Sequencer {
     /// Takes a journaled event back (no journaling) and moves the clock past it: what is sequenced from now on is later.
     pub(crate) fn restore_event(&self, member: String, event: StoredEvent) {
         advance_clock_to(event.timestamp);
+        self.note_replayed_event(event.timestamp, event.error.is_some());
         if let Ok(mut bt) = self.inner.block_ticks.lock() {
             bt.latest_bft_block_ts = Some(
                 bt.latest_bft_block_ts

@@ -1,6 +1,6 @@
 //! The update history a node writes for the scan app (G8, S-SPL-007): every transaction the engine ran and the ledger committed is rendered
 //! as the update item the official Splice scan app prints (`lf_eval::scan_update`) and appended to a history file, one JSON object per line.
-//! `canton-rs scan serve --history <file>` answers the scan update endpoints from that file and re-reads it when it grows.
+//! `oltenrs scan serve --history <file>` answers the scan update endpoints from that file and re-reads it when it grows.
 //!
 //! [CANTON-NOTE: WHY] A node renders at commit time, not at request time: the item needs the contracts the engine had in memory (the created
 //! ones and the ones exercised) and the update id of the commit, and the engine of a command is gone once the command has returned.

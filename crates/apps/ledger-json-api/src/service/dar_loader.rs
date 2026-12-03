@@ -110,18 +110,56 @@ impl ExecutionService {
             .unwrap_or_default()
     }
 
-    /// Runs `f` on the evaluation world of a loaded package.
+    /// Runs `f` on the evaluation world of a loaded package, linked across every loaded DAR (`M-018`).
     pub fn with_world<R>(
         &self,
         package_id: &str,
         f: impl FnOnce(&lf_eval::World) -> R,
     ) -> Option<R> {
-        let pkgs = self.lf_packages.read().ok()?;
-        // a dependency package of a DAR (the Token Standard interfaces of the Splice DARs) is in the world of the DAR that carries it
-        pkgs.iter()
-            .find(|p| p.main_package_id == package_id)
-            .or_else(|| pkgs.iter().find(|p| p.world.has_package(package_id)))
-            .map(|p| f(&p.world))
+        let package = {
+            let pkgs = self.lf_packages.read().ok()?;
+            // a dependency package of a DAR (the Token Standard interfaces of the Splice DARs) is in the world of the DAR that carries it
+            pkgs.iter()
+                .find(|p| p.main_package_id == package_id)
+                .or_else(|| pkgs.iter().find(|p| p.world.has_package(package_id)))
+                .cloned()?
+        };
+        let world = self.exec_world(&package);
+        Some(f(&world))
+    }
+
+    /// The world a command of `package` is evaluated in: the DAR's own packages plus those of every other loaded DAR (`M-018`).
+    ///
+    /// [CANTON-NOTE: WHY] Each loaded DAR keeps its own [`lf_eval::World`], which decides which DAR a package belongs to
+    /// (its surfaces, its name). Evaluating in that world alone failed an interface fetch of a template of another DAR with
+    /// `CONTRACT_NOT_FOUND`; Canton resolves against every vetted package. The linked world is cached per main package and
+    /// rebuilt when the set of loaded DARs changes (load, removal, snapshot restore), detected by the `Arc` identity of the
+    /// entries.
+    pub(crate) fn exec_world(&self, package: &Arc<LfPackage>) -> Arc<lf_eval::World> {
+        let Ok(pkgs) = self.lf_packages.read() else {
+            return Arc::new(package.world.linked(std::iter::empty()));
+        };
+        let fingerprint = LinkedWorlds::fingerprint(&pkgs);
+        if let Some(world) = self
+            .linked_worlds
+            .get(&package.main_package_id, fingerprint)
+        {
+            return world;
+        }
+        let world = Arc::new(
+            package.world.linked(
+                pkgs.iter()
+                    .filter(|p| !Arc::ptr_eq(p, package))
+                    .map(|p| &p.world),
+            ),
+        );
+        drop(pkgs);
+        self.linked_worlds.put(
+            package.main_package_id.clone(),
+            fingerprint,
+            Arc::clone(&world),
+        );
+        world
     }
 
     /// All interfaces `(iface_package_id, "Module:Interface")` implemented by `local_template`
@@ -1436,5 +1474,46 @@ impl ExecutionService {
         Err(ApiError::Ledger(format!(
             "failed to get schema for created template {template_id}: Template '{template_id}' not found in loaded DAR"
         )))
+    }
+}
+
+/// Cache of evaluation worlds linked across every loaded DAR, per main package id (`M-018`).
+#[derive(Default)]
+pub(crate) struct LinkedWorlds(
+    std::sync::Mutex<std::collections::HashMap<String, (u64, Arc<lf_eval::World>)>>,
+);
+
+impl LinkedWorlds {
+    /// Identifies the set of loaded DARs by the `Arc` identity of its entries, in order.
+    pub(crate) fn fingerprint(pkgs: &[Arc<LfPackage>]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        pkgs.len().hash(&mut hasher);
+        for p in pkgs {
+            (Arc::as_ptr(p) as usize).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    fn get(&self, main_package_id: &str, fingerprint: u64) -> Option<Arc<lf_eval::World>> {
+        let cache = self.0.lock().ok()?;
+        match cache.get(main_package_id) {
+            Some((fp, world)) if *fp == fingerprint => Some(Arc::clone(world)),
+            _ => None,
+        }
+    }
+
+    /// Drops every cached world (the loaded DARs were replaced wholesale).
+    pub(crate) fn clear(&self) {
+        if let Ok(mut cache) = self.0.lock() {
+            cache.clear();
+        }
+    }
+
+    fn put(&self, main_package_id: String, fingerprint: u64, world: Arc<lf_eval::World>) {
+        if let Ok(mut cache) = self.0.lock() {
+            cache.retain(|_, (fp, _)| *fp == fingerprint);
+            cache.insert(main_package_id, (fingerprint, world));
+        }
     }
 }

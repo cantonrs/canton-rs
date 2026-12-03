@@ -9,7 +9,7 @@ use super::{
     ReplayStageMetric, StagedReplayReport,
 };
 
-const REPLAY_HASH_KIND: &str = "canton-rs-acs-sha256-not-canton-commitment";
+const REPLAY_HASH_KIND: &str = "oltenrs-acs-sha256-not-canton-commitment";
 
 /// Executes Reth-style 4-stage deterministic pipeline replay over a directory, streaming one segment file at a time.
 pub fn staged_replay_dir_streaming(

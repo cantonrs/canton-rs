@@ -135,7 +135,7 @@ fn far_future() -> i64 {
 
 #[test]
 fn a_restarted_sequencer_is_the_same_synchronizer_with_the_same_members_topology_and_events() {
-    let dir = std::env::temp_dir().join(format!("canton-rs-persist-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("oltenrs-persist-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let port = free_port();
     let first = start(&dir, port);
@@ -267,7 +267,7 @@ fn a_restarted_sequencer_is_the_same_synchronizer_with_the_same_members_topology
 #[test]
 fn a_request_in_flight_when_the_sequencer_restarts_is_decided_when_its_answer_arrives() {
     use canton_participant::view_acs::{decode_verdict, mediator_signed};
-    let dir = std::env::temp_dir().join(format!("canton-rs-inflight-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("oltenrs-inflight-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let port = free_port();
     let first = start(&dir, port);
@@ -386,7 +386,7 @@ fn a_request_in_flight_when_the_sequencer_restarts_is_decided_when_its_answer_ar
 /// the others were sent, stays.
 #[test]
 fn what_a_member_acknowledged_is_forgotten_at_the_next_start_and_the_journal_shrinks() {
-    let dir = std::env::temp_dir().join(format!("canton-rs-ack-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("oltenrs-ack-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let port = free_port();
     let first = start(&dir, port);
@@ -532,7 +532,7 @@ fn a_mediator_that_crashes_after_some_confirmations_decides_once_and_never_both_
     use canton_participant::view_acs::decode_verdict;
     for second_approves in [true, false] {
         let dir = std::env::temp_dir().join(format!(
-            "canton-rs-p03-{}-{second_approves}",
+            "oltenrs-p03-{}-{second_approves}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -725,7 +725,7 @@ fn a_mediator_that_crashes_after_some_confirmations_decides_once_and_never_both_
 /// is still wanted.
 #[test]
 fn a_running_server_shortens_its_journal_and_forgets_what_was_acknowledged() {
-    let dir = std::env::temp_dir().join(format!("canton-rs-live-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("oltenrs-live-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let port = free_port();
     let server = start_with(&dir, port, Some(Duration::from_secs(1)));

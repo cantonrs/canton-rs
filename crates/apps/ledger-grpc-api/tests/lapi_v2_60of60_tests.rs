@@ -1189,11 +1189,28 @@ async fn grpc_update_party_identity_provider_id_positive_and_negative_controls()
     .unwrap();
     assert_eq!(moved_a, json!({}));
 
-    let details_a = call_unary(
+    // Default IDP masks non-default `identityProviderId` (Canton 3.7.2 G7 `blindAndConvertToProto`);
+    // passing the matching `identityProviderId` reveals it.
+    let masked_a = call_unary(
         &channel,
         &pool,
         "admin.PartyManagementService/GetParties",
         json!({ "parties": [party] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        masked_a["partyDetails"][0]["identityProviderId"]
+            .as_str()
+            .unwrap_or(""),
+        ""
+    );
+
+    let details_a = call_unary(
+        &channel,
+        &pool,
+        "admin.PartyManagementService/GetParties",
+        json!({ "parties": [party], "identityProviderId": "idp-a" }),
     )
     .await
     .unwrap();
@@ -1246,7 +1263,7 @@ async fn grpc_update_party_identity_provider_id_positive_and_negative_controls()
         &channel,
         &pool,
         "admin.PartyManagementService/GetParties",
-        json!({ "parties": [party] }),
+        json!({ "parties": [party], "identityProviderId": "idp-b" }),
     )
     .await
     .unwrap();

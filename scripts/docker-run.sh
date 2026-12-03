@@ -12,14 +12,14 @@ usage() {
 Usage: $0 <command> [arguments]
 
 Commands:
-  build             Build all Docker images (canton-rs, daml-builder)
+  build             Build all Docker images (oltenrs, daml-builder)
   up                Start full cluster (Postgres, Canton LocalNet, Ledger JSON API) in background
   down              Stop and remove all cluster containers
   logs              Follow logs of running containers
   ps                Show status of running cluster containers
   build-dar         Compile Daml smart contracts inside daml-builder container
-  inspect-dar <dar> Run dar-parser inside canton-rs container
-  shell             Open an interactive shell inside canton-rs container
+  inspect-dar <dar> Run dar-parser inside oltenrs container
+  shell             Open an interactive shell inside oltenrs container
   clean             Remove containers, networks, and persistent data volumes
 
 Examples:
@@ -37,7 +37,7 @@ shift || true
 
 case "${CMD}" in
     build)
-        echo "==> Building canton-rs and daml-builder Docker images..."
+        echo "==> Building oltenrs and daml-builder Docker images..."
         docker compose -f "${ROOT_DIR}/docker-compose.yml" build
         docker compose -f "${ROOT_DIR}/docker-compose.yml" --profile builder build daml-builder
         ;;

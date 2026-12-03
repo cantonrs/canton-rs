@@ -173,12 +173,15 @@ pub fn authorize_party_to_participant_spec(
         .any(|(p_uid, _, _)| bare_participant_uid(p_uid) != own_bare);
     let missing_authorizers = foreign_party_ns || has_remote_participant;
 
+    let mut submitted_via_runtime = false;
     let allocated = if !missing_authorizers
         && spec.apply_to_synchronizer
         && spec.operation != proto30::enums::TopologyChangeOp::Remove as i32
     {
         if let Some(res) = service.protocol_party(hint) {
-            res.map_err(|e| (e.status_code() as i32, e.to_string()))?
+            let party = res.map_err(|e| (e.status_code() as i32, e.to_string()))?;
+            submitted_via_runtime = service.emits_runtime_topology_events();
+            party
         } else if spec.party.contains("::") {
             spec.party.to_string()
         } else {
@@ -284,7 +287,15 @@ pub fn authorize_party_to_participant_spec(
             }
             drop(p_lock);
             drop(extra);
-            if changed {
+            if submitted_via_runtime {
+                crate::v2_topology_events::wait_for_party_authorization(
+                    service,
+                    &allocated,
+                    &own_bare,
+                    std::time::Duration::from_secs(120),
+                )
+                .map_err(|e| (13, e))?;
+            } else if changed {
                 let kind = if op == proto30::enums::TopologyChangeOp::Remove as i32 {
                     crate::v2_topology_events::TopologyAuthorizationKind::Revoked
                 } else {

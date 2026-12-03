@@ -419,7 +419,7 @@ impl SpliceAppRuntime {
 /// The `DsoBootstrap` create argument of the Splice 0.10.1 DAR for `config` at the ledger time `now_micros`.
 ///
 /// [CANTON-NOTE: SEMANTICS] Pure JSON (the Daml-LF JSON encoding), so the same value feeds the in-process engine of `SpliceAppRuntime`
-/// and a `CreateCommand` sent to a Ledger API JSON v2 server (`canton-rs splice bootstrap-ledger`).
+/// and a `CreateCommand` sent to a Ledger API JSON v2 server (`oltenrs splice bootstrap-ledger`).
 pub fn dso_bootstrap_payload(config: &SpliceBootstrapConfig, now_micros: i64) -> Json {
     let sync = &config.synchronizer_id;
     let tick = json!({ "microseconds": config.round_tick_duration_micros.to_string() });
@@ -545,7 +545,7 @@ pub fn dso_bootstrap_payload(config: &SpliceBootstrapConfig, now_micros: i64) ->
             "decentralizedSynchronizer": {
                 "synchronizers": [[sync, {
                     "state": "DS_Operational",
-                    "cometBftGenesisJson": "canton-rs devnet",
+                    "cometBftGenesisJson": "oltenrs devnet",
                     "acsCommitmentReconciliationInterval": "1800"
                 }]],
                 "lastSynchronizerId": sync,

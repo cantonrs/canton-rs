@@ -1,6 +1,7 @@
 use super::{
     Board, CreatedByExercise, LateHandler, Node, PreparedCreate, ReassignmentDone, RemoteHandler,
-    TreeEntry, TreeNode, Verdict, IDLE_PAUSE, READ_SLICE, STILL_IN_FLIGHT, STORAGE_FAULT,
+    TopologyHandler, TreeEntry, TreeNode, Verdict, IDLE_PAUSE, IDLE_READ_SLICE, READ_SLICE,
+    STILL_IN_FLIGHT, STORAGE_FAULT,
 };
 use crate::node::ExerciseCommand;
 use crate::submit::ExercisePlan;
@@ -39,6 +40,7 @@ pub struct SharedNode {
     pub(super) board: Arc<Board>,
     handler: Mutex<Option<RemoteHandler>>,
     late_handler: Mutex<Option<LateHandler>>,
+    topology_handler: Mutex<Option<TopologyHandler>>,
 }
 
 impl SharedNode {
@@ -49,6 +51,7 @@ impl SharedNode {
             board,
             handler: Mutex::new(None),
             late_handler: Mutex::new(None),
+            topology_handler: Mutex::new(None),
         }
     }
 
@@ -69,6 +72,16 @@ impl SharedNode {
         }
     }
 
+    /// Hands every effective [`super::RemoteTopologyTransaction`] to `handler`, from the reader thread and **outside** the node
+    /// (so the handler may take its own locks without ordering them against the node's). Returning `Err` keeps the transaction unshown (U-75).
+    pub fn on_topology(&self, handler: TopologyHandler) {
+        let mut guard = self
+            .topology_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(handler);
+    }
+
     /// Starts the thread that keeps reading the sequencer's events, so that the requests of other participants are confirmed (and the
     /// verdicts of this node's own recorded) when nobody is waiting. It stops when the returned [`Reader`] is dropped.
     ///
@@ -86,10 +99,20 @@ impl SharedNode {
                 // advanced past them.
                 let has_remote = shared.handler.lock().is_ok_and(|h| h.is_some());
                 let has_late = shared.late_handler.lock().is_ok_and(|h| h.is_some());
-                let (busy, remote, late, poll_res) = match shared.node.try_lock() {
+                let has_topology = shared
+                    .topology_handler
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some();
+                let (busy, remote, late, topo_remote, poll_res) = match shared.node.try_lock() {
                     Ok(mut node) => {
                         let in_flight = !node.runtime.in_flight.is_empty();
-                        let res = node.poll_slice(READ_SLICE).and_then(|()| {
+                        let slice = if in_flight {
+                            READ_SLICE
+                        } else {
+                            IDLE_READ_SLICE
+                        };
+                        let res = node.poll_slice(slice).and_then(|()| {
                             node.runtime
                                 .last_subscribe_error
                                 .clone()
@@ -109,9 +132,14 @@ impl SharedNode {
                         } else {
                             Vec::new()
                         };
-                        (in_flight, remote, late, Some(res))
+                        let topo_remote = if has_topology {
+                            std::mem::take(&mut node.topology_remote)
+                        } else {
+                            Vec::new()
+                        };
+                        (in_flight, remote, late, topo_remote, Some(res))
                     }
-                    Err(_) => (true, Vec::new(), Vec::new(), None),
+                    Err(_) => (true, Vec::new(), Vec::new(), Vec::new(), None),
                 };
                 if let Some(res) = poll_res {
                     shared.board.note_poll(&res);
@@ -172,6 +200,47 @@ impl SharedNode {
                             let _ = n.runtime.applied_shown(*request);
                         }
                     });
+                }
+                let mut topo_shown: Vec<i64> = Vec::new();
+                if !topo_remote.is_empty() {
+                    let handler_guard = shared
+                        .topology_handler
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(handler) = handler_guard.as_ref() {
+                        for tx in topo_remote {
+                            let effective_at = tx.effective_time_micros;
+                            match handler(tx) {
+                                Ok(()) => topo_shown.push(effective_at),
+                                Err(err) => crate::diag::diag_eprintln!(
+                                    "topology handler kept effective time {effective_at} unshown: {err}"
+                                ),
+                            }
+                        }
+                    }
+                }
+                if !topo_shown.is_empty() {
+                    match shared.with(|n| {
+                        for effective_at in &topo_shown {
+                            if let Err(err) = n.runtime.mark_topology_shown(*effective_at) {
+                                let fault = n.board.note_storage_fault(&err);
+                                crate::diag::diag_eprintln!(
+                                    "failed to mark topology effective time {effective_at} shown: {fault}"
+                                );
+                                return Err(fault);
+                            }
+                        }
+                        Ok(())
+                    }) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => shared.board.note_poll(&Err(err)),
+                        Err(err) => {
+                            crate::diag::diag_eprintln!(
+                                "failed to acquire node to mark topology shown: {err}"
+                            );
+                            shared.board.note_poll(&Err(err));
+                        }
+                    }
                 }
                 shared.board.pause(if busy {
                     Duration::from_millis(1)

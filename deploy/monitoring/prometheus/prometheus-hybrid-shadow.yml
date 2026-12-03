@@ -1,4 +1,4 @@
-# Case 4: Brownfield Side-by-Side (JVM Hub + canton-rs --port-offset 20000 --shadow-verify)
+# Case 4: Brownfield Side-by-Side (JVM Hub + oltenrs --port-offset 20000 --shadow-verify)
 # Usage: PROMETHEUS_CONFIG=./prometheus/prometheus-hybrid-shadow.yml docker compose up -d
 global:
   scrape_interval: 2s
@@ -8,7 +8,7 @@ rule_files:
   - /etc/prometheus/alerts.yml
 
 scrape_configs:
-  - job_name: "canton-rs-shadow-supervisor"
+  - job_name: "oltenrs-shadow-supervisor"
     static_configs:
       - targets:
           - "host.docker.internal:9464"

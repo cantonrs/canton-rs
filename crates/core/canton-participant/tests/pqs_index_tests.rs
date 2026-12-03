@@ -15,7 +15,7 @@ struct DisposablePg {
 
 impl DisposablePg {
     fn start_or_env() -> Self {
-        if let Ok(url) = std::env::var("CANTON_RS_PQS_PG_TEST_URL") {
+        if let Ok(url) = std::env::var("OLTENRS_PQS_PG_TEST_URL") {
             return Self { name: None, url };
         }
         let name = format!(

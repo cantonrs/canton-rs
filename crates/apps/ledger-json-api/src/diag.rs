@@ -1,15 +1,15 @@
 //! Centralized diagnostic log sink for `ledger-json-api`.
 //!
 //! Preserves exact default `stdout`/`stderr` output (relied upon by oracle harnesses)
-//! unless `CANTON_RS_LOG` is explicitly set to `off`, `0`, or `false`.
+//! unless `OLTENRS_LOG` is explicitly set to `off`, `0`, or `false`.
 
 use std::sync::OnceLock;
 
-/// Returns whether domain diagnostic output is enabled (`CANTON_RS_LOG` gate).
+/// Returns whether domain diagnostic output is enabled (`OLTENRS_LOG` gate).
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("CANTON_RS_LOG").map_or(true, |v| {
+        std::env::var("OLTENRS_LOG").map_or(true, |v| {
             let trimmed = v.trim();
             !trimmed.eq_ignore_ascii_case("off")
                 && trimmed != "0"

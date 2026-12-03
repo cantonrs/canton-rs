@@ -108,12 +108,13 @@ fn node_in_state_transfer(
     fresh
 }
 
-/// The certificates of the twenty blocks of epoch 0, proposed by `b`, with the commits `commits` makes of a block and its hash.
-fn epoch_0(
+/// The certificates of the `blocks` blocks of epoch 0, proposed by `b`, with the commits `commits` makes of a block and its hash.
+fn epoch_0_of(
     b: &Peer,
+    blocks: i64,
     commits: impl Fn(i64, &[u8]) -> Vec<bft::SignedMessage>,
 ) -> Vec<bft::CommitCertificate> {
-    (0..20)
+    (0..blocks)
         .map(|block| {
             let pre_prepare = signed(
                 b,
@@ -135,6 +136,14 @@ fn epoch_0(
             }
         })
         .collect()
+}
+
+/// The certificates of the twenty blocks of epoch 0, proposed by `b`, with the commits `commits` makes of a block and its hash.
+fn epoch_0(
+    b: &Peer,
+    commits: impl Fn(i64, &[u8]) -> Vec<bft::SignedMessage>,
+) -> Vec<bft::CommitCertificate> {
+    epoch_0_of(b, 20, commits)
 }
 
 #[test]
@@ -259,5 +268,89 @@ fn a_fresh_node_outputs_nothing_of_the_epochs_before_the_one_it_joins() {
     assert!(
         seen.unwrap().lock().unwrap().is_empty(),
         "nothing before epoch 1 reaches the sequencer"
+    );
+}
+
+#[test]
+fn s12_five_node_state_transfer_requires_four_commit_strong_quorum() {
+    let n1 = peer("sequencer1", 1);
+    let n2 = peer("sequencer2", 2);
+    let n3 = peer("sequencer3", 3);
+    let n4 = peer("sequencer4", 4);
+    let n5 = peer("sequencer5", 5);
+    let peers = [&n1, &n2, &n3, &n4, &n5];
+    let registry = Arc::new(Registry::default());
+    for p in peers {
+        let raw = canton_algo::member_signature::own_ed25519_key(
+            &canton_participant::topology_wire::Ed25519Key::from_signing_key(p.key.clone())
+                .spki_der,
+        )
+        .unwrap();
+        registry.insert(Registered {
+            member: p.member.clone(),
+            signing_keys: vec![raw.clone()],
+            authentication_keys: vec![raw],
+            encryption_keys: Vec::new(),
+        });
+    }
+    let node = Consensus::new(
+        n5.member.clone(),
+        [5; 32],
+        n5.fingerprint.clone(),
+        None,
+        registry,
+    );
+    // All 5 nodes (including n5) are active in the cluster.
+    node.set_nodes(peers.iter().map(|p| p.member.clone()).collect());
+    let last_commit_of_epoch_0 = signed(&n2, &commit_message(0, 49, 0, &n2.member, vec![0; 34], 1));
+    node.on_message(signed(
+        &n2,
+        &pre_prepare_message(
+            1,
+            50,
+            0,
+            &n2.member,
+            bft::OrderingBlock { proofs: vec![] },
+            bft::CanonicalCommitSet {
+                canonical_commits: vec![last_commit_of_epoch_0],
+            },
+        ),
+    ))
+    .unwrap();
+    assert!(!node.is_started(), "epoch 0 is transferred first");
+
+    let commit = |by: &Peer, block: i64, hash: &[u8]| {
+        signed(
+            by,
+            &commit_message(0, block, 0, &by.member, hash.to_vec(), 1),
+        )
+    };
+    let three_commits = epoch_0_of(&n2, 50, |block, hash| {
+        vec![
+            commit(&n1, block, hash),
+            commit(&n2, block, hash),
+            commit(&n3, block, hash),
+        ]
+    });
+    node.on_block_transfer_response("test", three_commits)
+        .unwrap();
+    assert!(
+        !node.is_started(),
+        "3 commits is NOT a strong quorum of a 5-node epoch (requires 4)"
+    );
+
+    let four_commits = epoch_0_of(&n2, 50, |block, hash| {
+        vec![
+            commit(&n1, block, hash),
+            commit(&n2, block, hash),
+            commit(&n3, block, hash),
+            commit(&n4, block, hash),
+        ]
+    });
+    node.on_block_transfer_response("test", four_commits)
+        .unwrap();
+    assert!(
+        node.is_started(),
+        "4 genuine commits certify epoch 0 and let n5 join epoch 1"
     );
 }

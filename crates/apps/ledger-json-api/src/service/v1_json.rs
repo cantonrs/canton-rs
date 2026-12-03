@@ -183,7 +183,8 @@ impl ExecutionService {
                 let created_at_micros = ledger_time;
                 let allocated_meta =
                     Arc::new(Mutex::new(HashMap::<String, AllocatedContractMeta>::new()));
-                let mut engine = Engine::new(&package.world);
+                let exec_world = self.exec_world(&package);
+                let mut engine = Engine::new(&exec_world);
                 // [CANTON-NOTE: SEMANTICS] `getTime` of a choice is the ledger time of the command (the clock of the service or pinned synchronizer time), not 0: the rounds
                 // of the official Splice DARs open at the bootstrap time and their `opensAt` checks compare with it.
                 engine.set_time_micros(ledger_time);
@@ -454,7 +455,8 @@ impl ExecutionService {
                 let created_at_micros = ledger_time;
                 let allocated_meta =
                     Arc::new(Mutex::new(HashMap::<String, AllocatedContractMeta>::new()));
-                let mut engine = Engine::new(&package.world);
+                let exec_world = self.exec_world(&package);
+                let mut engine = Engine::new(&exec_world);
                 // [CANTON-NOTE: SEMANTICS] `getTime` of a choice is the ledger time of the command (the clock of the service or pinned synchronizer time), not 0: the rounds
                 // of the official Splice DARs open at the bootstrap time and their `opensAt` checks compare with it.
                 engine.set_time_micros(ledger_time);
@@ -471,7 +473,8 @@ impl ExecutionService {
                 engine.set_disclosed(disclosed_ids);
 
                 let cmd_pkg_name = self.v2_package_name(&package.main_package_id);
-                let world_types = lf_eval::typed_json::Types::new(&package.world);
+                // `M-018`: the linked world, so a contract of another DAR is seeded as itself.
+                let world_types = lf_eval::typed_json::Types::new(&exec_world);
                 let seed_for_contract = |c: &GenericContract| -> Result<EngineContract, ApiError> {
                     let (seed_package, seed_payload) = if c.package_id == package.main_package_id
                         || (self.v2_package_name(&c.package_id) != cmd_pkg_name
@@ -520,6 +523,11 @@ impl ExecutionService {
                     })
                 };
 
+                let submitters: HashSet<&str> = effective_act_as
+                    .iter()
+                    .map(String::as_str)
+                    .chain(read_as.iter().map(String::as_str))
+                    .collect();
                 // Seed all active contracts (including target if on-ledger) in `creation_seq` order so
                 // Engine Tier 3 NUCK LIFO matches ledger creation order across templates/packages.
                 let mut to_seed: Vec<GenericContract> = {
@@ -534,7 +542,15 @@ impl ExecutionService {
                                 && (c.contract_id == existing.contract_id
                                     || c.package_id == package.main_package_id
                                     || (cmd_pkg_name.is_some()
-                                        && self.v2_package_name(&c.package_id) == cmd_pkg_name))
+                                        && self.v2_package_name(&c.package_id) == cmd_pkg_name)
+                                    // [CANTON-NOTE: SEMANTICS] `M-018`: a choice may fetch a contract of another DAR through an
+                                    // interface. Only contracts the submitters see can be fetched (`Engine::lookup`), so only those
+                                    // are seeded, which keeps the cost bounded by what the command could use.
+                                    || (exec_world.has_package(&c.package_id)
+                                        && c.signatories
+                                            .iter()
+                                            .chain(c.observers.iter())
+                                            .any(|p| submitters.contains(p.as_str()))))
                         })
                         .cloned()
                         .collect()

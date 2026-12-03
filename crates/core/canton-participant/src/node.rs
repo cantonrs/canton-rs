@@ -67,6 +67,22 @@ pub struct RemoteTransaction {
 /// Returning `Err` keeps the transaction unshown so a journal/sink failure retries across restarts.
 pub type RemoteHandler = Box<dyn Fn(RemoteTransaction) -> Result<(), String> + Send + Sync>;
 
+/// Party-to-participant authorization changes that reached their effective time on one synchronizer (U-75).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteTopologyTransaction {
+    /// Logical synchronizer ID (`<name>::<namespace>`, without physical upgrade suffix).
+    pub synchronizer_id: String,
+    /// Effective time in microseconds since Unix epoch.
+    pub effective_time_micros: i64,
+    /// Deterministic party-to-participant authorization diff events.
+    pub events: Vec<crate::participant_runtime::EffectivePartyAuthEvent>,
+}
+
+/// Called, outside the node, with every [`RemoteTopologyTransaction`] whose effective time was reached (U-75).
+/// Returning `Err` keeps the transaction unshown so a journal/sink failure retries across restarts.
+pub type TopologyHandler =
+    Box<dyn Fn(RemoteTopologyTransaction) -> Result<(), String> + Send + Sync>;
+
 /// A contract's description for the protocol (see [`Node::describe`]).
 pub struct Described {
     pub package_id: String,
@@ -346,6 +362,13 @@ pub const STORAGE_FAULT: &str = "local journal error: ";
 /// overlap at all: each reader would hold the node until its own verdict came.
 pub(super) const READ_SLICE: Duration = Duration::from_millis(2);
 
+/// How long the background reader polls when no submission is in flight.
+///
+/// [CANTON-NOTE: WHY] When idle, `start_reader` is the sole stream reader and `SequencerService/Subscribe`
+/// against a live Canton `3.7.2` JVM sequencer typically takes ~3–15 ms to open and deliver queued events;
+/// a 2 ms slice cancels every idle poll before remote `TopologyTransaction` updates can be received.
+pub(super) const IDLE_READ_SLICE: Duration = Duration::from_millis(50);
+
 pub struct Node {
     pub identity: ParticipantIdentity,
     /// What the runtime set aside and answered while the last request waited for its verdict (why it was rejected, when it was).
@@ -372,6 +395,8 @@ pub struct Node {
     most_in_flight: usize,
     /// Approved transactions of other participants, waiting for the reader to hand them over.
     remote: Vec<RemoteTransaction>,
+    /// Effective topology authorization diffs waiting for the reader to hand them over (U-75).
+    topology_remote: Vec<RemoteTopologyTransaction>,
     /// The fates of this node's submissions nobody waited for, waiting for the reader to hand them over (see [`SharedNode::on_late`]).
     late: Vec<LateFate>,
     /// When to ask the sequencer for the time and to acknowledge what was read.

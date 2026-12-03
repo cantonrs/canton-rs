@@ -21,7 +21,7 @@ use postgres::{Client, NoTls};
 use serde_json::{json, Value};
 
 fn pg_url() -> String {
-    std::env::var("CANTON_RS_PG_URL").expect("CANTON_RS_PG_URL must point at a PostgreSQL server")
+    std::env::var("OLTENRS_PG_URL").expect("OLTENRS_PG_URL must point at a PostgreSQL server")
 }
 
 struct ScratchDb {

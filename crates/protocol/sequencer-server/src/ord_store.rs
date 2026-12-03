@@ -5,22 +5,19 @@
 //! (`ord_pbft_messages_in_progress` and `ord_pbft_messages_completed`), and output metadata (`ord_metadata_output_blocks`,
 //! `ord_metadata_output_epochs`) in PostgreSQL. Writes go through a dedicated OS worker thread so synchronous `postgres::Client`
 //! I/O never runs on Tokio worker threads. Compatible with both unpartitioned (`V1_1`) and range-partitioned (`V5_2`) schemas.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::{mpsc, Mutex};
 use std::thread::JoinHandle;
 
-use canton_bft_orderer::blacklist::{PolicyState, Status};
+use canton_bft_orderer::blacklist::PolicyState;
 use canton_participant::pgconn::{connect_with_retry, PgTarget, RetryPolicy};
-use canton_participant::topology_wire as tw;
-use canton_proto::com::digitalasset::canton::sequencer::admin::v30 as admin_v30;
 use postgres::Client;
-use prost::Message as _;
 
 mod completed_epochs;
+mod pruning;
+mod snapshot_queries;
 pub use completed_epochs::CompletedEpoch;
-
-/// Wire version of `BlacklistLeaderSelectionPolicyState` stored in `ord_leader_selection_state.state` (measured in `hub_sequencer`).
-const LEADER_POLICY_PROTO_VERSION: i32 = 30;
+pub use snapshot_queries::OrdOutputEpoch;
 
 const PARTITIONED_TABLES: [&str; 7] = [
     "ord_epochs",
@@ -51,6 +48,8 @@ pub struct OrdOutputBlock {
 #[derive(Debug, Clone, Default)]
 pub struct OrdRecoveryState {
     pub latest_epoch: Option<OrdEpoch>,
+    pub latest_completed_epoch: Option<i64>,
+    pub lower_bound: Option<(i64, i64)>,
     pub leader_policy: Option<PolicyState>,
     pub pbft_messages: Vec<Vec<u8>>,
     pub batches: Vec<(Vec<u8>, Vec<u8>)>,
@@ -89,35 +88,7 @@ pub struct OrdP2pEndpoint {
 
 /// Encodes `PolicyState` as versioned v30 `BlacklistLeaderSelectionPolicyState` (`UntypedVersionedMessage`).
 pub fn encode_leader_policy_state(policy: &PolicyState) -> Vec<u8> {
-    use admin_v30::blacklist_leader_selection_policy_state::{
-        blacklist_status::{Blacklisted, OnTrial, Status as ProtoStatus},
-        BlacklistStatus,
-    };
-    let blacklist = policy
-        .blacklist
-        .iter()
-        .map(|(node, status)| {
-            let s = match *status {
-                Status::OnTrial(failed_attempts_before_trial) => ProtoStatus::OnTrial(OnTrial {
-                    failed_attempts_before_trial,
-                }),
-                Status::Blacklisted {
-                    failed_attempts_before,
-                    epochs_left_until_new_trial,
-                } => ProtoStatus::Blacklisted(Blacklisted {
-                    failed_attempts_before,
-                    epochs_left_until_new_trial,
-                }),
-            };
-            (node.clone(), BlacklistStatus { status: Some(s) })
-        })
-        .collect();
-    let msg = admin_v30::BlacklistLeaderSelectionPolicyState {
-        epoch_number: policy.epoch_number,
-        start_block_number: policy.start_block,
-        blacklist,
-    };
-    tw::versioned(msg.encode_to_vec(), LEADER_POLICY_PROTO_VERSION)
+    canton_bft_orderer::snapshot::encode_policy_state_v30(policy)
 }
 
 /// Decodes versioned v30 `BlacklistLeaderSelectionPolicyState` bytes into `PolicyState`.
@@ -126,38 +97,7 @@ pub fn decode_leader_policy_state(
     nodes: Vec<String>,
     epoch_length: i64,
 ) -> Result<PolicyState, String> {
-    use admin_v30::blacklist_leader_selection_policy_state::blacklist_status::Status as ProtoStatus;
-    let (inner, version) = tw::unversioned(bytes)
-        .ok_or_else(|| "leader selection state is not an UntypedVersionedMessage".to_string())?;
-    if version != LEADER_POLICY_PROTO_VERSION {
-        return Err(format!(
-            "unsupported BlacklistLeaderSelectionPolicyState version {version} (expected {LEADER_POLICY_PROTO_VERSION})"
-        ));
-    }
-    let proto = admin_v30::BlacklistLeaderSelectionPolicyState::decode(inner.as_slice())
-        .map_err(|e| format!("decode BlacklistLeaderSelectionPolicyState: {e}"))?;
-    let mut blacklist = BTreeMap::new();
-    for (node, entry) in proto.blacklist {
-        let Some(status) = entry.status else { continue };
-        let mapped = match status {
-            ProtoStatus::OnTrial(t) => Status::OnTrial(t.failed_attempts_before_trial),
-            ProtoStatus::Blacklisted(b) => Status::Blacklisted {
-                failed_attempts_before: b.failed_attempts_before,
-                epochs_left_until_new_trial: b.epochs_left_until_new_trial,
-            },
-        };
-        blacklist.insert(node, mapped);
-    }
-    let mut sorted_nodes = nodes;
-    sorted_nodes.sort();
-    sorted_nodes.dedup();
-    Ok(PolicyState {
-        epoch_number: proto.epoch_number,
-        start_block: proto.start_block_number,
-        blacklist,
-        nodes: sorted_nodes,
-        epoch_length,
-    })
+    canton_bft_orderer::snapshot::decode_policy_state_v30(bytes, nodes, epoch_length)
 }
 
 enum Cmd {
@@ -243,6 +183,7 @@ enum Cmd {
         transport_security: bool,
         reply: mpsc::SyncSender<Result<bool, String>>,
     },
+    ClearEndpoints(mpsc::SyncSender<Result<(), String>>),
     SetEndpointNodeId {
         address: String,
         port: i32,
@@ -251,6 +192,7 @@ enum Cmd {
         reply: mpsc::SyncSender<Result<(), String>>,
     },
     ListEndpoints(mpsc::SyncSender<Result<Vec<OrdP2pEndpoint>, String>>),
+    Snapshot(snapshot_queries::SnapshotCmd),
     Flush(mpsc::SyncSender<Result<(), String>>),
 }
 
@@ -279,7 +221,7 @@ impl OrdStore {
                         return;
                     }
                 };
-                if let Err(e) = ensure_schema(&mut client) {
+                if let Err(e) = pruning::ensure_schema(&mut client) {
                     let _ = init_tx.send(Err(e));
                     return;
                 }
@@ -405,6 +347,29 @@ impl OrdStore {
             .map_err(|_| format!("ord_* store worker terminated during {op}"))?
     }
 
+    /// Like [`Self::flush`], giving up after `timeout`: the worker keeps reconnecting to a database that is gone, and a caller that must not send
+    /// before its writes are confirmed needs an answer (U-74 S5).
+    pub fn flush_within(&self, timeout: std::time::Duration) -> Result<(), String> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .lock()
+            .map_err(|e| e.to_string())?
+            .as_ref()
+            .ok_or_else(|| "ord_* store worker is closed".to_string())?
+            .send(Cmd::Flush(reply))
+            .map_err(|_| "ord_* store worker disconnected".to_string())?;
+        match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "the queued writes were not confirmed within {} s",
+                timeout.as_secs()
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("ord_* store worker terminated during flush".to_string())
+            }
+        }
+    }
+
     pub fn flush(&self) -> Result<(), String> {
         self.sync_call("flush", Cmd::Flush)
     }
@@ -501,6 +466,10 @@ impl OrdStore {
         })
     }
 
+    pub fn clear_endpoints(&self) -> Result<(), String> {
+        self.sync_call("clear endpoints", Cmd::ClearEndpoints)
+    }
+
     pub fn set_endpoint_node_id(
         &self,
         address: String,
@@ -520,6 +489,14 @@ impl OrdStore {
     pub fn list_endpoints(&self) -> Result<Vec<OrdP2pEndpoint>, String> {
         self.sync_call("list endpoints", Cmd::ListEndpoints)
     }
+
+    #[cfg(test)]
+    pub(crate) fn closed_for_test() -> Self {
+        Self {
+            tx: Mutex::new(None),
+            worker: Mutex::new(None),
+        }
+    }
 }
 
 impl Drop for OrdStore {
@@ -533,89 +510,6 @@ impl Drop for OrdStore {
             }
         }
     }
-}
-
-fn ensure_schema(client: &mut Client) -> Result<(), String> {
-    client
-        .batch_execute(
-            r#"
-            CREATE TABLE IF NOT EXISTS ord_epochs (
-                epoch_number bigint NOT NULL PRIMARY KEY,
-                start_block_number bigint NOT NULL,
-                epoch_length bigint NOT NULL,
-                topology_ts bigint NOT NULL,
-                in_progress bool NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS ord_availability_batch (
-                id varchar COLLATE "C" NOT NULL,
-                batch bytea NOT NULL,
-                epoch_number bigint NOT NULL,
-                PRIMARY KEY (id)
-            );
-            CREATE TABLE IF NOT EXISTS ord_pbft_messages_in_progress (
-                block_number bigint NOT NULL,
-                epoch_number bigint NOT NULL,
-                view_number bigint NOT NULL,
-                message bytea NOT NULL,
-                discriminator smallint NOT NULL,
-                from_sequencer_id varchar COLLATE "C" NOT NULL,
-                PRIMARY KEY (block_number, view_number, from_sequencer_id, discriminator)
-            );
-            CREATE TABLE IF NOT EXISTS ord_pbft_messages_completed (
-                block_number bigint NOT NULL,
-                epoch_number bigint NOT NULL,
-                message bytea NOT NULL,
-                discriminator smallint NOT NULL,
-                from_sequencer_id varchar COLLATE "C" NOT NULL,
-                PRIMARY KEY (block_number, epoch_number, from_sequencer_id, discriminator)
-            );
-            CREATE TABLE IF NOT EXISTS ord_metadata_output_blocks (
-                epoch_number bigint NOT NULL,
-                block_number bigint NOT NULL PRIMARY KEY,
-                bft_ts bigint NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS ord_metadata_output_epochs (
-                epoch_number bigint NOT NULL PRIMARY KEY,
-                could_alter_ordering_topology bool NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS ord_leader_selection_state (
-                epoch_number bigint NOT NULL PRIMARY KEY,
-                state bytea NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS ord_output_lower_bound (
-                single_row_lock char(1) NOT NULL DEFAULT 'X' PRIMARY KEY CHECK (single_row_lock = 'X'),
-                epoch_number bigint NOT NULL,
-                block_number bigint NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS ord_pruning_schedules (
-                lock char(1) NOT NULL DEFAULT 'X' PRIMARY KEY CHECK (lock = 'X'),
-                cron varchar COLLATE "C" NOT NULL,
-                max_duration bigint NOT NULL,
-                retention bigint NOT NULL,
-                min_blocks_to_keep integer NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS ord_p2p_endpoints (
-                address varchar COLLATE "C" NOT NULL,
-                port integer NOT NULL,
-                transport_security bool NOT NULL,
-                custom_server_trust_certificates bytea NULL,
-                client_certificate_chain bytea NULL,
-                client_private_key_file varchar COLLATE "C" NULL,
-                PRIMARY KEY (address, port, transport_security)
-            );
-            ALTER TABLE ord_p2p_endpoints
-                ADD COLUMN IF NOT EXISTS node_id varchar COLLATE "C" DEFAULT NULL;
-            CREATE TABLE IF NOT EXISTS ord_partition_size_history (
-                epoch_number bigint NOT NULL PRIMARY KEY,
-                partition_number bigint NOT NULL,
-                partition_size integer NOT NULL
-            );
-            INSERT INTO ord_partition_size_history (epoch_number, partition_number, partition_size)
-            VALUES (0, 0, 10)
-            ON CONFLICT (epoch_number) DO NOTHING;
-            "#,
-        )
-        .map_err(|e| format!("failed to ensure ord_* tables: {e}"))
 }
 
 fn ensure_epoch_partitions(
@@ -874,7 +768,9 @@ fn handle_cmd(
         } => send_sync_reply(target, client, reply, |c| {
             read_recovery_state(c, nodes.clone(), default_epoch_length)
         }),
-        Cmd::PruningStatus(reply) => send_sync_reply(target, client, reply, read_pruning_status),
+        Cmd::PruningStatus(reply) => {
+            send_sync_reply(target, client, reply, pruning::read_pruning_status)
+        }
         Cmd::LoadCompletedEpoch { epoch, reply } => send_sync_reply(target, client, reply, |c| {
             completed_epochs::read_completed_epoch(c, epoch)
         }),
@@ -883,39 +779,46 @@ fn handle_cmd(
             min_blocks_to_keep,
             reply,
         } => send_sync_reply(target, client, reply, |c| {
-            perform_prune(c, retention_micros, min_blocks_to_keep)
+            pruning::perform_prune(c, retention_micros, min_blocks_to_keep)
         }),
-        Cmd::SetBftSchedule { schedule, reply } => {
-            send_sync_reply(target, client, reply, |c| db_set_bft_schedule(c, &schedule))
+        Cmd::SetBftSchedule { schedule, reply } => send_sync_reply(target, client, reply, |c| {
+            pruning::db_set_bft_schedule(c, &schedule)
+        }),
+        Cmd::GetBftSchedule(reply) => {
+            send_sync_reply(target, client, reply, pruning::db_get_bft_schedule)
         }
-        Cmd::GetBftSchedule(reply) => send_sync_reply(target, client, reply, db_get_bft_schedule),
-        Cmd::ClearSchedule(reply) => send_sync_reply(target, client, reply, db_clear_schedule),
+        Cmd::ClearSchedule(reply) => {
+            send_sync_reply(target, client, reply, pruning::db_clear_schedule)
+        }
         Cmd::SetCron { cron, reply } => {
-            send_sync_reply(target, client, reply, |c| db_update_cron(c, &cron))
+            send_sync_reply(target, client, reply, |c| pruning::db_update_cron(c, &cron))
         }
         Cmd::SetMaxDuration { secs, reply } => send_sync_reply(target, client, reply, |c| {
-            db_update_schedule_i64(c, "max_duration", secs)
+            pruning::db_update_schedule_i64(c, "max_duration", secs)
         }),
         Cmd::SetRetention { secs, reply } => send_sync_reply(target, client, reply, |c| {
-            db_update_schedule_i64(c, "retention", secs)
+            pruning::db_update_schedule_i64(c, "retention", secs)
         }),
         Cmd::SetMinBlocksToKeep {
             min_blocks_to_keep,
             reply,
         } => send_sync_reply(target, client, reply, |c| {
-            db_update_min_blocks(c, min_blocks_to_keep)
+            pruning::db_update_min_blocks(c, min_blocks_to_keep)
         }),
-        Cmd::AddEndpoint { endpoint, reply } => {
-            send_sync_reply(target, client, reply, |c| db_add_endpoint(c, &endpoint))
-        }
+        Cmd::AddEndpoint { endpoint, reply } => send_sync_reply(target, client, reply, |c| {
+            pruning::db_add_endpoint(c, &endpoint)
+        }),
         Cmd::RemoveEndpoint {
             address,
             port,
             transport_security,
             reply,
         } => send_sync_reply(target, client, reply, |c| {
-            db_remove_endpoint(c, &address, port, transport_security)
+            pruning::db_remove_endpoint(c, &address, port, transport_security)
         }),
+        Cmd::ClearEndpoints(reply) => {
+            send_sync_reply(target, client, reply, pruning::db_clear_endpoints)
+        }
         Cmd::SetEndpointNodeId {
             address,
             port,
@@ -923,9 +826,24 @@ fn handle_cmd(
             node_id,
             reply,
         } => send_sync_reply(target, client, reply, |c| {
-            db_set_endpoint_node_id(c, &address, port, transport_security, node_id.as_deref())
+            pruning::db_set_endpoint_node_id(
+                c,
+                &address,
+                port,
+                transport_security,
+                node_id.as_deref(),
+            )
         }),
-        Cmd::ListEndpoints(reply) => send_sync_reply(target, client, reply, db_list_endpoints),
+        Cmd::ListEndpoints(reply) => {
+            send_sync_reply(target, client, reply, pruning::db_list_endpoints)
+        }
+        Cmd::Snapshot(snap_cmd) => snapshot_queries::handle_snapshot_cmd(
+            target,
+            client,
+            has_partition_fn,
+            ensured_epochs,
+            snap_cmd,
+        ),
         Cmd::Flush(reply) => {
             let res = match sticky_err.take() {
                 Some(err) => Err(err),
@@ -1063,342 +981,43 @@ fn read_recovery_state(
         state.last_epoch_could_alter_topology = Some((r.get(0), r.get(1)));
     }
 
+    state.latest_completed_epoch = snapshot_queries::db_latest_completed_epoch(client)?;
+    state.lower_bound = snapshot_queries::db_lower_bound(client)?;
     Ok(state)
-}
-
-fn read_pruning_status(client: &mut Client) -> Result<OrdPruningStatus, String> {
-    let mut status = OrdPruningStatus::default();
-    if let Some(r) = client
-        .query_opt(
-            "SELECT epoch_number, block_number, bft_ts FROM ord_metadata_output_blocks \
-             ORDER BY block_number DESC LIMIT 1",
-            &[],
-        )
-        .map_err(|e| e.to_string())?
-    {
-        status.latest_block_epoch = r.get(0);
-        status.latest_block = r.get(1);
-        status.latest_block_ts_micros = Some(r.get(2));
-    }
-    if let Some(r) = client
-        .query_opt(
-            "SELECT epoch_number, block_number FROM ord_output_lower_bound LIMIT 1",
-            &[],
-        )
-        .map_err(|e| e.to_string())?
-    {
-        status.lower_bound_epoch = r.get(0);
-        status.lower_bound_block = r.get(1);
-    }
-    Ok(status)
-}
-
-fn perform_prune(
-    client: &mut Client,
-    retention_micros: i64,
-    min_blocks_to_keep: i32,
-) -> Result<String, String> {
-    let Some(latest) = client
-        .query_opt(
-            "SELECT epoch_number, block_number, bft_ts FROM ord_metadata_output_blocks \
-             ORDER BY block_number DESC LIMIT 1",
-            &[],
-        )
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok("No latest block information available to start pruning".into());
-    };
-    let latest_epoch: i64 = latest.get(0);
-    let latest_block: i64 = latest.get(1);
-    let latest_ts: i64 = latest.get(2);
-    let cutoff_ts = latest_ts.saturating_sub(retention_micros);
-    let min_keep_block = latest_block - i64::from(min_blocks_to_keep.max(0));
-
-    let block1 = client
-        .query_opt(
-            "SELECT epoch_number, block_number FROM ord_metadata_output_blocks \
-             WHERE bft_ts <= $1 ORDER BY block_number DESC LIMIT 1",
-            &[&cutoff_ts],
-        )
-        .map_err(|e| e.to_string())?
-        .map(|r| (r.get::<_, i64>(0), r.get::<_, i64>(1)));
-
-    let block2 = if min_keep_block >= 0 {
-        client
-            .query_opt(
-                "SELECT epoch_number, block_number FROM ord_metadata_output_blocks \
-                 WHERE block_number = $1",
-                &[&min_keep_block],
-            )
-            .map_err(|e| e.to_string())?
-            .map(|r| (r.get::<_, i64>(0), r.get::<_, i64>(1)))
-    } else {
-        None
-    };
-
-    let prune_epoch = match (block1, block2) {
-        (Some((ep1, _)), Some((ep2, _))) => ep1.min(ep2).min(latest_epoch),
-        (Some(_), None) => {
-            return Ok(format!(
-                "Pruning can't be performed because there are not enough blocks to keep the minimum amount of blocks {min_blocks_to_keep}"
-            ));
-        }
-        (None, Some(_)) => {
-            return Ok(
-                "Pruning can't be performed because there are no blocks to be pruned outside the retention period"
-                    .into(),
-            );
-        }
-        (None, None) => {
-            return Ok(format!(
-                "No pruning point found from latest block {latest_block}"
-            ));
-        }
-    };
-
-    let existing_lower = client
-        .query_opt(
-            "SELECT epoch_number FROM ord_output_lower_bound LIMIT 1",
-            &[],
-        )
-        .map_err(|e| e.to_string())?
-        .map(|r| r.get::<_, i64>(0));
-
-    if let Some(prev) = existing_lower {
-        if prune_epoch < prev {
-            return Err(format!(
-                "Failed to save new pruning lower bound: requested epoch {prune_epoch} < existing {prev}"
-            ));
-        }
-    }
-
-    let lower_block: i64 = client
-        .query_one(
-            "SELECT COALESCE(MIN(block_number), 0) FROM ord_metadata_output_blocks WHERE epoch_number >= $1",
-            &[&prune_epoch],
-        )
-        .map_err(|e| e.to_string())?
-        .get(0);
-
-    let batch_cutoff = prune_epoch - 1;
-    let mut tx = client.transaction().map_err(|e| e.to_string())?;
-    tx.execute(
-        "INSERT INTO ord_output_lower_bound (single_row_lock, epoch_number, block_number) \
-         VALUES ('X', $1, $2) \
-         ON CONFLICT (single_row_lock) DO UPDATE \
-         SET epoch_number = EXCLUDED.epoch_number, block_number = EXCLUDED.block_number",
-        &[&prune_epoch, &lower_block],
-    )
-    .map_err(|e| e.to_string())?;
-
-    let pruned_blocks = tx
-        .execute(
-            "DELETE FROM ord_metadata_output_blocks WHERE epoch_number < $1",
-            &[&prune_epoch],
-        )
-        .map_err(|e| e.to_string())?;
-    let pruned_out_epochs = tx
-        .execute(
-            "DELETE FROM ord_metadata_output_epochs WHERE epoch_number < $1",
-            &[&prune_epoch],
-        )
-        .map_err(|e| e.to_string())?;
-    let pruned_epochs = tx
-        .execute(
-            "DELETE FROM ord_epochs WHERE epoch_number < $1",
-            &[&prune_epoch],
-        )
-        .map_err(|e| e.to_string())?;
-    let pruned_pbft = tx
-        .execute(
-            "DELETE FROM ord_pbft_messages_completed WHERE epoch_number < $1",
-            &[&prune_epoch],
-        )
-        .map_err(|e| e.to_string())?;
-    tx.execute(
-        "DELETE FROM ord_pbft_messages_in_progress WHERE epoch_number < $1",
-        &[&prune_epoch],
-    )
-    .map_err(|e| e.to_string())?;
-    let pruned_batches = tx
-        .execute(
-            "DELETE FROM ord_availability_batch WHERE epoch_number < $1",
-            &[&batch_cutoff],
-        )
-        .map_err(|e| e.to_string())?;
-    tx.execute(
-        "DELETE FROM ord_leader_selection_state WHERE epoch_number < $1",
-        &[&batch_cutoff],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
-
-    Ok(format!(
-        "Pruning at epoch {prune_epoch} complete. EpochStore: pruned {pruned_epochs} epochs, {pruned_pbft} pbft messages. OutputStore: pruned {pruned_out_epochs} epochs and {pruned_blocks} blocks. AvailabilityStore: pruned {pruned_batches} batches."
-    ))
-}
-
-fn db_set_bft_schedule(client: &mut Client, s: &OrdPruningSchedule) -> Result<(), String> {
-    client
-        .execute(
-            "INSERT INTO ord_pruning_schedules (lock, cron, max_duration, retention, min_blocks_to_keep) \
-             VALUES ('X', $1, $2, $3, $4) \
-             ON CONFLICT (lock) DO UPDATE SET \
-             cron = EXCLUDED.cron, \
-             max_duration = EXCLUDED.max_duration, \
-             retention = EXCLUDED.retention, \
-             min_blocks_to_keep = EXCLUDED.min_blocks_to_keep",
-            &[
-                &s.cron,
-                &s.max_duration_secs,
-                &s.retention_secs,
-                &s.min_blocks_to_keep,
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn db_get_bft_schedule(client: &mut Client) -> Result<Option<OrdPruningSchedule>, String> {
-    let row = client
-        .query_opt(
-            "SELECT cron, max_duration, retention, min_blocks_to_keep FROM ord_pruning_schedules WHERE lock = 'X'",
-            &[],
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(row.map(|r| OrdPruningSchedule {
-        cron: r.get(0),
-        max_duration_secs: r.get(1),
-        retention_secs: r.get(2),
-        min_blocks_to_keep: r.get(3),
-    }))
-}
-
-fn db_clear_schedule(client: &mut Client) -> Result<(), String> {
-    client
-        .execute("DELETE FROM ord_pruning_schedules WHERE lock = 'X'", &[])
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn db_update_cron(client: &mut Client, cron: &str) -> Result<(), String> {
-    let updated = client
-        .execute(
-            "UPDATE ord_pruning_schedules SET cron = $1 WHERE lock = 'X'",
-            &[&cron],
-        )
-        .map_err(|e| e.to_string())?;
-    if updated == 0 {
-        return Err("No pruning schedule configured".into());
-    }
-    Ok(())
-}
-
-fn db_update_schedule_i64(client: &mut Client, col: &str, secs: i64) -> Result<(), String> {
-    let sql = match col {
-        "max_duration" => "UPDATE ord_pruning_schedules SET max_duration = $1 WHERE lock = 'X'",
-        "retention" => "UPDATE ord_pruning_schedules SET retention = $1 WHERE lock = 'X'",
-        _ => return Err(format!("unknown schedule column: {col}")),
-    };
-    let updated = client.execute(sql, &[&secs]).map_err(|e| e.to_string())?;
-    if updated == 0 {
-        return Err("No pruning schedule configured".into());
-    }
-    Ok(())
-}
-
-fn db_update_min_blocks(client: &mut Client, min_blocks_to_keep: i32) -> Result<(), String> {
-    let updated = client
-        .execute(
-            "UPDATE ord_pruning_schedules SET min_blocks_to_keep = $1 WHERE lock = 'X'",
-            &[&min_blocks_to_keep],
-        )
-        .map_err(|e| e.to_string())?;
-    if updated == 0 {
-        return Err("No pruning schedule configured".into());
-    }
-    Ok(())
-}
-
-fn db_add_endpoint(client: &mut Client, ep: &OrdP2pEndpoint) -> Result<bool, String> {
-    let rows = client
-        .execute(
-            "INSERT INTO ord_p2p_endpoints \
-             (address, port, transport_security, custom_server_trust_certificates, client_certificate_chain, client_private_key_file, node_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
-             ON CONFLICT (address, port, transport_security) DO NOTHING",
-            &[
-                &ep.address,
-                &ep.port,
-                &ep.transport_security,
-                &ep.custom_server_trust_certificates,
-                &ep.client_certificate_chain,
-                &ep.client_private_key_file,
-                &ep.node_id,
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(rows > 0)
-}
-
-fn db_remove_endpoint(
-    client: &mut Client,
-    address: &str,
-    port: i32,
-    transport_security: bool,
-) -> Result<bool, String> {
-    let rows = client
-        .execute(
-            "DELETE FROM ord_p2p_endpoints WHERE address = $1 AND port = $2 AND transport_security = $3",
-            &[&address, &port, &transport_security],
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(rows > 0)
-}
-
-fn db_set_endpoint_node_id(
-    client: &mut Client,
-    address: &str,
-    port: i32,
-    transport_security: bool,
-    node_id: Option<&str>,
-) -> Result<(), String> {
-    client
-        .execute(
-            "UPDATE ord_p2p_endpoints SET node_id = $4 \
-             WHERE address = $1 AND port = $2 AND transport_security = $3",
-            &[&address, &port, &transport_security, &node_id],
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn db_list_endpoints(client: &mut Client) -> Result<Vec<OrdP2pEndpoint>, String> {
-    let mut out = Vec::new();
-    for r in client
-        .query(
-            "SELECT address, port, transport_security, custom_server_trust_certificates, client_certificate_chain, client_private_key_file, node_id \
-             FROM ord_p2p_endpoints ORDER BY address ASC, port ASC, transport_security ASC",
-            &[],
-        )
-        .map_err(|e| e.to_string())?
-    {
-        out.push(OrdP2pEndpoint {
-            address: r.get(0),
-            port: r.get(1),
-            transport_security: r.get(2),
-            custom_server_trust_certificates: r.get(3),
-            client_certificate_chain: r.get(4),
-            client_private_key_file: r.get(5),
-            node_id: r.get(6),
-        });
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use canton_bft_orderer::blacklist::Status;
+
+    /// U-74 S3: pruning at epoch 1000 deletes the batches of epochs below 501 (`PruningModule.scala:186`), so every batch a proposal of epoch 1000
+    /// may still name (epoch > 500) stays, and the newest one deleted is expired. Before the fix the bound was 999.
+    #[test]
+    fn pruning_keeps_every_batch_a_block_can_still_name() {
+        let prune_epoch = 1_000;
+        let bound = pruning::availability_prune_bound(prune_epoch);
+        assert_eq!(bound, 501);
+        assert!(
+            canton_bft_orderer::verify::batch_still_valid(bound, prune_epoch),
+            "the oldest kept batch is still valid"
+        );
+        assert!(
+            !canton_bft_orderer::verify::batch_still_valid(bound - 1, prune_epoch),
+            "the newest deleted one is expired"
+        );
+    }
+
+    #[test]
+    fn ddl_contains_composite_batch_pk_migration_indexes_and_autovacuum() {
+        let sql = pruning::ENSURE_SCHEMA_SQL;
+        assert!(sql.contains("PRIMARY KEY (epoch_number, id)"));
+        assert!(sql.contains("PRIMARY KEY (id)"));
+        assert!(sql.contains("idx_ord_availability_batch_prune"));
+        assert!(sql.contains("idx_ord_metadata_output_blocks_bft_ts"));
+        assert!(sql.contains("idx_ord_metadata_output_blocks_block_number"));
+        assert!(sql.contains("autovacuum_enabled = true"));
+    }
 
     #[test]
     fn leader_policy_state_matches_official_canton_v30_wire_bytes() {

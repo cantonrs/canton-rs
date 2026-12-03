@@ -22,7 +22,7 @@ const MAX_XRAY_RECORDS: usize = 256;
 pub const LATENCY_BUCKETS: [f64; 10] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0];
 
 /// The header the gRPC server puts on the JSON requests it makes of a call: such a request is counted as the gRPC call, not as HTTP.
-pub const VIA_GRPC_HEADER: &str = "x-canton-rs-via-grpc";
+pub const VIA_GRPC_HEADER: &str = "x-oltenrs-via-grpc";
 
 /// Zero-Payload X-Ray metadata record emitted per transaction commit attempt.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -438,61 +438,61 @@ impl ObservabilityState {
         let loaded_dars = service.package_ids().len() as u64;
 
         let mut out = String::with_capacity(2048);
-        out.push_str("# HELP canton_rs_node_up Participant /readyz status (1 = ready, 0 = not ready)\n# TYPE canton_rs_node_up gauge\n");
+        out.push_str("# HELP oltenrs_node_up Participant /readyz status (1 = ready, 0 = not ready)\n# TYPE oltenrs_node_up gauge\n");
         out.push_str(&format!(
-            "canton_rs_node_up{{synchronizer=\"{sync}\",role=\"participant\",node=\"{node}\"}} {up}\n"
+            "oltenrs_node_up{{synchronizer=\"{sync}\",role=\"participant\",node=\"{node}\"}} {up}\n"
         ));
-        out.push_str("# HELP canton_rs_ledger_end_offset Current participant ledger end offset\n# TYPE canton_rs_ledger_end_offset gauge\n");
+        out.push_str("# HELP oltenrs_ledger_end_offset Current participant ledger end offset\n# TYPE oltenrs_ledger_end_offset gauge\n");
         out.push_str(&format!(
-            "canton_rs_ledger_end_offset{{synchronizer=\"{sync}\",node=\"{node}\"}} {ledger_end}\n"
+            "oltenrs_ledger_end_offset{{synchronizer=\"{sync}\",node=\"{node}\"}} {ledger_end}\n"
         ));
-        out.push_str("# HELP canton_rs_acs_active_contracts Participant active contract count\n# TYPE canton_rs_acs_active_contracts gauge\n");
+        out.push_str("# HELP oltenrs_acs_active_contracts Participant active contract count\n# TYPE oltenrs_acs_active_contracts gauge\n");
         out.push_str(&format!(
-            "canton_rs_acs_active_contracts{{synchronizer=\"{sync}\",node=\"{node}\"}} {active_contracts}\n"
+            "oltenrs_acs_active_contracts{{synchronizer=\"{sync}\",node=\"{node}\"}} {active_contracts}\n"
         ));
-        out.push_str("# HELP canton_rs_hosted_parties Hosted party count\n# TYPE canton_rs_hosted_parties gauge\n");
+        out.push_str("# HELP oltenrs_hosted_parties Hosted party count\n# TYPE oltenrs_hosted_parties gauge\n");
         out.push_str(&format!(
-            "canton_rs_hosted_parties{{synchronizer=\"{sync}\",node=\"{node}\"}} {hosted_parties}\n"
+            "oltenrs_hosted_parties{{synchronizer=\"{sync}\",node=\"{node}\"}} {hosted_parties}\n"
         ));
-        out.push_str("# HELP canton_rs_loaded_dars Loaded DAR package count\n# TYPE canton_rs_loaded_dars gauge\n");
+        out.push_str("# HELP oltenrs_loaded_dars Loaded DAR package count\n# TYPE oltenrs_loaded_dars gauge\n");
         out.push_str(&format!(
-            "canton_rs_loaded_dars{{synchronizer=\"{sync}\",node=\"{node}\"}} {loaded_dars}\n"
+            "oltenrs_loaded_dars{{synchronizer=\"{sync}\",node=\"{node}\"}} {loaded_dars}\n"
         ));
         let active_ws = self.active_ws_subscriptions();
-        out.push_str("# HELP canton_rs_active_subscriptions Active streaming subscriptions on this node\n# TYPE canton_rs_active_subscriptions gauge\n");
+        out.push_str("# HELP oltenrs_active_subscriptions Active streaming subscriptions on this node\n# TYPE oltenrs_active_subscriptions gauge\n");
         out.push_str(&format!(
-            "canton_rs_active_subscriptions{{synchronizer=\"{sync}\",node=\"{node}\",transport=\"ws\"}} {active_ws}\n"
+            "oltenrs_active_subscriptions{{synchronizer=\"{sync}\",node=\"{node}\",transport=\"ws\"}} {active_ws}\n"
         ));
 
         if let Ok(guard) = self.metrics.read() {
-            out.push_str("# HELP canton_rs_api_requests_total Ledger API requests handled\n# TYPE canton_rs_api_requests_total counter\n");
+            out.push_str("# HELP oltenrs_api_requests_total Ledger API requests handled\n# TYPE oltenrs_api_requests_total counter\n");
             for ((proto, meth, status), count) in &guard.requests_total {
                 out.push_str(&format!(
-                    "canton_rs_api_requests_total{{node=\"{node}\",protocol=\"{}\",method=\"{}\",status=\"{status}\"}} {count}\n",
+                    "oltenrs_api_requests_total{{node=\"{node}\",protocol=\"{}\",method=\"{}\",status=\"{status}\"}} {count}\n",
                     escape_label(proto),
                     escape_label(meth),
                 ));
             }
-            out.push_str("# HELP canton_rs_api_request_duration_seconds Ledger API latency distribution\n# TYPE canton_rs_api_request_duration_seconds histogram\n");
+            out.push_str("# HELP oltenrs_api_request_duration_seconds Ledger API latency distribution\n# TYPE oltenrs_api_request_duration_seconds histogram\n");
             for ((proto, meth), hist) in &guard.durations {
                 let p_lbl = escape_label(proto);
                 let m_lbl = escape_label(meth);
                 for (idx, le) in LATENCY_BUCKETS.iter().enumerate() {
                     out.push_str(&format!(
-                        "canton_rs_api_request_duration_seconds_bucket{{node=\"{node}\",protocol=\"{p_lbl}\",method=\"{m_lbl}\",le=\"{le}\"}} {}\n",
+                        "oltenrs_api_request_duration_seconds_bucket{{node=\"{node}\",protocol=\"{p_lbl}\",method=\"{m_lbl}\",le=\"{le}\"}} {}\n",
                         hist.bucket_counts[idx]
                     ));
                 }
                 out.push_str(&format!(
-                    "canton_rs_api_request_duration_seconds_bucket{{node=\"{node}\",protocol=\"{p_lbl}\",method=\"{m_lbl}\",le=\"+Inf\"}} {}\n",
+                    "oltenrs_api_request_duration_seconds_bucket{{node=\"{node}\",protocol=\"{p_lbl}\",method=\"{m_lbl}\",le=\"+Inf\"}} {}\n",
                     hist.total_count
                 ));
                 out.push_str(&format!(
-                    "canton_rs_api_request_duration_seconds_sum{{node=\"{node}\",protocol=\"{p_lbl}\",method=\"{m_lbl}\"}} {:.6}\n",
+                    "oltenrs_api_request_duration_seconds_sum{{node=\"{node}\",protocol=\"{p_lbl}\",method=\"{m_lbl}\"}} {:.6}\n",
                     hist.total_sum_secs
                 ));
                 out.push_str(&format!(
-                    "canton_rs_api_request_duration_seconds_count{{node=\"{node}\",protocol=\"{p_lbl}\",method=\"{m_lbl}\"}} {}\n",
+                    "oltenrs_api_request_duration_seconds_count{{node=\"{node}\",protocol=\"{p_lbl}\",method=\"{m_lbl}\"}} {}\n",
                     hist.total_count
                 ));
             }
@@ -637,9 +637,9 @@ mod tests {
             is_participant_estimate: true,
         });
         let prom = svc.observability.render_prometheus(&svc);
-        assert!(prom.contains("canton_rs_node_up"));
+        assert!(prom.contains("oltenrs_node_up"));
         assert!(prom.contains("method=\"GET /v2/users/:id\""));
-        assert!(prom.contains("canton_rs_api_request_duration_seconds_bucket"));
+        assert!(prom.contains("oltenrs_api_request_duration_seconds_bucket"));
 
         let xray = svc.observability.snapshot_xray(Some("1220dead"), 0);
         assert_eq!(xray.len(), 1);
@@ -666,7 +666,7 @@ mod tests {
         let request_series: Vec<&str> = prom
             .lines()
             .filter(|l| {
-                l.starts_with("canton_rs_api_requests_total{")
+                l.starts_with("oltenrs_api_requests_total{")
                     || l.starts_with("daml_http_requests_total{")
             })
             .collect();

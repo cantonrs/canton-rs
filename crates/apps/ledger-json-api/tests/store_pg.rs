@@ -2,7 +2,7 @@
 //! write boundary, DUPLICATE_COMMAND for a request whose answer was lost) on a real database, plus what only a database adds:
 //! one writer per ledger, a gap or a damaged row refuses to start.
 //!
-//! Needs a PostgreSQL server: `CANTON_RS_PG_URL=postgres://user:pass@host:port/db` (a missing variable panics, it never skips).
+//! Needs a PostgreSQL server: `OLTENRS_PG_URL=postgres://user:pass@host:port/db` (a missing variable panics, it never skips).
 //! The file is compiled only with the `pg-tests` feature so a plain `cargo test` stays Docker-free (no `#[ignore]`: AT-V01);
 //! `scripts/verify-pg-store.sh` starts a dedicated container and runs it with `--features pg-tests`.
 #![cfg(feature = "pg-tests")]
@@ -18,7 +18,7 @@ use ledger_json_api::store_pg::{PgCrash, PgLog};
 use ledger_json_api::ExecutionService;
 
 fn url() -> String {
-    std::env::var("CANTON_RS_PG_URL").expect("CANTON_RS_PG_URL must point at a PostgreSQL server")
+    std::env::var("OLTENRS_PG_URL").expect("OLTENRS_PG_URL must point at a PostgreSQL server")
 }
 
 /// A ledger id nobody else uses (each test owns its rows; the database is shared).
@@ -124,7 +124,7 @@ fn the_table_holds_one_row_per_state_changing_request() {
     }
     let rows = sql()
         .query(
-            "SELECT seq, method, path, status FROM canton_rs_ledger_log WHERE ledger_id = $1 ORDER BY seq",
+            "SELECT seq, method, path, status FROM oltenrs_ledger_log WHERE ledger_id = $1 ORDER BY seq",
             &[&ledger],
         )
         .unwrap();
@@ -221,7 +221,7 @@ fn a_gap_or_a_damaged_row_refuses_to_start() {
     let mut db = sql();
     // damaged: the record bytes are not a logged request
     db.execute(
-        "UPDATE canton_rs_ledger_log SET record = '\\x0102'::bytea WHERE ledger_id = $1 AND seq = 3",
+        "UPDATE oltenrs_ledger_log SET record = '\\x0102'::bytea WHERE ledger_id = $1 AND seq = 3",
         &[&ledger],
     )
     .unwrap();
@@ -232,7 +232,7 @@ fn a_gap_or_a_damaged_row_refuses_to_start() {
     );
     // a missing row in the middle: the log has a gap
     db.execute(
-        "DELETE FROM canton_rs_ledger_log WHERE ledger_id = $1 AND seq = 3",
+        "DELETE FROM oltenrs_ledger_log WHERE ledger_id = $1 AND seq = 3",
         &[&ledger],
     )
     .unwrap();
@@ -250,8 +250,8 @@ fn a_database_of_another_layout_version_is_refused() {
     // use a throwaway schema so the shared tables are untouched
     let schema = fresh_ledger("layout").replace('-', "_");
     db.batch_execute(&format!(
-        "CREATE SCHEMA {schema}; CREATE TABLE {schema}.canton_rs_schema (version integer NOT NULL);
-         INSERT INTO {schema}.canton_rs_schema VALUES (99);"
+        "CREATE SCHEMA {schema}; CREATE TABLE {schema}.oltenrs_schema (version integer NOT NULL);
+         INSERT INTO {schema}.oltenrs_schema VALUES (99);"
     ))
     .unwrap();
     let url = format!("{}?options=-c%20search_path%3D{schema}", self::url());

@@ -1,9 +1,9 @@
 //! G5 (S-NET-001): the first session with a real Canton 3.7.2 sequencer. `canton_participant::sequencer_connect` calls the
 //! sequencer's public `SequencerConnectService` over gRPC and the answers must be the ones the node's own console reports.
 //!
-//! Needs a running sequencer (`CANTON_RS_SEQUENCER_URL=http://host:port`) and the console's facts in
-//! `CANTON_RS_EXPECT_SYNCHRONIZER` (the physical synchronizer id), `CANTON_RS_EXPECT_SEQUENCER_UID` and
-//! `CANTON_RS_EXPECT_PROTOCOL_VERSION`, `CANTON_RS_MEMBER_P1` (a registered member) and `CANTON_RS_EXPECT_AUTH_KEY` (the fingerprint of
+//! Needs a running sequencer (`OLTENRS_SEQUENCER_URL=http://host:port`) and the console's facts in
+//! `OLTENRS_EXPECT_SYNCHRONIZER` (the physical synchronizer id), `OLTENRS_EXPECT_SEQUENCER_UID` and
+//! `OLTENRS_EXPECT_PROTOCOL_VERSION`, `OLTENRS_MEMBER_P1` (a registered member) and `OLTENRS_EXPECT_AUTH_KEY` (the fingerprint of
 //! the registered member's `sequencer-auth` key); a missing variable panics. Compiled only with the `sequencer-tests` feature:
 //! `scripts/verify-sequencer-connect.sh`.
 #![cfg(feature = "sequencer-tests")]
@@ -52,7 +52,7 @@ fn refused(e: ConnectError) -> String {
 
 #[test]
 fn the_handshake_settles_the_protocol_version_the_synchronizer_runs() {
-    let want: i32 = var("CANTON_RS_EXPECT_PROTOCOL_VERSION").parse().unwrap();
+    let want: i32 = var("OLTENRS_EXPECT_PROTOCOL_VERSION").parse().unwrap();
     let mut c = client();
     // a client that speaks several versions gets the one the synchronizer runs; versions it does not know are ignored
     for offered in [vec![want], vec![34, 35, 36, want], vec![want, 99]] {
@@ -64,7 +64,7 @@ fn the_handshake_settles_the_protocol_version_the_synchronizer_runs() {
 
 #[test]
 fn a_client_that_cannot_speak_the_synchronizers_version_is_refused_with_the_reason() {
-    let want: i32 = var("CANTON_RS_EXPECT_PROTOCOL_VERSION").parse().unwrap();
+    let want: i32 = var("OLTENRS_EXPECT_PROTOCOL_VERSION").parse().unwrap();
     let mut c = client();
     // none of the offered versions is the server's (also an empty list)
     for offered in [vec![30, 31], vec![]] {
@@ -96,9 +96,9 @@ fn the_synchronizer_id_and_the_sequencer_uid_are_the_consoles() {
     let id = client().synchronizer_id().expect("synchronizer id");
     assert_eq!(
         id.physical_synchronizer_id,
-        var("CANTON_RS_EXPECT_SYNCHRONIZER")
+        var("OLTENRS_EXPECT_SYNCHRONIZER")
     );
-    assert_eq!(id.sequencer_uid, var("CANTON_RS_EXPECT_SEQUENCER_UID"));
+    assert_eq!(id.sequencer_uid, var("OLTENRS_EXPECT_SEQUENCER_UID"));
 }
 
 /// A participant that connects to a synchronizer calls this first (G6: a server has to answer it): the name the sequencer's public API gives itself.
@@ -110,7 +110,7 @@ fn the_sequencer_names_its_api() {
 
 #[test]
 fn the_static_parameters_carry_the_protocol_version_and_the_required_crypto() {
-    let want: i32 = var("CANTON_RS_EXPECT_PROTOCOL_VERSION").parse().unwrap();
+    let want: i32 = var("OLTENRS_EXPECT_PROTOCOL_VERSION").parse().unwrap();
     let (message, text) = client().synchronizer_parameters().expect("parameters");
     // protocol version 37 is the v32 form of the parameters message
     assert_eq!(message, "v32");
@@ -150,14 +150,14 @@ fn a_registered_member_gets_a_challenge_naming_the_key_it_must_sign_with() {
     // key(s) it accepts the signature from: the `sequencer-auth` key registered for `p1` in the topology (measured: the first
     // guess, the sequencer's own authentication key, was wrong). Signing the nonce and `Authenticate` are not done here.
     let c = client()
-        .challenge(&var("CANTON_RS_MEMBER_P1"), &[37])
+        .challenge(&var("OLTENRS_MEMBER_P1"), &[37])
         .expect("challenge for a registered member");
     assert_eq!(c.nonce.len(), 20, "a nonce of 20 bytes (measured)");
-    assert_eq!(c.fingerprints, vec![var("CANTON_RS_EXPECT_AUTH_KEY")]);
+    assert_eq!(c.fingerprints, vec![var("OLTENRS_EXPECT_AUTH_KEY")]);
     // measured: asking again before answering gives the SAME nonce (the sequencer keeps one pending challenge per member; the
     // first guess "every challenge is fresh" was wrong)
     let again = client()
-        .challenge(&var("CANTON_RS_MEMBER_P1"), &[37])
+        .challenge(&var("OLTENRS_MEMBER_P1"), &[37])
         .unwrap();
     assert_eq!(c.nonce, again.nonce);
 }
@@ -177,7 +177,7 @@ fn a_member_the_synchronizer_does_not_know_and_a_malformed_member_are_refused() 
     // the protocol version negotiation applies here too
     let why = refused(
         client()
-            .challenge(&var("CANTON_RS_MEMBER_P1"), &[30])
+            .challenge(&var("OLTENRS_MEMBER_P1"), &[30])
             .expect_err("must be refused"),
     );
     assert!(
@@ -187,7 +187,7 @@ fn a_member_the_synchronizer_does_not_know_and_a_malformed_member_are_refused() 
 }
 
 fn auth_key() -> canton_participant::sequencer_connect::AuthKey {
-    let bytes = hex::decode(var("CANTON_RS_P1_AUTH_PRIVATE_KEY")).expect("hex");
+    let bytes = hex::decode(var("OLTENRS_P1_AUTH_PRIVATE_KEY")).expect("hex");
     canton_participant::sequencer_connect::AuthKey::from_private_key_proto(&bytes)
         .expect("the exported key")
 }
@@ -198,26 +198,26 @@ fn the_challenge_hash_and_the_signature_are_byte_for_byte_the_nodes() {
     use prost::Message;
     // the console signed this nonce (0, 1, ..., 19) for p1's `sequencer-auth` key and the synchronizer: Ed25519 is deterministic
     let nonce: Vec<u8> = (0..20).collect();
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     assert_eq!(
         hex::encode(AuthKey::challenge_hash(&nonce, &synchronizer).unwrap()),
-        var("CANTON_RS_EXPECT_AUTH_HASH"),
+        var("OLTENRS_EXPECT_AUTH_HASH"),
         "the hash that is signed"
     );
     let key = auth_key();
-    assert_eq!(key.fingerprint, var("CANTON_RS_EXPECT_AUTH_KEY"));
+    assert_eq!(key.fingerprint, var("OLTENRS_EXPECT_AUTH_KEY"));
     let signature = key.sign_challenge(&nonce, &synchronizer).unwrap();
     assert_eq!(
         hex::encode(signature.encode_to_vec()),
-        var("CANTON_RS_EXPECT_AUTH_SIGNATURE")
+        var("OLTENRS_EXPECT_AUTH_SIGNATURE")
     );
 }
 
 #[test]
 fn a_member_that_signs_the_challenge_gets_a_token() {
     let _guard = p1_guard();
-    let member = var("CANTON_RS_MEMBER_P1");
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let member = var("OLTENRS_MEMBER_P1");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let key = auth_key();
     let mut c = client();
     let challenge = c.challenge(&member, &[37]).expect("challenge");
@@ -281,8 +281,8 @@ fn a_member_that_signs_the_challenge_gets_a_token() {
 #[test]
 fn a_signature_that_does_not_belong_to_the_challenge_is_refused() {
     let _guard = p1_guard();
-    let member = var("CANTON_RS_MEMBER_P1");
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let member = var("OLTENRS_MEMBER_P1");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let key = auth_key();
     let mut c = client();
     let challenge = c.challenge(&member, &[37]).expect("challenge");
@@ -327,7 +327,7 @@ mod identity {
 
     /// The node's own export of `p1`'s identity: the stored form of each signed transaction.
     pub fn exported() -> Vec<Vec<u8>> {
-        let file = std::fs::read(var("CANTON_RS_P1_IDENTITY_FILE")).expect("the identity export");
+        let file = std::fs::read(var("OLTENRS_P1_IDENTITY_FILE")).expect("the identity export");
         let (data, _) = tw::unversioned(&file).expect("a versioned export");
         TopologyTransactions::decode(data.as_slice())
             .expect("TopologyTransactions")
@@ -372,7 +372,7 @@ mod identity {
 
 #[test]
 fn a_fingerprint_is_the_multihash_of_the_keys_der_and_the_namespace_is_the_root_fingerprint() {
-    let ns = identity::key("CANTON_RS_P1_KEY_NAMESPACE");
+    let ns = identity::key("OLTENRS_P1_KEY_NAMESPACE");
     // p1's namespace is the fingerprint of its root key: the first exported transaction names it
     let exported = identity::exported();
     let (_, tx) = identity::signed_of(&exported[0]);
@@ -394,7 +394,7 @@ fn tw_fp(der: &[u8]) -> String {
 #[test]
 fn the_root_namespace_delegation_is_rebuilt_byte_for_byte() {
     use canton_participant::topology_wire as tw;
-    let ns = identity::key("CANTON_RS_P1_KEY_NAMESPACE");
+    let ns = identity::key("OLTENRS_P1_KEY_NAMESPACE");
     let exported = identity::exported();
     let (signed, _) = identity::signed_of(&exported[0]);
     // rebuild: the transaction bytes, the signature, the signed message and its stored form
@@ -414,9 +414,9 @@ fn the_root_namespace_delegation_is_rebuilt_byte_for_byte() {
 #[test]
 fn the_owner_to_key_mapping_is_rebuilt_byte_for_byte_with_its_three_signatures() {
     use canton_participant::topology_wire as tw;
-    let ns = identity::key("CANTON_RS_P1_KEY_NAMESPACE");
-    let signing = identity::key("CANTON_RS_P1_KEY_SIGNING");
-    let auth = identity::key("CANTON_RS_P1_KEY_SEQUENCER_AUTH");
+    let ns = identity::key("OLTENRS_P1_KEY_NAMESPACE");
+    let signing = identity::key("OLTENRS_P1_KEY_SIGNING");
+    let auth = identity::key("OLTENRS_P1_KEY_SEQUENCER_AUTH");
     let exported = identity::exported();
     assert_eq!(
         exported.len(),
@@ -483,7 +483,7 @@ fn a_participant_made_in_rust_is_registered_and_authenticates_on_the_official_sy
         challenge.fingerprints,
         vec![r1.sequencer_auth_key.fingerprint.clone()]
     );
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let signature = r1
         .sequencer_auth_key
         .sign_bytes(&AuthKey::challenge_hash(&challenge.nonce, &synchronizer).unwrap());
@@ -505,7 +505,7 @@ fn a_participant_made_in_rust_is_registered_and_authenticates_on_the_official_sy
 #[test]
 fn the_node_refuses_a_key_mapping_that_lacks_the_signature_of_a_signing_key_it_names() {
     use canton_participant::topology_wire::ParticipantIdentity;
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let register = |label: &str, keep: &dyn Fn(&ParticipantIdentity) -> Vec<usize>| {
         let r = ParticipantIdentity::generate(label);
         let mut all = r.onboarding_transactions(&synchronizer_uid());
@@ -543,7 +543,7 @@ fn the_node_refuses_a_key_mapping_that_lacks_the_signature_of_a_signing_key_it_n
 fn the_official_nonce_and_token_are_twenty_bytes() {
     use canton_participant::sequencer_connect::AuthKey;
     let (r, mut c) = registered_participant(&unique("r-sizes"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let challenge = c.challenge(&r.member(), &[37]).unwrap();
     assert_eq!(challenge.nonce.len(), 20);
     let signature = r
@@ -560,7 +560,7 @@ fn the_official_nonce_and_token_are_twenty_bytes() {
 #[test]
 fn the_traffic_state_of_a_member_on_the_official_sequencer() {
     let (r, mut c, token) = authenticated(&unique("r-traffic"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let now = c
         .sequencer_time(&r.member(), &synchronizer, Some(&token))
         .unwrap()
@@ -569,10 +569,7 @@ fn the_traffic_state_of_a_member_on_the_official_sequencer() {
         .traffic_state(&r.member(), &synchronizer, &token, &r.member(), now)
         .unwrap();
     assert_eq!(own, (0, 0, 0, 0, now, None));
-    for other in [
-        var("CANTON_RS_MEMBER_P1"),
-        "PAR::nobody::1220aa".to_string(),
-    ] {
+    for other in [var("OLTENRS_MEMBER_P1"), "PAR::nobody::1220aa".to_string()] {
         let why = refused(
             c.traffic_state(&r.member(), &synchronizer, &token, &other, now)
                 .expect_err("another member's state is refused"),
@@ -590,7 +587,7 @@ fn the_traffic_state_of_a_member_on_the_official_sequencer() {
 #[test]
 fn the_state_hash_of_the_official_sequencer_is_the_hash_of_the_transactions_it_serves() {
     let (r, mut c, token) = authenticated(&unique("r-statehash"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let hash = c
         .download_topology_state_hash(&r.member(), &synchronizer, &token)
         .unwrap();
@@ -620,7 +617,7 @@ fn the_state_hash_of_the_official_sequencer_is_the_hash_of_the_transactions_it_s
 #[test]
 fn identity_transactions_without_a_trust_certificate_or_with_a_bad_signature_are_refused() {
     use canton_participant::topology_wire::ParticipantIdentity;
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let r = ParticipantIdentity::generate("r-incomplete");
     let all = r.onboarding_transactions(&synchronizer_uid());
     // the identity without its trust certificate
@@ -677,7 +674,7 @@ fn the_topology_state_of_the_synchronizer_downloads_and_every_signature_verifies
     use ed25519_dalek::Verifier;
     let (r, mut c, token) = authenticated("r-download");
     let items = c
-        .download_topology_state(&r.member(), &var("CANTON_RS_EXPECT_SYNCHRONIZER"), &token)
+        .download_topology_state(&r.member(), &var("OLTENRS_EXPECT_SYNCHRONIZER"), &token)
         .expect("download");
     let entries = downloaded::decode(&items);
     let names: Vec<&str> = entries
@@ -709,7 +706,7 @@ fn the_topology_state_of_the_synchronizer_downloads_and_every_signature_verifies
             _ => None,
         })
         .collect();
-    assert!(members.contains(&var("CANTON_RS_MEMBER_P1")), "{members:?}");
+    assert!(members.contains(&var("OLTENRS_MEMBER_P1")), "{members:?}");
     assert!(
         members.contains(&r.member()),
         "the participant itself is in the state it downloaded"
@@ -756,13 +753,13 @@ fn a_message_to_oneself_is_sequenced_delivered_and_signed_by_the_sequencer() {
     use canton_participant::sequencing_wire as sw;
     use ed25519_dalek::Verifier;
     let (r, mut c, token) = authenticated("r-echo");
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let before = c
         .sequencer_time(&r.member(), &synchronizer, Some(&token))
         .unwrap()
         .unwrap();
     let id = unique("echo");
-    let content = format!("hello from canton-rs {id}").into_bytes();
+    let content = format!("hello from oltenrs {id}").into_bytes();
     let request = sw::submission_request(
         &r.member(),
         &id,
@@ -851,7 +848,7 @@ fn a_message_to_oneself_is_sequenced_delivered_and_signed_by_the_sequencer() {
 fn the_sequencer_refuses_a_submission_it_cannot_accept_and_says_why() {
     use canton_participant::sequencing_wire as sw;
     let (r, mut c, token) = authenticated("r-reject");
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let now = c
         .sequencer_time(&r.member(), &synchronizer, Some(&token))
         .unwrap()
@@ -941,7 +938,7 @@ fn the_sequencer_refuses_a_submission_it_cannot_accept_and_says_why() {
 fn the_official_sequencer_refuses_submissions_that_break_its_limits_and_says_how() {
     use canton_participant::sequencing_wire as sw;
     let (r, mut c, token) = authenticated("r-limits");
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let now = c
         .sequencer_time(&r.member(), &synchronizer, Some(&token))
         .unwrap()
@@ -1060,7 +1057,7 @@ fn the_official_sequencer_refuses_submissions_that_break_its_limits_and_says_how
 /// answers are printed as `ORACLE_TRAFFIC <case>=<answer>`.
 #[test]
 fn the_official_sequencer_answers_traffic_purchases_for_registered_and_unregistered_members() {
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let ask = |command: String| -> String {
         let file = format!("{}.trafficcmd", unique("tc"));
         std::fs::write(dir.join(format!("{file}.tmp")), command).unwrap();
@@ -1093,7 +1090,7 @@ fn the_official_sequencer_answers_traffic_purchases_for_registered_and_unregiste
             why.iter().map(|l| l.trim()).collect::<Vec<_>>().join(" | ")
         )
     };
-    let p1 = var("CANTON_RS_MEMBER_P1");
+    let p1 = var("OLTENRS_MEMBER_P1");
     let ghost = format!("PAR::ghost{}::1220{}", unique("g").len(), "ab".repeat(32));
     let say = |case: &str, answer: String| println!("ORACLE_TRAFFIC {case}={answer}");
     say("p1_serial_1", ask(format!("set,{p1},1,1000")));
@@ -1116,7 +1113,7 @@ fn the_official_sequencer_answers_traffic_purchases_for_registered_and_unregiste
 #[ignore = "turns traffic control on for the shared sandbox; run it alone"]
 fn the_official_sequencer_with_traffic_control_on() {
     use canton_participant::sequencing_wire as sw;
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let ask = |command: String| -> String {
         let file = format!("{}.trafficcmd", unique("tc"));
         std::fs::write(dir.join(format!("{file}.tmp")), command).unwrap();
@@ -1129,7 +1126,7 @@ fn the_official_sequencer_with_traffic_control_on() {
     };
     let say = |case: &str, answer: String| println!("ORACLE_TRAFFIC_ON {case}={answer}");
     let (r, mut c, token) = authenticated("r-traffic-on");
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let me = r.member();
     say("state_while_off", ask(format!("state,{me}")));
     say("enable", ask("enable,1000,200,7".into()));
@@ -1184,7 +1181,7 @@ fn the_official_sequencer_with_traffic_control_on() {
 #[test]
 #[ignore = "announces an upgrade on the shared sandbox; run it alone"]
 fn the_official_synchronizer_judges_upgrade_announcements() {
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let ask = |command: String| -> String {
         let file = format!("{}.lsucmd", unique("lsu"));
         std::fs::write(dir.join(format!("{file}.tmp")), command).unwrap();
@@ -1236,9 +1233,9 @@ fn the_official_synchronizer_judges_upgrade_announcements() {
 #[ignore = "passes an upgrade time on the shared sandbox; run it alone"]
 fn the_official_sequencer_after_the_upgrade_time() {
     use canton_participant::sequencing_wire as sw;
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let (r, mut c, token) = authenticated("r-lsu-after");
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let file = format!("{}.lsucmd", unique("lsu"));
     std::fs::write(dir.join(format!("{file}.tmp")), "propose,37,1,20").unwrap();
     std::fs::rename(dir.join(format!("{file}.tmp")), dir.join(&file)).unwrap();
@@ -1401,7 +1398,7 @@ fn request_tree(
 fn send_confirmation_request(request: Request, name: &str) -> String {
     use canton_participant::{confirmation_wire as cw, sequencing_wire as sw};
     let (r, mut c, token) = authenticated(name);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let now = c
         .sequencer_time(&r.member(), &synchronizer, Some(&token))
         .unwrap()
@@ -1421,7 +1418,7 @@ fn send_confirmation_request(request: Request, name: &str) -> String {
             ),
         ),
         (
-            vec![mediator, var("CANTON_RS_MEMBER_P1")],
+            vec![mediator, var("OLTENRS_MEMBER_P1")],
             cw::root_hash_message(&message_hash, &synchronizer, now),
         ),
     ];
@@ -1455,7 +1452,7 @@ fn log_name(member: &str) -> String {
 fn the_mediator_registers_a_confirmation_request_built_and_signed_in_rust() {
     let member = send_confirmation_request(
         Request {
-            informee: var("CANTON_RS_ALICE"),
+            informee: var("OLTENRS_ALICE"),
             root_hash_in_message: None,
             signed_instead: None,
         },
@@ -1504,7 +1501,7 @@ fn the_mediator_rejects_a_root_hash_message_that_does_not_match_the_tree() {
     let shown = hex::encode(&wrong[2..8]);
     send_confirmation_request(
         Request {
-            informee: var("CANTON_RS_ALICE"),
+            informee: var("OLTENRS_ALICE"),
             root_hash_in_message: Some(wrong),
             signed_instead: None,
         },
@@ -1541,7 +1538,7 @@ fn the_mediator_rejects_an_informee_that_no_participant_hosts() {
 fn the_mediator_rejects_an_informee_message_whose_signature_is_not_over_the_root_hash() {
     let member = send_confirmation_request(
         Request {
-            informee: var("CANTON_RS_ALICE"),
+            informee: var("OLTENRS_ALICE"),
             root_hash_in_message: None,
             signed_instead: Some(fresh("not the root hash").to_vec()),
         },
@@ -1629,7 +1626,7 @@ fn a_party_transaction_not_signed_by_its_namespace_is_rejected_by_every_node() {
 fn rust_participant_runs_a_request(approve: bool, view_position: Vec<Vec<bool>>) -> (String, i64) {
     use canton_participant::{confirmation_wire as cw, sequencing_wire as sw};
     let (r, mut c, token) = authenticated(&unique("r-self"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     // the party is hosted by this participant, and the hosting must be in effect before the request
     let party = r.party_id("erin");
     let hosting = r.party_hosting_transaction("erin");
@@ -1791,9 +1788,9 @@ fn p1_encryption_key(
 ) -> Vec<u8> {
     use canton_proto::com::digitalasset::canton::crypto::v30::public_key::Key;
     let state = c
-        .download_topology_state(&r.member(), &var("CANTON_RS_EXPECT_SYNCHRONIZER"), token)
+        .download_topology_state(&r.member(), &var("OLTENRS_EXPECT_SYNCHRONIZER"), token)
         .unwrap();
-    let p1 = var("CANTON_RS_MEMBER_P1");
+    let p1 = var("OLTENRS_MEMBER_P1");
     downloaded::decode(&state)
         .iter()
         .find_map(|e| match downloaded::mapping(e) {
@@ -1814,7 +1811,7 @@ fn p1_fingerprint_of_its_encryption_key_is_the_one_rust_computes_from_the_der() 
     let spki = p1_encryption_key(&mut c, &r, &token);
     assert_eq!(
         canton_participant::topology_wire::fingerprint(&spki),
-        var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT")
+        var("OLTENRS_P1_ENCRYPTION_FINGERPRINT")
     );
 }
 
@@ -1832,8 +1829,8 @@ fn send_encrypted_view_to_p1(
         confirmation_wire as cw, merkle_wire as mw, sequencing_wire as sw, view_message as vm,
     };
     let (r, mut c, token) = authenticated(name);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
     let p1_key = p1_encryption_key(&mut c, &r, &token);
     let now = c
         .sequencer_time(&r.member(), &synchronizer, Some(&token))
@@ -1952,7 +1949,7 @@ fn send_encrypted_view_to_p1(
         &fresh("gcm-iv")[..12].try_into().unwrap(),
         &[vm::Recipient {
             encryption_spki: &p1_key,
-            fingerprint: &var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+            fingerprint: &var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
             ecies_iv: fresh("ecies-iv")[..16].try_into().unwrap(),
             ecies_ephemeral_scalar: fresh("ecies-eph"),
         }],
@@ -1984,10 +1981,10 @@ fn send_encrypted_view_to_p1(
                 cw::informee_message(&informee, &r.signing_key),
             ),
             (
-                vec![mediator, var("CANTON_RS_MEMBER_P1")],
+                vec![mediator, var("OLTENRS_MEMBER_P1")],
                 cw::root_hash_message(&full.root_hash, &synchronizer, now),
             ),
-            (vec![var("CANTON_RS_MEMBER_P1")], encrypted),
+            (vec![var("OLTENRS_MEMBER_P1")], encrypted),
         ],
         now + 60_000_000,
     );
@@ -2108,7 +2105,7 @@ fn host_party_and_vet_sample(
         token,
         name,
         shared_with_p1,
-        &var("CANTON_RS_SAMPLE_PACKAGE"),
+        &var("OLTENRS_SAMPLE_PACKAGE"),
     )
 }
 
@@ -2133,7 +2130,7 @@ fn host_party_and_vet_all(
     shared_with_p1: bool,
     packages: &[String],
 ) -> String {
-    let p1_uid = var("CANTON_RS_MEMBER_P1")
+    let p1_uid = var("OLTENRS_MEMBER_P1")
         .trim_start_matches("PAR::")
         .to_string();
     let hosting = if shared_with_p1 {
@@ -2236,9 +2233,9 @@ fn rust_creates_sample(
         s.dedup();
         s
     };
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
-    let package_id = var("CANTON_RS_SAMPLE_PACKAGE");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
+    let package_id = var("OLTENRS_SAMPLE_PACKAGE");
     let p1_key = p1_encryption_key(c, r, &token);
     let now = c
         .sequencer_time(&r.member(), &synchronizer, Some(&token))
@@ -2391,7 +2388,7 @@ fn rust_creates_sample(
         &[
             vm::Recipient {
                 encryption_spki: &p1_key,
-                fingerprint: &var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+                fingerprint: &var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
                 ecies_iv: fresh("ecies-iv")[..16].try_into().unwrap(),
                 ecies_ephemeral_scalar: fresh("ecies-eph"),
             },
@@ -2417,7 +2414,7 @@ fn rust_creates_sample(
                 cw::informee_message(&informee, &r.signing_key),
             ),
             (
-                vec![mediator.clone(), var("CANTON_RS_MEMBER_P1")],
+                vec![mediator.clone(), var("OLTENRS_MEMBER_P1")],
                 cw::root_hash_message(&full.root_hash, &synchronizer, now),
             ),
             (
@@ -2425,7 +2422,7 @@ fn rust_creates_sample(
                 cw::root_hash_message(&full.root_hash, &synchronizer, now),
             ),
             // every informee participant must be among the recipients of the encrypted view
-            (vec![var("CANTON_RS_MEMBER_P1"), r.member()], encrypted),
+            (vec![var("OLTENRS_MEMBER_P1"), r.member()], encrypted),
         ],
         now + 60_000_000,
     );
@@ -2521,9 +2518,9 @@ fn rust_creates_keyed_pact(
     let erin = erin.to_string();
     // `KeyedPact { a = erin, b = erin, c = alice, tag }`: the signatory is erin, who also maintains the key `(erin, tag)`
     let signatories: Vec<String> = vec![erin.clone()];
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
-    let package_id = var("CANTON_RS_KEYED_PACKAGE");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
+    let package_id = var("OLTENRS_KEYED_PACKAGE");
     let p1_key = p1_encryption_key(c, r, &token);
     let now = c
         .sequencer_time(&r.member(), &synchronizer, Some(&token))
@@ -2724,7 +2721,7 @@ fn rust_creates_keyed_pact(
         &[
             vm::Recipient {
                 encryption_spki: &p1_key,
-                fingerprint: &var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+                fingerprint: &var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
                 ecies_iv: fresh("ecies-iv")[..16].try_into().unwrap(),
                 ecies_ephemeral_scalar: fresh("ecies-eph"),
             },
@@ -2750,7 +2747,7 @@ fn rust_creates_keyed_pact(
                 cw::informee_message(&informee, &r.signing_key),
             ),
             (
-                vec![mediator.clone(), var("CANTON_RS_MEMBER_P1")],
+                vec![mediator.clone(), var("OLTENRS_MEMBER_P1")],
                 cw::root_hash_message(&full.root_hash, &synchronizer, now),
             ),
             (
@@ -2758,7 +2755,7 @@ fn rust_creates_keyed_pact(
                 cw::root_hash_message(&full.root_hash, &synchronizer, now),
             ),
             // every informee participant must be among the recipients of the encrypted view
-            (vec![var("CANTON_RS_MEMBER_P1"), r.member()], encrypted),
+            (vec![var("OLTENRS_MEMBER_P1"), r.member()], encrypted),
         ],
         now + 60_000_000,
     );
@@ -2840,7 +2837,7 @@ fn p1_validates_a_keyed_pact_that_rust_created_and_the_mediator_approves_it() {
         &token,
         "erin",
         true,
-        &var("CANTON_RS_KEYED_PACKAGE"),
+        &var("OLTENRS_KEYED_PACKAGE"),
     );
     rust_creates_keyed_pact(&r, &mut c, &token, &erin, "created-by-rust", false);
     let member = r.member();
@@ -2870,7 +2867,7 @@ fn p1_rejects_a_keyed_pact_whose_resolved_key_states_a_wrong_hash() {
         &token,
         "erin",
         true,
-        &var("CANTON_RS_KEYED_PACKAGE"),
+        &var("OLTENRS_KEYED_PACKAGE"),
     );
     rust_creates_keyed_pact(&r, &mut c, &token, &erin, "wrong-hash", true);
     let member = r.member();
@@ -2938,7 +2935,7 @@ fn p1_rejects_a_sample_asset_holding_whose_view_does_not_match_what_its_engine_c
 fn a_party_hosted_by_the_rust_participant_and_p1_needs_both_signatures_and_gets_them() {
     use canton_participant::topology_wire as tw;
     let (r, mut c, token) = authenticated(&unique("r-shared"));
-    let p1_uid = var("CANTON_RS_MEMBER_P1")
+    let p1_uid = var("OLTENRS_MEMBER_P1")
         .trim_start_matches("PAR::")
         .to_string();
     let proposal = r.shared_party_proposal("frank", &p1_uid);
@@ -3028,11 +3025,11 @@ fn host_consortium_party(
     token: &canton_participant::sequencer_connect::Token,
     name: &str,
 ) -> String {
-    let p1_uid = var("CANTON_RS_MEMBER_P1")
+    let p1_uid = var("OLTENRS_MEMBER_P1")
         .trim_start_matches("PAR::")
         .to_string();
     let proposal = r.shared_party_proposal_with(name, &p1_uid, 2, 1, 1);
-    let vetting = r.vetting_transaction(&[var("CANTON_RS_SAMPLE_PACKAGE")]);
+    let vetting = r.vetting_transaction(&[var("OLTENRS_SAMPLE_PACKAGE")]);
     let hashes = [
         tx_hash_in_log(&proposal.transaction),
         tx_hash_in_log(&vetting.transaction),
@@ -3071,14 +3068,14 @@ fn p1_submits_and_rust_receives(
     amount: &str,
 ) -> Vec<canton_participant::sequencing_wire::Delivered> {
     use canton_participant::sequencing_wire as sw;
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let from = c
         .sequencer_time(&r.member(), &synchronizer, Some(token))
         .unwrap()
         .unwrap()
         + 1;
-    let alice = var("CANTON_RS_ALICE");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let alice = var("OLTENRS_ALICE");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let name = format!("{}.submit", unique("submit"));
     std::fs::write(
         dir.join(format!("{name}.tmp")),
@@ -3234,7 +3231,7 @@ fn the_rust_participant_decrypts_checks_and_confirms_a_view_that_p1_submitted() 
     assert!(view.common_data.informees.contains(&got.party));
     // the engine of this participant replays the create: ensure, signatories, observers, contract salt and contract id
     let engine = canton_participant::view_conformance::Engine::load(std::path::Path::new(&var(
-        "CANTON_RS_SAMPLE_DAR",
+        "OLTENRS_SAMPLE_DAR",
     )))
     .expect("the DAR loads");
     let common = vr::revealed_common_metadata(views.view_trees[0].tree.as_ref().unwrap()).unwrap();
@@ -3242,7 +3239,7 @@ fn the_rust_participant_decrypts_checks_and_confirms_a_view_that_p1_submitted() 
         .expect("the contract p1 created is one this participant's engine produces too");
     assert_eq!(conforming.len(), 1);
     assert_eq!(conforming[0].template, "AssetHolding:AssetHolding");
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let (content, signatures) = cw::confirmation_responses(
         got.event.timestamp_micros,
         &got.announced_root_hash,
@@ -3422,7 +3419,7 @@ fn the_rust_engine_refuses_a_contract_the_template_does_not_produce() {
     let tree = views.view_trees[0].tree.as_ref().unwrap();
     let view = vr::revealed_root_views(tree).unwrap().remove(0);
     let common = vr::revealed_common_metadata(tree).unwrap();
-    let engine = Engine::load(std::path::Path::new(&var("CANTON_RS_SAMPLE_DAR"))).unwrap();
+    let engine = Engine::load(std::path::Path::new(&var("OLTENRS_SAMPLE_DAR"))).unwrap();
     assert!(
         check_view(&engine, &view, &common).is_ok(),
         "the unchanged contract conforms"
@@ -3511,9 +3508,9 @@ fn rust_receives_an_exercise_from_p1(
     let (r, mut c, token) = authenticated(name);
     let erin = host_consortium_party(&r, &mut c, &token, "erin");
     let keys = p1_signing_keys(&mut c, &r, &token);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |extension: &str, content: String| {
         let name = format!("{}.{extension}", unique(extension));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -3642,7 +3639,7 @@ fn rust_approves(
     party: &str,
 ) {
     use canton_participant::{confirmation_wire as cw, sequencing_wire as sw};
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let (content, signatures) = cw::confirmation_responses(
         request_id,
         root_hash,
@@ -3690,7 +3687,7 @@ fn the_rust_participant_replays_an_exercise_p1_submitted_and_confirms_it() {
         verifies_with_any(&got.p1_signing_keys, s, root)
     })
     .expect("the hashes and the signature check out");
-    let engine = vc::Engine::load(std::path::Path::new(&var("CANTON_RS_SAMPLE_DAR"))).unwrap();
+    let engine = vc::Engine::load(std::path::Path::new(&var("OLTENRS_SAMPLE_DAR"))).unwrap();
     let common = vr::revealed_common_metadata(views.view_trees[0].tree.as_ref().unwrap()).unwrap();
     let conforming = vc::check_exercise_view(&engine, &revealed[0], &common)
         .expect("the exercise p1 made is one this participant's engine reproduces");
@@ -3708,7 +3705,7 @@ fn the_rust_participant_replays_an_exercise_p1_submitted_and_confirms_it() {
                 .map(|party| {
                     (
                         party.clone(),
-                        std::collections::BTreeSet::from([var("CANTON_RS_SAMPLE_PACKAGE")]),
+                        std::collections::BTreeSet::from([var("OLTENRS_SAMPLE_PACKAGE")]),
                     )
                 })
                 .collect(),
@@ -3808,7 +3805,7 @@ fn the_rust_engine_refuses_an_exercise_the_template_does_not_allow() {
         .unwrap()
         .remove(0);
     let common = vr::revealed_common_metadata(views.view_trees[0].tree.as_ref().unwrap()).unwrap();
-    let engine = Engine::load(std::path::Path::new(&var("CANTON_RS_SAMPLE_DAR"))).unwrap();
+    let engine = Engine::load(std::path::Path::new(&var("OLTENRS_SAMPLE_DAR"))).unwrap();
     assert!(
         check_exercise_view(&engine, &view, &common).is_ok(),
         "the unchanged exercise conforms"
@@ -3885,7 +3882,7 @@ fn the_rust_engine_refuses_an_exercise_the_template_does_not_allow() {
 fn the_rust_participant_replays_a_transfer_that_creates_a_contract_and_confirms_it() {
     use canton_participant::{view_conformance as vc, view_receive as vr};
     // `Transfer` is controlled by the owner (erin): p1 acts as erin, and hands the holding to alice
-    let alice = var("CANTON_RS_ALICE");
+    let alice = var("OLTENRS_ALICE");
     let mut got =
         rust_receives_an_exercise_from_p1(&unique("r-xfer"), "Transfer", true, Some(&alice));
     let (fp, secret) = (
@@ -3902,7 +3899,7 @@ fn the_rust_participant_replays_a_transfer_that_creates_a_contract_and_confirms_
     assert_eq!(view.participant_data.core_inputs.len(), 1);
     assert_eq!(view.participant_data.created_core.len(), 1);
     let common = vr::revealed_common_metadata(views.view_trees[0].tree.as_ref().unwrap()).unwrap();
-    let engine = vc::Engine::load(std::path::Path::new(&var("CANTON_RS_SAMPLE_DAR"))).unwrap();
+    let engine = vc::Engine::load(std::path::Path::new(&var("OLTENRS_SAMPLE_DAR"))).unwrap();
     let conforming = vc::check_exercise_view(&engine, view, &common)
         .expect("the transfer p1 made is one this participant's engine reproduces, created contract included");
     assert_eq!(conforming.choice, "Transfer");
@@ -3935,7 +3932,7 @@ fn the_rust_participant_replays_a_transfer_that_creates_a_contract_and_confirms_
 fn the_rust_engine_refuses_a_transfer_whose_created_contract_is_not_what_the_engine_makes() {
     use canton_participant::view_conformance::{check_exercise_view, Engine, Nonconformance as N};
     use canton_participant::view_receive as vr;
-    let alice = var("CANTON_RS_ALICE");
+    let alice = var("OLTENRS_ALICE");
     let got =
         rust_receives_an_exercise_from_p1(&unique("r-xfer-bad"), "Transfer", true, Some(&alice));
     let (fp, secret) = (
@@ -3947,7 +3944,7 @@ fn the_rust_engine_refuses_a_transfer_whose_created_contract_is_not_what_the_eng
         .unwrap()
         .remove(0);
     let common = vr::revealed_common_metadata(views.view_trees[0].tree.as_ref().unwrap()).unwrap();
-    let engine = Engine::load(std::path::Path::new(&var("CANTON_RS_SAMPLE_DAR"))).unwrap();
+    let engine = Engine::load(std::path::Path::new(&var("OLTENRS_SAMPLE_DAR"))).unwrap();
     assert!(check_exercise_view(&engine, &view, &common).is_ok());
     // the view omits the contract the engine creates
     let mut without = view.clone();
@@ -3986,10 +3983,10 @@ struct ReceivedNested {
 fn rust_receives_a_subview_from_p1(name: &str, msg: &str) -> ReceivedNested {
     use canton_participant::{sequencing_wire as sw, view_receive as vr};
     let (r, mut c, token) = authenticated(name);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     // the Rust participant hosts erin alone and vets the fixture's package
     let hosting = r.party_hosting_transaction("erin");
-    let vetting = r.vetting_transaction(&[var("CANTON_RS_NESTED_PACKAGE")]);
+    let vetting = r.vetting_transaction(&[var("OLTENRS_NESTED_PACKAGE")]);
     let hashes = [
         tx_hash_in_log(&hosting.transaction),
         tx_hash_in_log(&vetting.transaction),
@@ -4006,8 +4003,8 @@ fn rust_receives_a_subview_from_p1(name: &str, msg: &str) -> ReceivedNested {
     std::thread::sleep(std::time::Duration::from_secs(2));
     let erin = r.party_id("erin");
     let keys = p1_signing_keys(&mut c, &r, &token);
-    let alice = var("CANTON_RS_ALICE");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let alice = var("OLTENRS_ALICE");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |content: String| {
         let name = format!("{}.nested", unique("nested"));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -4107,7 +4104,7 @@ fn the_rust_participant_validates_a_subview_it_is_an_informee_of_and_the_mediato
     // a subview of a root view: two levels of position, and it is the only view this participant is an informee of
     assert_eq!(view.position.len(), 2, "{:?}", view.position);
     assert!(view.common_data.informees.contains(&got.party));
-    let engine = vc::Engine::load(std::path::Path::new(&var("CANTON_RS_NESTED_DAR"))).unwrap();
+    let engine = vc::Engine::load(std::path::Path::new(&var("OLTENRS_NESTED_DAR"))).unwrap();
     let common = vr::revealed_common_metadata(views.view_trees[0].tree.as_ref().unwrap()).unwrap();
     let conforming = vc::check_view(&engine, view, &common)
         .expect("the note created in the subview is one this participant's engine produces, with an id derived from the subview position");
@@ -4139,9 +4136,9 @@ struct ReceivedChain {
 fn rust_receives_a_chain_from_p1(name: &str, msg: &str) -> ReceivedChain {
     use canton_participant::{sequencing_wire as sw, view_receive as vr};
     let (r, mut c, token) = authenticated(name);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let hosting = r.party_hosting_transaction("erin");
-    let vetting = r.vetting_transaction(&[var("CANTON_RS_CHAIN_PACKAGE")]);
+    let vetting = r.vetting_transaction(&[var("OLTENRS_CHAIN_PACKAGE")]);
     let hashes = [
         tx_hash_in_log(&hosting.transaction),
         tx_hash_in_log(&vetting.transaction),
@@ -4158,8 +4155,8 @@ fn rust_receives_a_chain_from_p1(name: &str, msg: &str) -> ReceivedChain {
     std::thread::sleep(std::time::Duration::from_secs(2));
     let erin = r.party_id("erin");
     let keys = p1_signing_keys(&mut c, &r, &token);
-    let (alice, dave) = (var("CANTON_RS_ALICE"), var("CANTON_RS_DAVE"));
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let (alice, dave) = (var("OLTENRS_ALICE"), var("OLTENRS_DAVE"));
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |content: String| {
         let name = format!("{}.chain", unique("chain"));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -4234,7 +4231,7 @@ fn the_rust_participant_receives_a_view_and_the_view_under_it_and_both_check_out
     use canton_participant::{view_conformance as vc, view_receive as vr};
     let got = rust_receives_a_chain_from_p1(&unique("r-chain"), "deep");
     let r = &got.identity;
-    let engine = vc::Engine::load(std::path::Path::new(&var("CANTON_RS_CHAIN_DAR"))).unwrap();
+    let engine = vc::Engine::load(std::path::Path::new(&var("OLTENRS_CHAIN_DAR"))).unwrap();
     // [measured] the views come in more than one envelope: one encrypted view message per group of recipients. The view under `Forward`
     // (whose recipients include p2) is in an envelope of its own; every envelope this participant can open is checked
     let mut revealed = Vec::new();
@@ -4320,8 +4317,8 @@ fn r16_official_p1_parent_and_subview_informees_verified_under_topology() {
 
     let got = rust_receives_a_chain_from_p1(&unique("r-r16-chain"), "r16-topo");
     let r = &got.identity;
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let dave = var("CANTON_RS_DAVE");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let dave = var("OLTENRS_DAVE");
 
     let mut c = client();
     let challenge = c.challenge(&r.member(), &[37]).expect("challenge for r");
@@ -4333,8 +4330,8 @@ fn r16_official_p1_parent_and_subview_informees_verified_under_topology() {
         .expect("re-authenticate r");
     let sync_info = c.synchronizer_id().expect("synchronizer id");
 
-    let chain_engine = vc::Engine::load(std::path::Path::new(&var("CANTON_RS_CHAIN_DAR"))).unwrap();
-    let mediator_keys = signing_keys_of(&mut c, r, &token, &var("CANTON_RS_MEMBER_M1"));
+    let chain_engine = vc::Engine::load(std::path::Path::new(&var("OLTENRS_CHAIN_DAR"))).unwrap();
+    let mediator_keys = signing_keys_of(&mut c, r, &token, &var("OLTENRS_MEMBER_M1"));
     let mut config = runtime_config(
         r,
         &got.party,
@@ -4386,7 +4383,7 @@ fn r16_official_p1_parent_and_subview_informees_verified_under_topology() {
     );
 
     // Extract parent view (`Forward`, len 2, has_subviews=true) and child subview (`Note`, len 3) to test exact decomposition + negative control.
-    let engine = vc::Engine::load(std::path::Path::new(&var("CANTON_RS_CHAIN_DAR"))).unwrap();
+    let engine = vc::Engine::load(std::path::Path::new(&var("OLTENRS_CHAIN_DAR"))).unwrap();
     let mut revealed = Vec::new();
     let mut common_meta = None;
     for env in &got.event.envelopes {
@@ -4517,7 +4514,7 @@ fn the_rust_engine_refuses_a_subview_that_does_not_check_out() {
     let tree = views.view_trees[0].tree.as_ref().unwrap();
     let view = vr::revealed_views(tree).unwrap().remove(0);
     let common = vr::revealed_common_metadata(tree).unwrap();
-    let engine = Engine::load(std::path::Path::new(&var("CANTON_RS_NESTED_DAR"))).unwrap();
+    let engine = Engine::load(std::path::Path::new(&var("OLTENRS_NESTED_DAR"))).unwrap();
     let keys = got.p1_signing_keys.clone();
     let signature_ok = |s: &canton_proto::com::digitalasset::canton::crypto::v30::Signature,
                         root: &[u8]| verifies_with_any(&keys, s, root);
@@ -4594,14 +4591,14 @@ fn rust_follows_a_create_and_a_settle(name: &str) -> Followed {
     let (r, mut c, token) = authenticated(name);
     let erin = host_consortium_party(&r, &mut c, &token, "erin");
     let p1_keys = p1_signing_keys(&mut c, &r, &token);
-    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("CANTON_RS_MEMBER_M1"));
+    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("OLTENRS_MEMBER_M1"));
     assert!(
         !mediator_keys.is_empty(),
         "the mediator's keys are in the topology state"
     );
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |extension: &str, content: String| {
         let name = format!("{}.{extension}", unique(extension));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -4716,7 +4713,7 @@ fn replay_followed(
     Vec<canton_participant::view_acs::Verdict>,
 ) {
     use canton_participant::{view_acs, view_conformance as vc, view_receive as vr};
-    let engine = vc::Engine::load(std::path::Path::new(&var("CANTON_RS_SAMPLE_DAR"))).unwrap();
+    let engine = vc::Engine::load(std::path::Path::new(&var("OLTENRS_SAMPLE_DAR"))).unwrap();
     let (mut requests, mut verdicts) = (Vec::new(), Vec::new());
     for event in &f.events {
         let announced = event
@@ -4909,8 +4906,8 @@ fn rust_joins_after_the_contract_exists(name: &str) -> Joined {
         sequencing_wire as sw, topology_wire as tw, view_acs, view_receive as vr,
     };
     let (r, mut c, token) = authenticated(name);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let p1_uid = var("CANTON_RS_MEMBER_P1")
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let p1_uid = var("OLTENRS_MEMBER_P1")
         .trim_start_matches("PAR::")
         .to_string();
     // 1. erin is hosted by p1 alone (Rust's namespace owns the party and p1 is added: both sign), and the Rust participant vets the package
@@ -4920,7 +4917,7 @@ fn rust_joins_after_the_contract_exists(name: &str) -> Joined {
         proposal_bytes.clone(),
         vec![r.namespace_key.sign_transaction(&proposal_bytes)],
     );
-    let vetting = r.vetting_transaction(&[var("CANTON_RS_SAMPLE_PACKAGE")]);
+    let vetting = r.vetting_transaction(&[var("OLTENRS_SAMPLE_PACKAGE")]);
     let hashes = [
         tx_hash_in_log(&proposal.transaction),
         tx_hash_in_log(&vetting.transaction),
@@ -4947,8 +4944,8 @@ fn rust_joins_after_the_contract_exists(name: &str) -> Joined {
     .expect("the party is hosted by p1");
     std::thread::sleep(std::time::Duration::from_secs(2));
     let erin = r.party_id("erin");
-    let alice = var("CANTON_RS_ALICE");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let alice = var("OLTENRS_ALICE");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |extension: &str, content: String| {
         let name = format!("{}.{extension}", unique(extension));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -5030,7 +5027,7 @@ fn rust_joins_after_the_contract_exists(name: &str) -> Joined {
 
 fn rust_engine() -> canton_participant::view_conformance::Engine {
     canton_participant::view_conformance::Engine::load(std::path::Path::new(&var(
-        "CANTON_RS_SAMPLE_DAR",
+        "OLTENRS_SAMPLE_DAR",
     )))
     .unwrap()
 }
@@ -5254,12 +5251,12 @@ fn rust_must_confirm_a_settle(name: &str) -> Necessary {
     use canton_participant::{sequencing_wire as sw, topology_wire as tw, view_receive as vr};
     let (r, mut c, token) = authenticated(name);
     let erin = host_consortium_party(&r, &mut c, &token, "erin");
-    let p1_uid = var("CANTON_RS_MEMBER_P1")
+    let p1_uid = var("OLTENRS_MEMBER_P1")
         .trim_start_matches("PAR::")
         .to_string();
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |extension: &str, content: String| {
         let name = format!("{}.{extension}", unique(extension));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -5393,7 +5390,7 @@ fn decide_as_rust(
 /// Sends the answer `decision` to the mediator.
 fn send_answer(n: &mut Necessary, decision: &canton_participant::view_decision::Decision) {
     use canton_participant::{confirmation_wire as cw, sequencing_wire as sw};
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let (content, signatures) = cw::confirmation_responses(
         n.request_time,
         &n.announced_root_hash,
@@ -5519,7 +5516,7 @@ fn the_mediator_rejects_the_request_when_the_rust_participant_cannot_reproduce_i
     };
     let mut n = rust_must_confirm_a_settle(&unique("r-nec-engine"));
     // an engine that has another package than the one the request is about
-    let other = vc::Engine::load(std::path::Path::new(&var("CANTON_RS_NESTED_DAR"))).unwrap();
+    let other = vc::Engine::load(std::path::Path::new(&var("OLTENRS_NESTED_DAR"))).unwrap();
     let mut ledger = Ledger::new();
     let secret = *n.identity.encryption_secret();
     let decision = answer_as_rust(&mut n, &other, &mut ledger, secret);
@@ -5632,7 +5629,7 @@ fn synchronizer_timeouts(
     token: &canton_participant::sequencer_connect::Token,
 ) -> canton_participant::view_acs::Timeouts {
     let state = c
-        .download_topology_state(&r.member(), &var("CANTON_RS_EXPECT_SYNCHRONIZER"), token)
+        .download_topology_state(&r.member(), &var("OLTENRS_EXPECT_SYNCHRONIZER"), token)
         .unwrap();
     let micros = |d: &Option<prost_types::Duration>| {
         let d = d.as_ref().expect("the parameter is set");
@@ -5656,12 +5653,12 @@ fn synchronizer_timeouts(
 /// Waits (up to 90 s of the test's time) for the mediator's verdict on the request `n` received, and checks the mediator signed it.
 fn verdict_of(n: &mut Necessary) -> Option<canton_participant::view_acs::Verdict> {
     use canton_participant::{sequencing_wire as sw, view_acs};
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let mediator_keys = signing_keys_of(
         &mut n.connection,
         &n.identity,
         &n.token,
-        &var("CANTON_RS_MEMBER_M1"),
+        &var("OLTENRS_MEMBER_M1"),
     );
     let mut at = n.next_from;
     let patience = std::time::Instant::now() + std::time::Duration::from_secs(90);
@@ -5796,7 +5793,7 @@ fn an_answer_after_the_deadline_does_not_change_the_verdict() {
         .connection
         .sequencer_time(
             &n.identity.member(),
-            &var("CANTON_RS_EXPECT_SYNCHRONIZER"),
+            &var("OLTENRS_EXPECT_SYNCHRONIZER"),
             Some(&n.token),
         )
         .unwrap()
@@ -5913,20 +5910,20 @@ fn runtime_follows_p1(name: &str) -> LoopRun {
 fn runtime_follows_p1_with(name: &str, learn: bool) -> LoopRun {
     use canton_participant::topology_wire as tw;
     let (r, mut c, token) = authenticated(name);
-    let sync_id = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let sync_id = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let before_hosting = c
         .sequencer_time(&r.member(), &sync_id, Some(&token))
         .unwrap()
         .unwrap();
     let erin = host_consortium_party(&r, &mut c, &token, "erin");
-    let p1_uid = var("CANTON_RS_MEMBER_P1")
+    let p1_uid = var("OLTENRS_MEMBER_P1")
         .trim_start_matches("PAR::")
         .to_string();
     let p1_keys = p1_signing_keys(&mut c, &r, &token);
-    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("CANTON_RS_MEMBER_M1"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("OLTENRS_MEMBER_M1"));
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |extension: &str, content: String| {
         let name = format!("{}.{extension}", unique(extension));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -6159,7 +6156,7 @@ fn an_answer_that_would_reach_the_mediator_after_its_deadline_is_not_sent() {
     )
     .unwrap();
     let end = {
-        let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+        let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
         connection
             .sequencer_time(&identity.member(), &synchronizer, Some(&token))
             .unwrap()
@@ -6249,7 +6246,7 @@ fn a_runtime_that_is_given_nothing_learns_what_it_hosts_and_whom_to_trust_from_t
 fn the_runtime_follows_a_hosting_only_when_it_is_authorized_in_the_right_namespaces() {
     use canton_participant::topology_wire as tw;
     let (r, mut c, token) = authenticated(&unique("r-loop-auth"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let start = c
         .sequencer_time(&r.member(), &synchronizer, Some(&token))
         .unwrap()
@@ -6344,8 +6341,8 @@ fn rust_sends_a_root_view_to_p1(
     use canton_participant::{
         confirmation_wire as cw, merkle_wire as mw, sequencing_wire as sw, view_message as vm,
     };
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
     let p1_key = p1_encryption_key(c, r, token);
     let now = now.unwrap_or_else(|| {
         c.sequencer_time(&r.member(), &synchronizer, Some(token))
@@ -6424,7 +6421,7 @@ fn rust_sends_a_root_view_to_p1(
         &[
             vm::Recipient {
                 encryption_spki: &p1_key,
-                fingerprint: &var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+                fingerprint: &var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
                 ecies_iv: fresh("ecies-iv")[..16].try_into().unwrap(),
                 ecies_ephemeral_scalar: fresh("ecies-eph"),
             },
@@ -6449,14 +6446,14 @@ fn rust_sends_a_root_view_to_p1(
                 cw::informee_message(&informee, &r.signing_key),
             ),
             (
-                vec![mediator.clone(), var("CANTON_RS_MEMBER_P1")],
+                vec![mediator.clone(), var("OLTENRS_MEMBER_P1")],
                 cw::root_hash_message(&full.root_hash, &synchronizer, now),
             ),
             (
                 vec![mediator, r.member()],
                 cw::root_hash_message(&full.root_hash, &synchronizer, now),
             ),
-            (vec![var("CANTON_RS_MEMBER_P1"), r.member()], encrypted),
+            (vec![var("OLTENRS_MEMBER_P1"), r.member()], encrypted),
         ],
         now + 60_000_000,
     );
@@ -6541,7 +6538,7 @@ fn settle_view_by(
             contract_id_hex: &created.id_hex,
             template_id: &format!(
                 "{}:AssetHolding:AssetHolding",
-                var("CANTON_RS_SAMPLE_PACKAGE")
+                var("OLTENRS_SAMPLE_PACKAGE")
             ),
             choice: "Settle",
             chosen_value: &chosen_value,
@@ -6621,7 +6618,7 @@ fn p1_rejects_an_exercise_whose_actor_is_not_the_controller_of_the_choice() {
     let created = rust_creates_sample(&r, &mut c, &token, &erin, &erin, "100.0", false, true);
     assert!(finalized_at(created.request_id).contains("with verdict Approve"));
     // `Settle` is controlled by the bank (erin); the view names alice instead
-    let alice = var("CANTON_RS_ALICE");
+    let alice = var("OLTENRS_ALICE");
     let (request_id, _) = rust_sends_a_root_view_to_p1(
         &r,
         &mut c,
@@ -6710,7 +6707,7 @@ fn the_discriminator_of_a_contract_created_inside_an_exercise_comes_from_a_seed_
     use canton_participant::view_conformance::{check_discriminators, Nonconformance as N};
     use canton_participant::view_receive as vr;
     use canton_proto::com::digitalasset::canton::protocol::v31::action_description::Description;
-    let alice = var("CANTON_RS_ALICE");
+    let alice = var("OLTENRS_ALICE");
     let got =
         rust_receives_an_exercise_from_p1(&unique("r-disc-xfer"), "Transfer", true, Some(&alice));
     let r = &got.identity;
@@ -6788,9 +6785,9 @@ fn rust_gets_a_commitment_for(name: &str, count: usize) -> CommitmentRun {
     use canton_participant::{acs_commitment, sequencing_wire as sw};
     let (r, mut c, token) = authenticated(name);
     let erin = host_consortium_party(&r, &mut c, &token, "erin");
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |extension: &str, content: String| {
         let name = format!("{}.{extension}", unique(extension));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -6880,12 +6877,12 @@ fn p1_sends_the_rust_participant_the_commitment_the_rust_participant_computes_fr
     let run = rust_gets_a_commitment(&unique("r-cmt"));
     let (r, erin, contract_id, received) =
         (&run.identity, &run.erin, &run.contract_id, &run.received);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
     assert_eq!(received.physical_synchronizer_id, synchronizer);
     assert_eq!(
         received.sender,
-        var("CANTON_RS_MEMBER_P1").trim_start_matches("PAR::")
+        var("OLTENRS_MEMBER_P1").trim_start_matches("PAR::")
     );
     assert_eq!(received.counterparticipant, r.uid());
     assert_eq!(
@@ -6936,7 +6933,7 @@ fn rust_sends_its_commitment(
     to_inclusive: i64,
 ) {
     use canton_participant::{acs_commitment, sequencing_wire as sw};
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let r = &run.identity;
     let now = run
         .connection
@@ -6961,7 +6958,7 @@ fn rust_sends_its_commitment(
                 sw::submission_request_to_groups(
                     &r.member(),
                     &unique("acs-commitment"),
-                    &[(vec![var("CANTON_RS_MEMBER_P1")], message)],
+                    &[(vec![var("OLTENRS_MEMBER_P1")], message)],
                     now + 60_000_000,
                 ),
                 &r.signing_key,
@@ -6973,8 +6970,8 @@ fn rust_sends_its_commitment(
 /// What p1 logs about the commitment of `run`'s Rust participant once it has computed its own for the period: its line from the
 /// commitment matcher. A checkpoint is made by an event after the next reconciliation boundary, so this gives p1 such an event.
 fn p1_verdict_on_rusts_commitment(run: &CommitmentRun) -> Vec<String> {
-    let alice = var("CANTON_RS_ALICE");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let alice = var("OLTENRS_ALICE");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     wait_past_next_minute(3);
     let name = format!("{}.submit", unique("submit"));
     std::fs::write(
@@ -7023,7 +7020,7 @@ fn iso(micros: i64) -> String {
 fn p1_finds_the_commitment_the_rust_participant_sends_correct() {
     use canton_participant::lthash;
     let mut run = rust_gets_a_commitment(&unique("r-cmt-right"));
-    let alice = var("CANTON_RS_ALICE");
+    let alice = var("OLTENRS_ALICE");
     let mut set = lthash::LtHash16::empty();
     for local in [&alice, &run.erin] {
         let (a, b) = lthash::ordered_pair(local, &run.erin);
@@ -7068,7 +7065,7 @@ fn p1_finds_the_commitment_the_rust_participant_sends_correct() {
 fn p1_finds_the_commitment_for_two_contracts_created_in_one_period_correct() {
     use canton_participant::lthash;
     let mut run = rust_gets_a_commitment_for(&unique("r-cmt-two"), 2);
-    let alice = var("CANTON_RS_ALICE");
+    let alice = var("OLTENRS_ALICE");
     assert_eq!(run.contract_ids.len(), 2);
     let sum_of = |ids: &[String]| {
         let mut set = lthash::LtHash16::empty();
@@ -7159,7 +7156,7 @@ fn host_party_only(
     token: &canton_participant::sequencer_connect::Token,
     name: &str,
 ) -> String {
-    let p1_uid = var("CANTON_RS_MEMBER_P1")
+    let p1_uid = var("OLTENRS_MEMBER_P1")
         .trim_start_matches("PAR::")
         .to_string();
     let hosting = r.shared_party_proposal(name, &p1_uid);
@@ -7210,9 +7207,9 @@ fn transfer_view_of(
         Value,
     };
     use prost::Message;
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
-    let package_id = var("CANTON_RS_SAMPLE_PACKAGE");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
+    let package_id = var("OLTENRS_SAMPLE_PACKAGE");
     let vpd_salt = fresh("vpd-salt");
     let exercise_seed = fresh("exercise-node-seed");
     // the new holding: the same bank, the new owner, the same auditor and amount (`create this with owner = newOwner`)
@@ -7309,7 +7306,7 @@ fn transfer_view_of(
             contract_id_hex: &created.id_hex,
             template_id: &format!(
                 "{}:AssetHolding:AssetHolding",
-                var("CANTON_RS_SAMPLE_PACKAGE")
+                var("OLTENRS_SAMPLE_PACKAGE")
             ),
             choice: "Transfer",
             chosen_value: &chosen_value,
@@ -7348,7 +7345,7 @@ fn p1_accepts_a_transfer_the_rust_participant_submitted_with_the_new_contract_in
     let now = c
         .sequencer_time(
             &r.member(),
-            &var("CANTON_RS_EXPECT_SYNCHRONIZER"),
+            &var("OLTENRS_EXPECT_SYNCHRONIZER"),
             Some(&token),
         )
         .unwrap()
@@ -7367,7 +7364,7 @@ fn p1_accepts_a_transfer_the_rust_participant_submitted_with_the_new_contract_in
         let view = RevealedView {
             view_hash: vec![],
             common_data: ViewCommonData {
-                informees: vec![erin.clone(), fay.clone(), var("CANTON_RS_ALICE"), r.uid()],
+                informees: vec![erin.clone(), fay.clone(), var("OLTENRS_ALICE"), r.uid()],
                 ..Default::default()
             },
             participant_data: ViewParticipantData::decode(data.as_slice()).unwrap(),
@@ -7376,7 +7373,7 @@ fn p1_accepts_a_transfer_the_rust_participant_submitted_with_the_new_contract_in
         };
         let common = CommonMetadata {
             uuid: uuid.clone(),
-            physical_synchronizer_id: var("CANTON_RS_EXPECT_SYNCHRONIZER"),
+            physical_synchronizer_id: var("OLTENRS_EXPECT_SYNCHRONIZER"),
             mediator_group: 0,
             ..Default::default()
         };
@@ -7406,7 +7403,7 @@ fn p1_rejects_a_transfer_whose_new_contract_has_a_discriminator_that_is_not_deri
     let now = c
         .sequencer_time(
             &r.member(),
-            &var("CANTON_RS_EXPECT_SYNCHRONIZER"),
+            &var("OLTENRS_EXPECT_SYNCHRONIZER"),
             Some(&token),
         )
         .unwrap()
@@ -7501,7 +7498,7 @@ fn the_quorums_of_the_views_p1_makes_are_the_ones_the_receiver_derives_from_thei
         "an exercise that creates nothing has one quorum"
     );
     assert_quorums_checked(&view, &admin);
-    let alice = var("CANTON_RS_ALICE");
+    let alice = var("OLTENRS_ALICE");
     let transfer =
         rust_receives_an_exercise_from_p1(&unique("r-quorum-xfer"), "Transfer", true, Some(&alice));
     let (view, admin) = view_and_admin(&transfer.identity, &transfer.view_envelope);
@@ -7527,7 +7524,7 @@ fn the_quorums_of_the_views_p1_makes_are_the_ones_the_receiver_derives_from_thei
 
 fn fetch_engine() -> canton_participant::view_conformance::Engine {
     canton_participant::view_conformance::Engine::load(std::path::Path::new(&var(
-        "CANTON_RS_FETCH_DAR",
+        "OLTENRS_FETCH_DAR",
     )))
     .unwrap()
 }
@@ -7540,7 +7537,7 @@ fn raise_threshold_to_two(
     party: &str,
 ) {
     use canton_participant::topology_wire as tw;
-    let p1_uid = var("CANTON_RS_MEMBER_P1")
+    let p1_uid = var("OLTENRS_MEMBER_P1")
         .trim_start_matches("PAR::")
         .to_string();
     let bytes = tw::party_to_participant_at_serial(party, &[(&p1_uid, 1), (&r.uid(), 2)], 2, 2);
@@ -7565,14 +7562,14 @@ fn rust_runtime_confirms_a_pact(
     confirms_for_both: bool,
 ) -> (Vec<rt::Step>, i64, String, String) {
     let (r, mut c, token) = authenticated(name);
-    let packages = [var("CANTON_RS_FETCH_PACKAGE")];
+    let packages = [var("OLTENRS_FETCH_PACKAGE")];
     let erin = host_consortium_party_vetting(&r, &mut c, &token, "erin", &packages);
     let fay = host_consortium_party_vetting(&r, &mut c, &token, "fay", &[]);
     let p1_keys = p1_signing_keys(&mut c, &r, &token);
-    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("CANTON_RS_MEMBER_M1"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("OLTENRS_MEMBER_M1"));
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |content: String| {
         let name = format!("{}.fetchcmd", unique("fc"));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -7675,12 +7672,12 @@ fn the_mediator_times_out_a_request_when_the_rust_participant_confirms_for_only_
 #[test]
 fn the_rust_participant_replays_a_choice_that_fetches_another_contract_and_the_mediator_approves() {
     let (r, mut c, token) = authenticated(&unique("r-fetch"));
-    let packages = [var("CANTON_RS_FETCH_PACKAGE")];
+    let packages = [var("OLTENRS_FETCH_PACKAGE")];
     let erin = host_consortium_party_vetting(&r, &mut c, &token, "erin", &packages);
     let p1_keys = p1_signing_keys(&mut c, &r, &token);
-    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("CANTON_RS_MEMBER_M1"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("OLTENRS_MEMBER_M1"));
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |content: String| {
         let name = format!("{}.fetchcmd", unique("fc"));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -7737,7 +7734,7 @@ fn the_rust_participant_replays_a_choice_that_fetches_another_contract_and_the_m
 
 fn keyed_engine() -> canton_participant::view_conformance::Engine {
     canton_participant::view_conformance::Engine::load(std::path::Path::new(&var(
-        "CANTON_RS_KEYED_DAR",
+        "OLTENRS_KEYED_DAR",
     )))
     .unwrap()
 }
@@ -7753,12 +7750,12 @@ fn keyed_engine() -> canton_participant::view_conformance::Engine {
 #[test]
 fn the_rust_participant_replays_a_choice_that_fetches_by_key_and_the_mediator_approves() {
     let (r, mut c, token) = authenticated(&unique("r-key"));
-    let packages = [var("CANTON_RS_KEYED_PACKAGE")];
+    let packages = [var("OLTENRS_KEYED_PACKAGE")];
     let erin = host_consortium_party_vetting(&r, &mut c, &token, "erin", &packages);
     let p1_keys = p1_signing_keys(&mut c, &r, &token);
-    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("CANTON_RS_MEMBER_M1"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("OLTENRS_MEMBER_M1"));
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |content: String| {
         let name = format!("{}.keycmd", unique("kc"));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -7824,12 +7821,12 @@ fn the_rust_participant_replays_a_choice_that_fetches_by_key_and_the_mediator_ap
 #[test]
 fn the_rust_participant_replays_a_choice_that_renames_a_keyed_contract_and_the_mediator_approves() {
     let (r, mut c, token) = authenticated(&unique("r-rename"));
-    let packages = [var("CANTON_RS_KEYED_PACKAGE")];
+    let packages = [var("OLTENRS_KEYED_PACKAGE")];
     let erin = host_consortium_party_vetting(&r, &mut c, &token, "erin", &packages);
     let p1_keys = p1_signing_keys(&mut c, &r, &token);
-    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("CANTON_RS_MEMBER_M1"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("OLTENRS_MEMBER_M1"));
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |content: String| {
         let name = format!("{}.keycmd", unique("kc"));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -7887,14 +7884,14 @@ fn the_rust_participant_replays_a_choice_that_renames_a_keyed_contract_and_the_m
 fn the_mediator_approves_a_keyed_pact_when_the_rust_participant_confirms_for_both_signatories() {
     let name = unique("r-kpact");
     let (r, mut c, token) = authenticated(&name);
-    let packages = [var("CANTON_RS_KEYED_PACKAGE")];
+    let packages = [var("OLTENRS_KEYED_PACKAGE")];
     let erin = host_consortium_party_vetting(&r, &mut c, &token, "erin", &packages);
     let fay = host_consortium_party_vetting(&r, &mut c, &token, "fay", &[]);
     let p1_keys = p1_signing_keys(&mut c, &r, &token);
-    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("CANTON_RS_MEMBER_M1"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("OLTENRS_MEMBER_M1"));
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |content: String| {
         let name = format!("{}.keycmd", unique("kc"));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -7966,13 +7963,13 @@ fn the_mediator_approves_a_keyed_pact_when_the_rust_participant_confirms_for_bot
 fn the_mediator_approves_a_subview_that_the_rust_participant_confirms_as_a_signatory() {
     let name = unique("r-subconfirm");
     let (r, mut c, token) = authenticated(&name);
-    let packages = [var("CANTON_RS_CONFIRM_PACKAGE")];
+    let packages = [var("OLTENRS_CONFIRM_PACKAGE")];
     let erin = host_consortium_party_vetting(&r, &mut c, &token, "erin", &packages);
     let p1_keys = p1_signing_keys(&mut c, &r, &token);
-    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("CANTON_RS_MEMBER_M1"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("OLTENRS_MEMBER_M1"));
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |content: String| {
         let name = format!("{}.confcmd", unique("cc"));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -7993,7 +7990,7 @@ fn the_mediator_approves_a_subview_that_the_rust_participant_confirms_as_a_signa
     config.hosted_parties = vec![erin.clone()];
     let dir_state = state_dir(&name);
     let engine = canton_participant::view_conformance::Engine::load(std::path::Path::new(&var(
-        "CANTON_RS_CONFIRM_DAR",
+        "OLTENRS_CONFIRM_DAR",
     )))
     .unwrap();
     let mut runtime = rt::Runtime::open(config, engine, Some(&dir_state), start).unwrap();
@@ -8050,7 +8047,7 @@ fn subview_received_at(
     let events = c
         .subscribe(
             &r.member(),
-            &var("CANTON_RS_EXPECT_SYNCHRONIZER"),
+            &var("OLTENRS_EXPECT_SYNCHRONIZER"),
             token,
             Some(time),
             1,
@@ -8144,7 +8141,7 @@ fn keyed_archive_view_by(
             interface_id: None,
             package_preference: &[],
             contract_id_hex: &created.id_hex,
-            template_id: &format!("{}:Keyed:KeyedPact", var("CANTON_RS_KEYED_PACKAGE")),
+            template_id: &format!("{}:Keyed:KeyedPact", var("OLTENRS_KEYED_PACKAGE")),
             choice: "Archive",
             chosen_value: &chosen_value,
             actors,
@@ -8188,7 +8185,7 @@ fn keyed_pact_key_of(
     KeyResolutionWithMaintainers {
         key: Some(GlobalKey {
             template_id: Identifier {
-                package_id: var("CANTON_RS_KEYED_PACKAGE"),
+                package_id: var("OLTENRS_KEYED_PACKAGE"),
                 module_name: vec!["Keyed".into()],
                 name: vec!["KeyedPact".into()],
             }
@@ -8219,7 +8216,7 @@ fn p1_accepts_an_archive_of_a_keyed_contract_that_the_rust_participant_submitted
         &token,
         "erin",
         true,
-        &var("CANTON_RS_KEYED_PACKAGE"),
+        &var("OLTENRS_KEYED_PACKAGE"),
     );
     let created = rust_creates_keyed_pact(&r, &mut c, &token, &erin, "to-archive", false);
     assert!(
@@ -8286,11 +8283,11 @@ fn p1_rejects_an_archive_of_a_keyed_contract_whose_actor_is_not_a_signatory() {
         &token,
         "erin",
         true,
-        &var("CANTON_RS_KEYED_PACKAGE"),
+        &var("OLTENRS_KEYED_PACKAGE"),
     );
     let created = rust_creates_keyed_pact(&r, &mut c, &token, &erin, "wrong-actor", false);
     assert!(finalized_at(created.request_id).contains("with verdict Approve"));
-    let alice = var("CANTON_RS_ALICE");
+    let alice = var("OLTENRS_ALICE");
     let (request_id, _) = rust_sends_a_root_view_to_p1(
         &r,
         &mut c,
@@ -8316,13 +8313,13 @@ fn p1_rejects_an_archive_of_a_keyed_contract_whose_actor_is_not_a_signatory() {
 fn the_mediator_approves_two_sibling_subviews_that_the_rust_participant_confirms() {
     let name = unique("r-subtwo");
     let (r, mut c, token) = authenticated(&name);
-    let packages = [var("CANTON_RS_CONFIRM_PACKAGE")];
+    let packages = [var("OLTENRS_CONFIRM_PACKAGE")];
     let erin = host_consortium_party_vetting(&r, &mut c, &token, "erin", &packages);
     let p1_keys = p1_signing_keys(&mut c, &r, &token);
-    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("CANTON_RS_MEMBER_M1"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("OLTENRS_MEMBER_M1"));
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |content: String| {
         let name = format!("{}.confcmd", unique("cc"));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -8343,7 +8340,7 @@ fn the_mediator_approves_two_sibling_subviews_that_the_rust_participant_confirms
     config.hosted_parties = vec![erin.clone()];
     let dir_state = state_dir(&name);
     let engine = canton_participant::view_conformance::Engine::load(std::path::Path::new(&var(
-        "CANTON_RS_CONFIRM_DAR",
+        "OLTENRS_CONFIRM_DAR",
     )))
     .unwrap();
     let mut runtime = rt::Runtime::open(config, engine, Some(&dir_state), start).unwrap();
@@ -8412,8 +8409,8 @@ fn the_runtime_follows_a_change_of_the_synchronizers_confirmation_timeout() {
     PARAMS_WRITER.with(|w| w.set(true));
     let name = unique("r-params");
     let (r, mut c, token) = authenticated(&name);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let start = c
         .sequencer_time(&r.member(), &synchronizer, Some(&token))
         .unwrap()
@@ -8470,7 +8467,7 @@ fn the_runtime_learns_the_keys_of_a_participant_that_joins_and_refuses_keys_nobo
         public_key::Key, PublicKey, SigningKeyUsage,
     };
     let (a, mut c, token) = authenticated(&unique("r-join-a"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let start = c
         .sequencer_time(&a.member(), &synchronizer, Some(&token))
         .unwrap()
@@ -8572,13 +8569,10 @@ fn the_runtime_learns_the_keys_of_a_participant_that_joins_and_refuses_keys_nobo
     assert_eq!(joiner.len(), 1, "{joiner:?}");
     assert_eq!(joiner[0].spki, b.encryption_spki());
     assert_eq!(joiner[0].fingerprint, b.encryption_fingerprint());
-    let p1 = &encryption[&var("CANTON_RS_MEMBER_P1")];
+    let p1 = &encryption[&var("OLTENRS_MEMBER_P1")];
     assert_eq!(p1.len(), 1, "{p1:?}");
     assert_eq!(p1[0].spki, p1_encryption_key(&mut c, &a, &token));
-    assert_eq!(
-        p1[0].fingerprint,
-        var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT")
-    );
+    assert_eq!(p1[0].fingerprint, var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"));
     assert!(
         !encryption.contains_key(&a.member()),
         "a participant does not encrypt for itself"
@@ -8598,10 +8592,10 @@ fn the_runtime_learns_the_keys_of_a_participant_that_joins_and_refuses_keys_nobo
 /// A TLS terminator on an ephemeral local port that forwards every connection to the sequencer's plaintext port. Returns its port.
 fn tls_terminator() -> u16 {
     use std::sync::Arc;
-    let cert_pem = std::fs::read(var("CANTON_RS_TLS_CERT")).unwrap();
-    let key_pem = std::fs::read(var("CANTON_RS_TLS_KEY")).unwrap();
-    let ca_pem = std::fs::read(var("CANTON_RS_TLS_CA")).unwrap();
-    let upstream = var("CANTON_RS_SEQUENCER_URL")
+    let cert_pem = std::fs::read(var("OLTENRS_TLS_CERT")).unwrap();
+    let key_pem = std::fs::read(var("OLTENRS_TLS_KEY")).unwrap();
+    let ca_pem = std::fs::read(var("OLTENRS_TLS_CA")).unwrap();
+    let upstream = var("OLTENRS_SEQUENCER_URL")
         .trim_start_matches("http://")
         .to_string();
     let (port_tx, port_rx) = std::sync::mpsc::channel();
@@ -8654,13 +8648,13 @@ fn tls_terminator() -> u16 {
 #[test]
 fn the_client_authenticates_and_calls_the_sequencer_over_tls() {
     use canton_participant::sequencer_connect::AuthKey;
-    let ca = std::fs::read_to_string(var("CANTON_RS_TLS_CA")).unwrap();
+    let ca = std::fs::read_to_string(var("OLTENRS_TLS_CA")).unwrap();
     let port = tls_terminator();
     let url = format!("https://localhost:{port}");
     // a participant registered over the plaintext port, then everything else over TLS
     let (r, _plain) = registered_participant(&unique("r-tls"));
     let mut c = SequencerConnect::connect_tls(&url, &ca, "localhost").expect("connect over TLS");
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     // unauthenticated calls, answered by the node
     assert_eq!(
         c.synchronizer_id().unwrap().physical_synchronizer_id,
@@ -8687,7 +8681,7 @@ fn the_client_authenticates_and_calls_the_sequencer_over_tls() {
 /// the TLS port all fail to connect or to call.
 #[test]
 fn the_client_refuses_a_server_it_cannot_authenticate_and_plaintext_on_a_tls_port() {
-    let ca = std::fs::read_to_string(var("CANTON_RS_TLS_CA")).unwrap();
+    let ca = std::fs::read_to_string(var("OLTENRS_TLS_CA")).unwrap();
     let port = tls_terminator();
     // the name does not match the certificate (it is valid for localhost and 127.0.0.1)
     let wrong_name =
@@ -8697,7 +8691,7 @@ fn the_client_refuses_a_server_it_cannot_authenticate_and_plaintext_on_a_tls_por
         "a certificate for another name is refused"
     );
     // a CA that did not sign the server's certificate
-    let other_ca = std::fs::read_to_string(var("CANTON_RS_TLS_OTHER_CA")).unwrap();
+    let other_ca = std::fs::read_to_string(var("OLTENRS_TLS_OTHER_CA")).unwrap();
     let untrusted =
         SequencerConnect::connect_tls(&format!("https://localhost:{port}"), &other_ca, "localhost");
     assert!(
@@ -8719,7 +8713,7 @@ fn the_client_refuses_a_server_it_cannot_authenticate_and_plaintext_on_a_tls_por
 
 /// The entries of the node's list of `kind` (`o2k`, `nsd`, `p2p`) in force now: each is the `|`-separated fields the console handler prints.
 fn node_topology(kind: &str) -> Vec<Vec<String>> {
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let name = format!("{}.topocmd", unique("topo"));
     std::fs::write(dir.join(format!("{name}.tmp")), kind).unwrap();
     std::fs::rename(dir.join(format!("{name}.tmp")), dir.join(&name)).unwrap();
@@ -8823,7 +8817,7 @@ fn send_and_answer_as_admin(
     now: i64,
 ) -> i64 {
     use canton_participant::{confirmation_wire as cw, sequencing_wire as sw};
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     c.send_async(&r.member(), &synchronizer, token, built.request.clone())
         .expect("the sequencer accepts the request");
     let mut from = now + 1;
@@ -8881,9 +8875,9 @@ fn the_official_mediator_approves_a_create_and_a_settle_the_submit_module_built(
     use canton_participant::value_forms::forms;
     let (r, mut c, token) = authenticated(&unique("r-submit-module"));
     let erin = host_party_and_vet_sample(&r, &mut c, &token, "erin", true);
-    let alice = var("CANTON_RS_ALICE");
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let package_id = var("CANTON_RS_SAMPLE_PACKAGE");
+    let alice = var("OLTENRS_ALICE");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let package_id = var("OLTENRS_SAMPLE_PACKAGE");
     let world = lf_eval::World::open(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../contracts/target/sample-contract.dar"),
@@ -8911,9 +8905,9 @@ fn the_official_mediator_approves_a_create_and_a_settle_the_submit_module_built(
     };
     let (arg, hash_arg) = forms(&types, &ty, &value).unwrap();
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -9000,9 +8994,9 @@ fn the_official_participant_confirms_an_exercise_that_creates_a_contract() {
     let (r, mut c, token) = authenticated(&unique("r-submit-xfer"));
     let erin = host_party_and_vet_sample(&r, &mut c, &token, "erin", true);
     let gwen = host_party_and_vet_sample(&r, &mut c, &token, "gwen", true);
-    let alice = var("CANTON_RS_ALICE");
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let package_id = var("CANTON_RS_SAMPLE_PACKAGE");
+    let alice = var("OLTENRS_ALICE");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let package_id = var("OLTENRS_SAMPLE_PACKAGE");
     let world = lf_eval::World::open(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../contracts/target/sample-contract.dar"),
@@ -9029,9 +9023,9 @@ fn the_official_participant_confirms_an_exercise_that_creates_a_contract() {
         ],
     };
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -9170,17 +9164,17 @@ fn the_official_participant_confirms_an_exercise_that_creates_a_contract() {
 fn the_official_participant_confirms_a_nested_exercise_in_one_view() {
     use canton_participant::submit::{build_create, Context, Create, Os, Peer, StoredContract};
     use canton_participant::value_forms::forms;
-    let package_id = var("CANTON_RS_CONFIRM_PACKAGE");
+    let package_id = var("OLTENRS_CONFIRM_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-nested"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
     let gwen = host_party_and_vet(&r, &mut c, &token, "gwen", true, &package_id);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let world = lf_eval::World::open(std::path::Path::new(&var("CANTON_RS_CONFIRM_DAR"))).unwrap();
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let world = lf_eval::World::open(std::path::Path::new(&var("OLTENRS_CONFIRM_DAR"))).unwrap();
     let types = lf_eval::typed_json::Types::new(&world);
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -9372,17 +9366,17 @@ fn the_official_participant_confirms_a_subtree_with_a_fetch_and_a_nested_create(
     use canton_participant::contract_wire::LfValue;
     use canton_participant::submit::{build_create, Context, Create, Os, Peer, StoredContract};
     use canton_participant::value_forms::forms;
-    let package_id = var("CANTON_RS_TREE_PACKAGE");
+    let package_id = var("OLTENRS_TREE_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-tree"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
     let gwen = host_party_and_vet(&r, &mut c, &token, "gwen", true, &package_id);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let world = lf_eval::World::open(std::path::Path::new(&var("CANTON_RS_TREE_DAR"))).unwrap();
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let world = lf_eval::World::open(std::path::Path::new(&var("OLTENRS_TREE_DAR"))).unwrap();
     let types = lf_eval::typed_json::Types::new(&world);
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -9563,13 +9557,13 @@ fn the_rust_participant_confirms_a_tree_p1_submits_as_a_fetch_view_and_a_touch_v
     use canton_participant::view_receive as vr;
     let name = unique("r-tree-recv");
     let (r, mut c, token) = authenticated(&name);
-    let packages = [var("CANTON_RS_TREE_PACKAGE")];
+    let packages = [var("OLTENRS_TREE_PACKAGE")];
     let erin = host_consortium_party_vetting(&r, &mut c, &token, "erin", &packages);
     let p1_keys = p1_signing_keys(&mut c, &r, &token);
-    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("CANTON_RS_MEMBER_M1"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("OLTENRS_MEMBER_M1"));
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |content: String| {
         let name = format!("{}.treecmd", unique("tc"));
         std::fs::write(dir.join(format!("{name}.tmp")), content).unwrap();
@@ -9589,7 +9583,7 @@ fn the_rust_participant_confirms_a_tree_p1_submits_as_a_fetch_view_and_a_touch_v
     );
     config.hosted_parties = vec![erin.clone()];
     let dir_state = state_dir(&name);
-    let engine = vc::Engine::load(std::path::Path::new(&var("CANTON_RS_TREE_DAR"))).unwrap();
+    let engine = vc::Engine::load(std::path::Path::new(&var("OLTENRS_TREE_DAR"))).unwrap();
     let mut runtime = rt::Runtime::open(config, engine, Some(&dir_state), start).unwrap();
     let id_of = |name: &str| {
         let l = log_line_with(&["SCF treecmd_done=", name]).expect("done");
@@ -9673,7 +9667,7 @@ fn the_rust_participant_confirms_a_tree_p1_submits_as_a_fetch_view_and_a_touch_v
         }
     }
     let fetch = fetch.expect("the fetch view is revealed to this participant");
-    let fetch_engine = vc::Engine::load(std::path::Path::new(&var("CANTON_RS_TREE_DAR"))).unwrap();
+    let fetch_engine = vc::Engine::load(std::path::Path::new(&var("OLTENRS_TREE_DAR"))).unwrap();
     assert!(vc::check_fetch_view(&fetch_engine, &fetch).is_ok());
     // negative controls: an actor that is no stakeholder, and a fetch that also consumes
     let mut stranger = fetch.clone();
@@ -9700,7 +9694,7 @@ fn the_rust_participant_confirms_a_tree_p1_submits_as_a_fetch_view_and_a_touch_v
         .unwrap()
         .preparation_time;
     let common = vr::revealed_common_metadata(&tree).unwrap();
-    let engine = vc::Engine::load(std::path::Path::new(&var("CANTON_RS_TREE_DAR"))).unwrap();
+    let engine = vc::Engine::load(std::path::Path::new(&var("OLTENRS_TREE_DAR"))).unwrap();
     let (_, positions) = vc::check_exercise_view_placed(&engine, &view, &common).unwrap();
     assert_eq!(
         positions,
@@ -9733,7 +9727,7 @@ fn send_and_answer_views(
     views: &[(Vec<Vec<bool>>, Vec<String>)],
 ) -> i64 {
     use canton_participant::{confirmation_wire as cw, sequencing_wire as sw};
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     c.send_async(&r.member(), &synchronizer, token, built.request.clone())
         .expect("the sequencer accepts the request");
     let mut from = now + 1;
@@ -9799,17 +9793,17 @@ fn send_and_answer_views(
 fn the_official_participant_confirms_a_subview_the_rust_participant_built() {
     use canton_participant::submit::{build_create, Context, Create, Os, Peer, StoredContract};
     use canton_participant::value_forms::forms;
-    let package_id = var("CANTON_RS_CONFIRM_PACKAGE");
+    let package_id = var("OLTENRS_CONFIRM_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-subview"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
     let gwen = host_party_and_vet(&r, &mut c, &token, "gwen", false, &package_id);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let world = lf_eval::World::open(std::path::Path::new(&var("CANTON_RS_CONFIRM_DAR"))).unwrap();
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let world = lf_eval::World::open(std::path::Path::new(&var("OLTENRS_CONFIRM_DAR"))).unwrap();
     let types = lf_eval::typed_json::Types::new(&world);
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -9978,17 +9972,17 @@ fn the_official_participant_confirms_a_subview_the_rust_participant_built() {
 fn the_official_participant_confirms_a_third_level_subview_the_rust_participant_built() {
     use canton_participant::submit::{build_create, Context, Create, Os, Peer, StoredContract};
     use canton_participant::value_forms::forms;
-    let package_id = var("CANTON_RS_DEPTH_PACKAGE");
+    let package_id = var("OLTENRS_DEPTH_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-depth"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
     let gwen = host_party_and_vet(&r, &mut c, &token, "gwen", false, &package_id);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let world = lf_eval::World::open(std::path::Path::new(&var("CANTON_RS_DEPTH_DAR"))).unwrap();
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let world = lf_eval::World::open(std::path::Path::new(&var("OLTENRS_DEPTH_DAR"))).unwrap();
     let types = lf_eval::typed_json::Types::new(&world);
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -10184,16 +10178,16 @@ fn the_official_participant_confirms_a_keyed_create_the_rust_participant_built()
     use canton_participant::contract_wire::LfValue;
     use canton_participant::submit::{build_create, Context, Create, NewKey, Os, Peer};
     use canton_participant::value_forms::forms;
-    let package_id = var("CANTON_RS_KEYED_PACKAGE");
+    let package_id = var("OLTENRS_KEYED_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-keyed"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let world = lf_eval::World::open(std::path::Path::new(&var("CANTON_RS_KEYED_DAR"))).unwrap();
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let world = lf_eval::World::open(std::path::Path::new(&var("OLTENRS_KEYED_DAR"))).unwrap();
     let types = lf_eval::typed_json::Types::new(&world);
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -10281,16 +10275,16 @@ fn the_official_participant_confirms_an_exercise_that_fetches_by_key_the_rust_pa
     use canton_participant::view_tree::{
         build_transaction, view_positions, Action, KeyUse, Transaction,
     };
-    let package_id = var("CANTON_RS_KEYED_PACKAGE");
+    let package_id = var("OLTENRS_KEYED_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-bykey"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let world = lf_eval::World::open(std::path::Path::new(&var("CANTON_RS_KEYED_DAR"))).unwrap();
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let world = lf_eval::World::open(std::path::Path::new(&var("OLTENRS_KEYED_DAR"))).unwrap();
     let types = lf_eval::typed_json::Types::new(&world);
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -10448,16 +10442,16 @@ fn the_official_participant_confirms_an_exercise_through_an_interface_the_rust_p
     use canton_participant::submit::{build_create, Context, Create, Os, Peer, StoredContract};
     use canton_participant::value_forms::forms;
     use canton_participant::view_tree::{build_transaction, view_positions, Action, Transaction};
-    let package_id = var("CANTON_RS_IFACE_PACKAGE");
+    let package_id = var("OLTENRS_IFACE_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-iface"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let world = lf_eval::World::open(std::path::Path::new(&var("CANTON_RS_IFACE_DAR"))).unwrap();
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let world = lf_eval::World::open(std::path::Path::new(&var("OLTENRS_IFACE_DAR"))).unwrap();
     let types = lf_eval::typed_json::Types::new(&world);
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -10579,9 +10573,9 @@ fn the_official_participant_confirms_a_splice_exercise_the_rust_participant_buil
     use canton_participant::view_tree::{
         build_transaction, view_positions, Action, NewContract, Transaction,
     };
-    let dar = var("CANTON_RS_SPLICE_DAR");
+    let dar = var("OLTENRS_SPLICE_DAR");
     let updates: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(std::path::Path::new(&var("CANTON_RS_SPLICE_UPDATES"))).unwrap(),
+        &std::fs::read_to_string(std::path::Path::new(&var("OLTENRS_SPLICE_UPDATES"))).unwrap(),
     )
     .unwrap();
     let updates = updates["transactions"].as_array().unwrap();
@@ -10591,11 +10585,11 @@ fn the_official_participant_confirms_a_splice_exercise_the_rust_participant_buil
     let all_packages = world.package_ids();
     let dso = host_party_and_vet_all(&r, &mut c, &token, "dso", true, &all_packages);
     let sv = host_party_and_vet_all(&r, &mut c, &token, "sv", true, &all_packages);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -10839,9 +10833,9 @@ fn the_official_participant_confirms_recorded_splice_transactions_the_rust_parti
         build_transaction, view_positions, Action, NewContract, Transaction,
     };
     use std::collections::BTreeMap;
-    let dar = var("CANTON_RS_SPLICE_DAR");
+    let dar = var("OLTENRS_SPLICE_DAR");
     let updates: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(std::path::Path::new(&var("CANTON_RS_SPLICE_UPDATES"))).unwrap(),
+        &std::fs::read_to_string(std::path::Path::new(&var("OLTENRS_SPLICE_UPDATES"))).unwrap(),
     )
     .unwrap();
     let updates = updates["transactions"].as_array().unwrap();
@@ -10866,11 +10860,11 @@ fn the_official_participant_confirms_recorded_splice_transactions_the_rust_parti
     };
     let official_provider = party_named("app_provider_");
     let official_user = party_named("app_user_");
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -10918,7 +10912,7 @@ fn the_official_participant_confirms_recorded_splice_transactions_the_rust_parti
     // the replay moves its own clock: each recorded transaction happens at its recorded time plus a constant, which runs up to an hour ahead of the
     // sequencer's. The synchronizer has to allow that difference between a request's ledger time and its record time
     {
-        let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+        let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
         let file = format!("{}.paramscmd", unique("pc"));
         std::fs::write(dir.join(format!("{file}.tmp")), "ledgertime,7200").unwrap();
         std::fs::rename(dir.join(format!("{file}.tmp")), dir.join(&file)).unwrap();
@@ -11623,7 +11617,7 @@ fn the_official_participant_confirms_recorded_splice_transactions_the_rust_parti
     }
     // the tolerance back to the synchronizer's default: the other tests expect it
     {
-        let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+        let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
         let file = format!("{}.paramscmd", unique("pc"));
         std::fs::write(dir.join(format!("{file}.tmp")), "ledgertime,60").unwrap();
         std::fs::rename(dir.join(format!("{file}.tmp")), dir.join(&file)).unwrap();
@@ -11648,9 +11642,9 @@ fn the_official_participant_confirms_recorded_splice_transactions_the_rust_parti
 fn the_rust_participant_confirms_splice_transactions_the_official_participant_submits() {
     use canton_participant::value_forms::forms;
     let _ = forms;
-    let dar = var("CANTON_RS_SPLICE_DAR");
+    let dar = var("OLTENRS_SPLICE_DAR");
     let updates: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(var("CANTON_RS_SPLICE_UPDATES")).unwrap())
+        serde_json::from_str(&std::fs::read_to_string(var("OLTENRS_SPLICE_UPDATES")).unwrap())
             .unwrap();
     let updates = updates["transactions"].as_array().unwrap();
     let world = lf_eval::World::open(std::path::Path::new(&dar)).unwrap();
@@ -11660,8 +11654,8 @@ fn the_rust_participant_confirms_splice_transactions_the_official_participant_su
     let dso = host_consortium_party_vetting(&r, &mut c, &token, "dso", &packages);
     let sv = host_consortium_party_vetting(&r, &mut c, &token, "sv", &packages);
     let p1_keys = p1_signing_keys(&mut c, &r, &token);
-    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("CANTON_RS_MEMBER_M1"));
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("OLTENRS_MEMBER_M1"));
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let start = c
         .sequencer_time(&r.member(), &synchronizer, Some(&token))
         .unwrap()
@@ -11872,16 +11866,16 @@ fn the_official_participant_confirms_a_rename_of_a_keyed_contract_the_rust_parti
     use canton_participant::view_tree::{
         build_transaction, view_positions, Action, NewContract, Transaction,
     };
-    let package_id = var("CANTON_RS_KEYED_PACKAGE");
+    let package_id = var("OLTENRS_KEYED_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-rename"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let world = lf_eval::World::open(std::path::Path::new(&var("CANTON_RS_KEYED_DAR"))).unwrap();
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let world = lf_eval::World::open(std::path::Path::new(&var("OLTENRS_KEYED_DAR"))).unwrap();
     let types = lf_eval::typed_json::Types::new(&world);
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -12055,16 +12049,16 @@ fn the_official_participant_confirms_an_exercise_that_looks_a_key_up_the_rust_pa
     use canton_participant::view_tree::{
         build_transaction, view_positions, Action, KeyUse, Transaction,
     };
-    let package_id = var("CANTON_RS_LOOKUP_PACKAGE");
+    let package_id = var("OLTENRS_LOOKUP_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-lookup"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let world = lf_eval::World::open(std::path::Path::new(&var("CANTON_RS_LOOKUP_DAR"))).unwrap();
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let world = lf_eval::World::open(std::path::Path::new(&var("OLTENRS_LOOKUP_DAR"))).unwrap();
     let types = lf_eval::typed_json::Types::new(&world);
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -12340,16 +12334,16 @@ fn the_official_participant_confirms_an_exercise_whose_try_block_rolled_back_a_c
     use canton_participant::submit::{build_create, Context, Create, Os, Peer, StoredContract};
     use canton_participant::value_forms::forms;
     use canton_participant::view_tree::{build_transaction, view_positions, Action, Transaction};
-    let package_id = var("CANTON_RS_LOOKUP_PACKAGE");
+    let package_id = var("OLTENRS_LOOKUP_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-lookup"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let world = lf_eval::World::open(std::path::Path::new(&var("CANTON_RS_LOOKUP_DAR"))).unwrap();
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let world = lf_eval::World::open(std::path::Path::new(&var("OLTENRS_LOOKUP_DAR"))).unwrap();
     let types = lf_eval::typed_json::Types::new(&world);
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -12475,17 +12469,17 @@ fn the_official_participant_confirms_an_exercise_whose_try_block_rolled_back_a_c
 fn the_official_participant_confirms_a_view_inside_a_rollback_the_rust_participant_built() {
     use canton_participant::submit::{build_create, Context, Create, Os, Peer, StoredContract};
     use canton_participant::value_forms::forms;
-    let package_id = var("CANTON_RS_LOOKUP_PACKAGE");
+    let package_id = var("OLTENRS_LOOKUP_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-rbview"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
     let gwen = host_party_and_vet(&r, &mut c, &token, "gwen", false, &package_id);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let world = lf_eval::World::open(std::path::Path::new(&var("CANTON_RS_LOOKUP_DAR"))).unwrap();
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let world = lf_eval::World::open(std::path::Path::new(&var("OLTENRS_LOOKUP_DAR"))).unwrap();
     let types = lf_eval::typed_json::Types::new(&world);
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -12660,17 +12654,17 @@ fn the_official_participant_confirms_a_view_inside_a_rollback_the_rust_participa
 fn the_official_participant_confirms_a_fetch_through_an_interface_the_rust_participant_built() {
     use canton_participant::submit::{build_create, Context, Create, Os, Peer, StoredContract};
     use canton_participant::value_forms::forms;
-    let package_id = var("CANTON_RS_LOOKUP_PACKAGE");
+    let package_id = var("OLTENRS_LOOKUP_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-ifetch"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
     let gwen = host_party_and_vet(&r, &mut c, &token, "gwen", false, &package_id);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let world = lf_eval::World::open(std::path::Path::new(&var("CANTON_RS_LOOKUP_DAR"))).unwrap();
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let world = lf_eval::World::open(std::path::Path::new(&var("OLTENRS_LOOKUP_DAR"))).unwrap();
     let types = lf_eval::typed_json::Types::new(&world);
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -12838,16 +12832,16 @@ fn the_official_participant_confirms_a_create_that_comes_after_a_rollback_the_ru
     use canton_participant::submit::{build_create, Context, Create, Os, Peer, StoredContract};
     use canton_participant::value_forms::forms;
     use canton_participant::view_tree::{build_transaction, view_positions, Action, Transaction};
-    let package_id = var("CANTON_RS_LOOKUP_PACKAGE");
+    let package_id = var("OLTENRS_LOOKUP_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-rbseq"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let world = lf_eval::World::open(std::path::Path::new(&var("CANTON_RS_LOOKUP_DAR"))).unwrap();
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let world = lf_eval::World::open(std::path::Path::new(&var("OLTENRS_LOOKUP_DAR"))).unwrap();
     let types = lf_eval::typed_json::Types::new(&world);
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -12993,8 +12987,8 @@ fn the_official_participant_confirms_an_interface_of_another_package_the_rust_pa
     use canton_participant::submit::{build_create, Context, Create, Os, Peer, StoredContract};
     use canton_participant::value_forms::forms;
     use canton_participant::view_tree::{build_transaction, view_positions, Action, Transaction};
-    let package_id = var("CANTON_RS_XIFACE_PACKAGE");
-    let iface_package = var("CANTON_RS_IFACE_PACKAGE");
+    let package_id = var("OLTENRS_XIFACE_PACKAGE");
+    let iface_package = var("OLTENRS_IFACE_PACKAGE");
     let (r, mut c, token) = authenticated(&unique("r-submit-xiface"));
     let erin = host_party_and_vet_all(
         &r,
@@ -13004,13 +12998,13 @@ fn the_official_participant_confirms_an_interface_of_another_package_the_rust_pa
         true,
         &[package_id.clone(), iface_package.clone()],
     );
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let world = lf_eval::World::open(std::path::Path::new(&var("CANTON_RS_XIFACE_DAR"))).unwrap();
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let world = lf_eval::World::open(std::path::Path::new(&var("OLTENRS_XIFACE_DAR"))).unwrap();
     let types = lf_eval::typed_json::Types::new(&world);
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let me = Peer {
         member: r.member(),
@@ -13175,7 +13169,7 @@ fn encryption_key_of(
 ) -> (String, Vec<u8>) {
     use canton_proto::com::digitalasset::canton::crypto::v30::public_key::Key;
     let state = c
-        .download_topology_state(&r.member(), &var("CANTON_RS_EXPECT_SYNCHRONIZER"), token)
+        .download_topology_state(&r.member(), &var("OLTENRS_EXPECT_SYNCHRONIZER"), token)
         .unwrap();
     downloaded::decode(&state)
         .iter()
@@ -13206,17 +13200,17 @@ fn the_official_participant_confirms_a_parent_view_that_states_the_key_of_its_su
     use canton_participant::view_tree::{
         build_transaction, view_positions, Action, KeyUse, Transaction,
     };
-    let package_id = var("CANTON_RS_KEYSUB_PACKAGE");
-    let dave = var("CANTON_RS_DAVE");
+    let package_id = var("OLTENRS_KEYSUB_PACKAGE");
+    let dave = var("OLTENRS_DAVE");
     let (r, mut c, token) = authenticated(&unique("r-keysub"));
     let erin = host_party_and_vet(&r, &mut c, &token, "erin", true, &package_id);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let world = lf_eval::World::open(std::path::Path::new(&var("CANTON_RS_KEYSUB_DAR"))).unwrap();
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let world = lf_eval::World::open(std::path::Path::new(&var("OLTENRS_KEYSUB_DAR"))).unwrap();
     let types = lf_eval::typed_json::Types::new(&world);
     let p1 = Peer {
-        member: var("CANTON_RS_MEMBER_P1"),
+        member: var("OLTENRS_MEMBER_P1"),
         encryption_spki: p1_encryption_key(&mut c, &r, &token),
-        fingerprint: var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT"),
+        fingerprint: var("OLTENRS_P1_ENCRYPTION_FINGERPRINT"),
     };
     let (p2_member, p2_spki) = encryption_key_of(&mut c, &r, &token, "PAR::p2::");
     let p2 = Peer {
@@ -13282,7 +13276,7 @@ fn the_official_participant_confirms_a_parent_view_that_states_the_key_of_its_su
     };
     // dave's Shared (observer erin), created by p2; its created event blob is the instance the view carries
     let tag = unique("tag");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let file = format!("{}.keysubcmd", unique("keysub"));
     std::fs::write(
         dir.join(format!("{file}.tmp")),
@@ -13407,10 +13401,10 @@ fn the_official_participant_confirms_a_parent_view_that_states_the_key_of_its_su
 /// U-31 (S-G11-001), the JVM reference: what an official participant reports when **another official participant vetoes** its command. `fay`
 /// (p1) owns an `AssetHolding` whose bank `gus` signed while p1 hosted him; then `gus` is re-hosted so that only p2 confirms for him, and p2
 /// never saw the contract. p1 submits `fay`'s `Transfer` over its JSON API; p2 refuses (it does not know the contract), the mediator rejects,
-/// and p1 answers the HTTP call with an error and records a failed completion. Both are printed and written to `CANTON_RS_WORK_DIR/u31-jvm.json`.
+/// and p1 answers the HTTP call with an error and records a failed completion. Both are printed and written to `OLTENRS_WORK_DIR/u31-jvm.json`.
 #[test]
 fn an_official_participant_reports_the_veto_of_another_as_a_failed_completion() {
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let file = format!("{}.vetocmd", unique("veto"));
     std::fs::write(
         dir.join(format!("{file}.tmp")),
@@ -13449,7 +13443,7 @@ fn an_official_participant_reports_the_veto_of_another_as_a_failed_completion() 
     assert_eq!(status, 200, "{answer}");
     let command_id = unique("u31-transfer");
     let body = serde_json::json!({
-        "commands": [{"ExerciseCommand": {"templateId": format!("{}:AssetHolding:AssetHolding", var("CANTON_RS_SAMPLE_PACKAGE")), "contractId": cid, "choice": "Transfer", "choiceArgument": {"newOwner": gus}}}],
+        "commands": [{"ExerciseCommand": {"templateId": format!("{}:AssetHolding:AssetHolding", var("OLTENRS_SAMPLE_PACKAGE")), "contractId": cid, "choice": "Transfer", "choiceArgument": {"newOwner": gus}}}],
         "commandId": command_id, "actAs": [fay], "userId": "participant_admin"
     });
     let (status, error) = p1_http("POST", "/v2/commands/submit-and-wait", Some(&body));
@@ -13493,7 +13487,7 @@ fn an_official_participant_reports_the_veto_of_another_as_a_failed_completion() 
     );
     let record = serde_json::json!({"submit": {"status": status, "body": error}, "completion": ours[0], "hosting": hosting});
     std::fs::write(
-        std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("u31-jvm.json"),
+        std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("u31-jvm.json"),
         serde_json::to_string_pretty(&record).unwrap(),
     )
     .unwrap();
@@ -13515,7 +13509,7 @@ fn next_commitment(
     Vec<i64>,
 ) {
     use canton_participant::{acs_commitment, sequencing_wire as sw};
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let mut at = from;
     let mut requests = Vec::new();
     let patience = std::time::Instant::now() + std::time::Duration::from_secs(150);
@@ -13551,8 +13545,8 @@ fn next_commitment(
 /// Whether p1's matcher logged `run`'s commitment for the period `(from, to)` as correct (or raised a mismatch for it), polling up to
 /// two minutes; gives p1 the event after the next boundary that makes its checkpoint.
 fn p1_judged_period(run: &CommitmentRun, from: i64, to: i64) -> Option<bool> {
-    let alice = var("CANTON_RS_ALICE");
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let alice = var("OLTENRS_ALICE");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     wait_past_next_minute(3);
     let name = format!("{}.submit", unique("submit"));
     std::fs::write(
@@ -13608,9 +13602,9 @@ fn commitments_over_two_periods_agree_with_p1_in_both_directions() {
     use canton_participant::acs_commitment::{AcsCommitmentTracker, PeriodVerdict};
     use canton_participant::lthash;
     let mut run = rust_gets_a_commitment(&unique("r-cmt-periods"));
-    let alice = var("CANTON_RS_ALICE");
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let p1 = var("CANTON_RS_MEMBER_P1")
+    let alice = var("OLTENRS_ALICE");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let p1 = var("OLTENRS_MEMBER_P1")
         .trim_start_matches("PAR::")
         .to_string();
     let keys = p1_signing_keys(&mut run.connection, &run.identity, &run.token);
@@ -13648,7 +13642,7 @@ fn commitments_over_two_periods_agree_with_p1_in_both_directions() {
         "p1 finds the period A commitment correct"
     );
     // period B: a second shared contract, created after period A ended
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let name = format!("{}.submit", unique("submit"));
     std::fs::write(
         dir.join(format!("{name}.tmp")),
@@ -13745,18 +13739,18 @@ fn runtime_acs_commitment_matches_official_p1() {
     use canton_participant::acs_commitment::PeriodVerdict;
     let name = unique("r-cmt-rt");
     let (r, mut c, token) = authenticated(&name);
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let before_hosting = c
         .sequencer_time(&r.member(), &synchronizer, Some(&token))
         .unwrap()
         .unwrap();
     let erin = host_consortium_party(&r, &mut c, &token, "erin");
-    let p1_uid = var("CANTON_RS_MEMBER_P1")
+    let p1_uid = var("OLTENRS_MEMBER_P1")
         .trim_start_matches("PAR::")
         .to_string();
     let p1_keys = p1_signing_keys(&mut c, &r, &token);
-    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("CANTON_RS_MEMBER_M1"));
-    let alice = var("CANTON_RS_ALICE");
+    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("OLTENRS_MEMBER_M1"));
+    let alice = var("OLTENRS_ALICE");
     let dir_state = state_dir(&name);
     let mut config = runtime_config(
         &r,
@@ -13777,7 +13771,7 @@ fn runtime_acs_commitment_matches_official_p1() {
         "runtime learned consortium hosting for {erin}: {steps:#?}"
     );
 
-    let dir = std::path::Path::new(&var("CANTON_RS_WORK_DIR")).join("authorize");
+    let dir = std::path::Path::new(&var("OLTENRS_WORK_DIR")).join("authorize");
     let command = |extension: &str, content: String| {
         let fname = format!("{}.{extension}", unique(extension));
         std::fs::write(dir.join(format!("{fname}.tmp")), content).unwrap();
@@ -13952,7 +13946,7 @@ fn runtime_acs_commitment_matches_official_p1() {
                 sw::submission_request_to_groups(
                     &r.member(),
                     &unique("acs-cmt-bad"),
-                    &[(vec![var("CANTON_RS_MEMBER_P1")], msg)],
+                    &[(vec![var("OLTENRS_MEMBER_P1")], msg)],
                     now_ts + 60_000_000,
                 ),
                 &r.signing_key,
@@ -14009,8 +14003,8 @@ fn build_sample_create_envelopes(
     erin: &str,
     mutation: DifferentialMutation,
 ) -> BuiltSampleSubmission {
-    let alice = var("CANTON_RS_ALICE");
-    let p1_uid = var("CANTON_RS_MEMBER_P1")
+    let alice = var("OLTENRS_ALICE");
+    let p1_uid = var("OLTENRS_MEMBER_P1")
         .trim_start_matches("PAR::")
         .to_string();
     build_sample_create_envelopes_for(r, c, token, erin, &alice, &p1_uid, true, mutation)
@@ -14033,11 +14027,11 @@ fn build_sample_create_envelopes_for(
     use canton_participant::contract_id as ci;
     use canton_participant::contract_wire::{authentication_data, ContractInstance, LfValue};
     use canton_participant::{confirmation_wire as cw, merkle_wire as mw, view_message as vm};
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
-    let alice = var("CANTON_RS_ALICE");
-    let package_id = var("CANTON_RS_SAMPLE_PACKAGE");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
+    let alice = var("OLTENRS_ALICE");
+    let package_id = var("OLTENRS_SAMPLE_PACKAGE");
     let p1_key = include_p1_recipient.then(|| p1_encryption_key(c, r, token));
-    let p1_fp = var("CANTON_RS_P1_ENCRYPTION_FINGERPRINT");
+    let p1_fp = var("OLTENRS_P1_ENCRYPTION_FINGERPRINT");
     let now = c
         .sequencer_time(&r.member(), &synchronizer, Some(token))
         .unwrap()
@@ -14218,10 +14212,10 @@ fn build_sample_create_envelopes_for(
     let mut enc_targets = vec![r.member()];
     if include_p1_recipient {
         envelopes.push((
-            vec![mediator, var("CANTON_RS_MEMBER_P1")],
+            vec![mediator, var("OLTENRS_MEMBER_P1")],
             cw::root_hash_message(&full.root_hash, &synchronizer, now),
         ));
-        enc_targets.push(var("CANTON_RS_MEMBER_P1"));
+        enc_targets.push(var("OLTENRS_MEMBER_P1"));
     }
     envelopes.push((enc_targets, encrypted));
     BuiltSampleSubmission {
@@ -14247,7 +14241,7 @@ fn send_and_receive_runtime_steps(
     submission: DifferentialSubmission<'_>,
 ) -> (i64, rt::Step, Option<rt::Step>) {
     use canton_participant::sequencing_wire as sw;
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let message_id = unique("diff");
     let req = sw::submission_request_to_groups(
         &r.member(),
@@ -14330,14 +14324,14 @@ fn mutated_requests_match_official_p1_verdicts() {
             "{label}: m1 logged {count} Phase 5 response(s) for request={req_iso}, expected >= {min_count}"
         );
     };
-    let synchronizer = var("CANTON_RS_EXPECT_SYNCHRONIZER");
+    let synchronizer = var("OLTENRS_EXPECT_SYNCHRONIZER");
     let before_hosting = c
         .sequencer_time(&r.member(), &synchronizer, Some(&token))
         .unwrap()
         .unwrap();
     let erin = host_party_and_vet_sample(&r, &mut c, &token, "erin", true);
     let p1_keys = p1_signing_keys(&mut c, &r, &token);
-    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("CANTON_RS_MEMBER_M1"));
+    let mediator_keys = signing_keys_of(&mut c, &r, &token, &var("OLTENRS_MEMBER_M1"));
     let dir_state = state_dir(&name);
     let mut config = runtime_config(
         &r,
@@ -14408,7 +14402,7 @@ fn mutated_requests_match_official_p1_verdicts() {
         "both runtime and observer_rt must learn party hosting for {erin}"
     );
     // Switch observer identity to official `p1` (co-host of `erin`, non-submitter for `r`'s requests) after sequencer download.
-    observer_rt.config.member = var("CANTON_RS_MEMBER_P1");
+    observer_rt.config.member = var("OLTENRS_MEMBER_P1");
 
     let mut cursor = runtime.cursor() + 1;
 

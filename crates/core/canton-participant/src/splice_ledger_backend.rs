@@ -1,7 +1,7 @@
 //! Participant Ledger API v2 backend client for [`SpliceAppRuntime`](crate::splice_apps::SpliceAppRuntime) (`S-SPL-037`).
 //!
 //! Connects a Splice application server (`SV`, `Validator`, `Wallet`, `Automation`, `Scan`, and Token
-//! Standard `/registry/*`) to an external participant node (`canton-rs json-api` or Canton 3.7.2 JVM)
+//! Standard `/registry/*`) to an external participant node (`oltenrs json-api` or Canton 3.7.2 JVM)
 //! over HTTP/1.1 JSON Ledger API v2 without adding external HTTP client dependencies.
 //!
 //! Responsibilities:

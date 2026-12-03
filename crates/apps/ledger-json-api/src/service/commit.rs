@@ -234,9 +234,9 @@ impl ExecutionService {
                 }
 
                 let salt: [u8; 32] =
-                    sha2::Sha256::digest(format!("canton-rs:v12-salt:{next}").as_bytes()).into();
+                    sha2::Sha256::digest(format!("oltenrs:v12-salt:{next}").as_bytes()).into();
                 let disc: [u8; 32] =
-                    sha2::Sha256::digest(format!("canton-rs:v12-disc:{next}").as_bytes()).into();
+                    sha2::Sha256::digest(format!("oltenrs:v12-disc:{next}").as_bytes()).into();
                 (next, salt, disc)
             };
 
@@ -308,7 +308,7 @@ impl ExecutionService {
 
             if let Some((cid, meta)) = build_v12() {
                 // [CANTON-NOTE: SEMANTICS] A simulation-mode contract's salt exists nowhere but in its blob; the scan history gets it (as the
-                // protocol mode writes the salt of a contract its node holds) so `canton-rs scan serve` can state the same blob (U-25).
+                // protocol mode writes the salt of a contract its node holds) so `oltenrs scan serve` can state the same blob (U-25).
                 if let Some(recorder) = &recorder {
                     recorder.note_created_at(&cid, created_at_micros);
                     if let Err(e) = recorder.note_authentication(

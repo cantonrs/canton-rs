@@ -270,7 +270,7 @@ fn start_in(dir: &std::path::Path, port: u16) -> Running {
 
 #[test]
 fn a_restarted_sequencer_serves_the_members_the_topology_gives() {
-    let dir = std::env::temp_dir().join(format!("canton-rs-registry-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("oltenrs-registry-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()

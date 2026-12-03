@@ -1,5 +1,5 @@
 //! `rust-sequencer <address> [name] [state dir]`: serves the sequencer's connect API (G6, S-NET-037) until it is killed. The same server is
-//! `canton-rs sequencer run` (G11); the code is [`canton_sequencer_server::cli::run`].
+//! `oltenrs sequencer run` (G11); the code is [`canton_sequencer_server::cli::run`].
 fn main() {
     let address: std::net::SocketAddr = std::env::args()
         .nth(1)

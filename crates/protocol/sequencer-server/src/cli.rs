@@ -1,4 +1,4 @@
-//! The command line of the Rust sequencer, shared by the `rust-sequencer` binary and `canton-rs sequencer run` (G11: one executable with
+//! The command line of the Rust sequencer, shared by the `rust-sequencer` binary and `oltenrs sequencer run` (G11: one executable with
 //! the real role in it). Everything but the three positional values is read from the `RUST_SEQUENCER_*` environment variables.
 /// Serves the sequencer on `address` as the synchronizer `name` until it is stopped (SIGINT or SIGTERM). With a state directory (or
 /// `RUST_SEQUENCER_STATE_DIR`) the keys, the members, the topology and the events survive a restart. The `READY ...` lines go to `out`.
@@ -44,22 +44,22 @@ pub fn run_in(
             .map_err(|e| format!("the predecessor's state directory: {e}"))?;
         out(&format!("READY successor serial={serial} of {predecessor}"));
     }
-    let admin_address = std::env::var("CANTON_RS_SEQUENCER_ADMIN_BIND")
+    let admin_address = std::env::var("OLTENRS_SEQUENCER_ADMIN_BIND")
         .ok()
         .filter(|v| !v.trim().is_empty())
         .map(|s| {
             s.parse::<std::net::SocketAddr>()
-                .map_err(|e| format!("CANTON_RS_SEQUENCER_ADMIN_BIND ({s}): {e}"))
+                .map_err(|e| format!("OLTENRS_SEQUENCER_ADMIN_BIND ({s}): {e}"))
         })
         .transpose()?;
-    let official_pg_url = std::env::var("CANTON_RS_OFFICIAL_SEQUENCER_PG_URL")
+    let official_pg_url = std::env::var("OLTENRS_OFFICIAL_SEQUENCER_PG_URL")
         .ok()
         .filter(|v| !v.trim().is_empty());
     let seeded_official = match &official_pg_url {
         Some(url) => {
             let target =
                 canton_participant::pgconn::PgTarget::from_url_or_jdbc(url, None, None, None)
-                    .map_err(|e| format!("CANTON_RS_OFFICIAL_SEQUENCER_PG_URL: {e}"))?;
+                    .map_err(|e| format!("OLTENRS_OFFICIAL_SEQUENCER_PG_URL: {e}"))?;
             let mut client = canton_participant::pgconn::connect(&target)
                 .map_err(|e| format!("official sequencer database: {e}"))?;
             client
@@ -197,10 +197,10 @@ pub fn run_in(
         external_mediator: std::env::var("RUST_SEQUENCER_EXTERNAL_MEDIATOR")
             .is_ok_and(|v| v == "1"),
         shutdown: Some(stop),
-        metrics_address: std::env::var("CANTON_RS_SEQUENCER_METRICS_BIND")
+        metrics_address: std::env::var("OLTENRS_SEQUENCER_METRICS_BIND")
             .ok()
             .and_then(|s| s.parse().ok()),
-        // the administration services (CANTON_RS_SEQUENCER_ADMIN_BIND): not on the public port
+        // the administration services (OLTENRS_SEQUENCER_ADMIN_BIND): not on the public port
         admin_address,
     };
     runtime

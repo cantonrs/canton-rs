@@ -1,7 +1,7 @@
 //! Party identifiers of the in-process Splice services and the hash purpose of a signed protocol message.
 //!
 //! [CANTON-NOTE: WHY] The participant's topology state (authorization, serials, effective times) lives in `topology_state`; this module only
-//! names parties (`identifier::namespace`) for `splice` and `canton-rs splice`.
+//! names parties (`identifier::namespace`) for `splice` and `oltenrs splice`.
 
 use std::fmt;
 

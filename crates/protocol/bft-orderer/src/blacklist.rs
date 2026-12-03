@@ -1,6 +1,7 @@
 //! The leader selection policy of the official orderer: a leader whose segment needed a view change is kept off the leader list for a number of epochs.
 //! From `core/modules/output/leaders` (`BlacklistLeaderSelectionPolicy`, `…State`, `BlacklistStatus`) and `framework/data/topology/BlacklistLeaderSelectionPolicyConfig`
-//! with the defaults of `SequencingParameters` (linear penalty capped at 250 epochs, at most `f = (n - 1) / 3` nodes blacklisted at once). `doc/slices/UNRESOLVED.md` U-52.
+//! with every configuration of `BlacklistLeaderSelectionPolicyConfig` (default: linear penalty capped at 250 epochs, at most `f = (n - 1) / 3` nodes
+//! blacklisted at once; U-74 S9). `doc/slices/UNRESOLVED.md` U-52.
 use crate::epoch::leaders_of_epoch;
 use crate::topology::EpochInfo;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,11 +25,103 @@ enum HowEpochWent {
     DidNotParticipate,
 }
 
-/// `HowLongToBlacklist.Linear(maximumEpochBlacklisted)`: `failedEpochSoFar` epochs, at most the maximum.
-const DEFAULT_MAXIMUM_EPOCHS_BLACKLISTED: i64 = 250;
+/// The default maximum of `HowLongToBlacklist.Linear` (`SequencingParameters.DefaultLeaderSelectionPolicyConfig`).
+pub const DEFAULT_MAXIMUM_EPOCHS_BLACKLISTED: i64 = 250;
 
-fn update_left_until_next_trial(left: i64) -> i64 {
-    left.min(DEFAULT_MAXIMUM_EPOCHS_BLACKLISTED)
+/// `BlacklistLeaderSelectionPolicyConfig.HowLongToBlacklist` (`BlacklistLeaderSelectionPolicyConfig.scala:100-230`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HowLongToBlacklist {
+    /// `failedEpochSoFar` epochs, at most the maximum.
+    Linear {
+        maximum: Option<i64>,
+    },
+    /// `slope * failedEpochSoFar + initialValue` epochs, at most the maximum.
+    LinearWithParameters {
+        maximum: Option<i64>,
+        slope: i64,
+        initial_value: i64,
+    },
+    /// `2^failedEpochSoFar + initialValue` epochs, at most the maximum.
+    Exponential {
+        maximum: Option<i64>,
+        initial_value: i64,
+    },
+    NoBlacklisting,
+}
+
+/// `BlacklistLeaderSelectionPolicyConfig.HowManyCanWeBlacklist`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HowManyCanWeBlacklist {
+    /// `f = (n - 1) / 3` of the epoch's topology.
+    NumFaultsTolerated,
+    NoBlacklisting,
+}
+
+/// `BlacklistLeaderSelectionPolicyConfig`: part of the synchronizer's dynamic sequencing parameters (U-74 S9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlacklistConfig {
+    pub how_long: HowLongToBlacklist,
+    pub how_many: HowManyCanWeBlacklist,
+}
+
+impl Default for BlacklistConfig {
+    /// `DefaultLeaderSelectionPolicyConfig`: linear, capped at 250 epochs, at most `f` nodes.
+    fn default() -> Self {
+        Self {
+            how_long: HowLongToBlacklist::Linear {
+                maximum: Some(DEFAULT_MAXIMUM_EPOCHS_BLACKLISTED),
+            },
+            how_many: HowManyCanWeBlacklist::NumFaultsTolerated,
+        }
+    }
+}
+
+impl HowLongToBlacklist {
+    /// `updateLeftUntilNextTrial`: the epochs left, at most the maximum (none for `NoBlacklisting`).
+    fn update_left_until_next_trial(self, left: i64) -> i64 {
+        match self {
+            Self::Linear { maximum }
+            | Self::LinearWithParameters { maximum, .. }
+            | Self::Exponential { maximum, .. } => maximum.unwrap_or(left).min(left),
+            Self::NoBlacklisting => 0,
+        }
+    }
+
+    /// `punishNodeThatFailed`.
+    ///
+    /// [CANTON-NOTE: SEMANTICS] The official arithmetic is on `Long`: `LinearWithParameters` wraps on overflow, `Exponential` computes `2^x` in
+    /// floating point capped at `Long.MaxValue` and turns a negative sum into `Long.MaxValue` (`fixOverflow`); here the same results come from
+    /// integer operations.
+    fn punish(self, failed_epochs_so_far: i64) -> Option<Status> {
+        let left = match self {
+            Self::Linear { .. } => failed_epochs_so_far,
+            Self::LinearWithParameters {
+                slope,
+                initial_value,
+                ..
+            } => slope
+                .wrapping_mul(failed_epochs_so_far)
+                .wrapping_add(initial_value),
+            Self::Exponential { initial_value, .. } => {
+                let pow = match failed_epochs_so_far {
+                    x if x < 0 => 0,
+                    x if x >= 63 => i64::MAX,
+                    x => 1i64 << x,
+                };
+                let sum = pow.wrapping_add(initial_value);
+                if sum < 0 {
+                    i64::MAX
+                } else {
+                    sum
+                }
+            }
+            Self::NoBlacklisting => return None,
+        };
+        blacklisted(
+            failed_epochs_so_far,
+            self.update_left_until_next_trial(left),
+        )
+    }
 }
 
 /// `Blacklisted.create`: no epochs left means on trial.
@@ -43,20 +136,17 @@ fn blacklisted(failed_attempts_before: i64, epochs_left: i64) -> Option<Status> 
     })
 }
 
-fn punish(failed_epochs_so_far: i64) -> Option<Status> {
-    blacklisted(
-        failed_epochs_so_far,
-        update_left_until_next_trial(failed_epochs_so_far),
-    )
-}
-
 /// `BlacklistStatus.update` (`None` is `Clean`).
-fn update_status(status: Option<Status>, went: HowEpochWent) -> Option<Status> {
+fn update_status(
+    status: Option<Status>,
+    went: HowEpochWent,
+    how_long: HowLongToBlacklist,
+) -> Option<Status> {
     match (status, went) {
         (_, HowEpochWent::Succeeded) => None,
-        (None, HowEpochWent::ShouldBePunished) => punish(1),
+        (None, HowEpochWent::ShouldBePunished) => how_long.punish(1),
         (None, HowEpochWent::DidNotParticipate) => None,
-        (Some(Status::OnTrial(n)), HowEpochWent::ShouldBePunished) => punish(n + 1),
+        (Some(Status::OnTrial(n)), HowEpochWent::ShouldBePunished) => how_long.punish(n + 1),
         (Some(Status::OnTrial(n)), HowEpochWent::DidNotParticipate) => Some(Status::OnTrial(n)),
         (
             Some(Status::Blacklisted {
@@ -64,7 +154,7 @@ fn update_status(status: Option<Status>, went: HowEpochWent) -> Option<Status> {
                 ..
             }),
             HowEpochWent::ShouldBePunished,
-        ) => punish(failed_attempts_before + 1),
+        ) => how_long.punish(failed_attempts_before + 1),
         (
             Some(Status::Blacklisted {
                 failed_attempts_before,
@@ -73,7 +163,7 @@ fn update_status(status: Option<Status>, went: HowEpochWent) -> Option<Status> {
             HowEpochWent::DidNotParticipate,
         ) => blacklisted(
             failed_attempts_before,
-            update_left_until_next_trial(epochs_left_until_new_trial) - 1,
+            how_long.update_left_until_next_trial(epochs_left_until_new_trial) - 1,
         ),
     }
 }
@@ -87,6 +177,8 @@ pub struct PolicyState {
     /// The nodes of the ordering topology of the epoch and its length.
     pub nodes: Vec<String>,
     pub epoch_length: i64,
+    /// The blacklist configuration of the epoch's topology (not kept in the state file: it is the topology's, set when the epoch starts).
+    pub config: BlacklistConfig,
 }
 
 impl PolicyState {
@@ -97,6 +189,7 @@ impl PolicyState {
             blacklist: BTreeMap::new(),
             nodes: sorted(nodes),
             epoch_length,
+            config: BlacklistConfig::default(),
         }
     }
 
@@ -115,7 +208,10 @@ impl PolicyState {
             .collect();
         all.sort();
         all.reverse();
-        let f = (self.nodes.len().saturating_sub(1)) / 3;
+        let f = match self.config.how_many {
+            HowManyCanWeBlacklist::NumFaultsTolerated => (self.nodes.len().saturating_sub(1)) / 3,
+            HowManyCanWeBlacklist::NoBlacklisting => 0,
+        };
         let mut taken: Vec<String> = all.into_iter().take(f).map(|(_, n)| n.clone()).collect();
         taken.sort();
         taken
@@ -136,13 +232,23 @@ impl PolicyState {
     /// The state of the next epoch, from the blocks of this one as a state transfer delivers them: `(block number, view of its proposal)`. A block ordered in a view
     /// other than the first punishes the original leader of its segment (`BlacklistLeaderSelectionPolicy.addBlock`).
     pub fn after_blocks(&self, new_nodes: &[String], blocks: &[(i64, i64)]) -> Self {
+        self.after_blocks_with(new_nodes, blocks, self.config)
+    }
+
+    /// [`Self::after_blocks`] using the next epoch's [`BlacklistConfig`].
+    pub fn after_blocks_with(
+        &self,
+        new_nodes: &[String],
+        blocks: &[(i64, i64)],
+        new_config: BlacklistConfig,
+    ) -> Self {
         let epoch = crate::epoch::Epoch::with_leaders(self.epoch_info(), self.leaders());
         let punished: BTreeSet<String> = blocks
             .iter()
             .filter(|(_, view)| *view != 0)
             .filter_map(|(block, _)| epoch.leader_of(*block).map(str::to_string))
             .collect();
-        self.next(new_nodes, &punished)
+        self.next_with(new_nodes, &punished, new_config)
     }
 
     /// The state as text, for the file a node keeps beside its signed messages: `epoch`, `start`, `length`, `nodes` and a `blacklist` line per entry.
@@ -160,9 +266,11 @@ impl PolicyState {
                 Status::Blacklisted {
                     failed_attempts_before,
                     epochs_left_until_new_trial,
-                } => t += &format!(
+                } => {
+                    t += &format!(
                     "blacklist {node} off {failed_attempts_before} {epochs_left_until_new_trial}\n"
-                ),
+                )
+                }
             }
         }
         t
@@ -175,6 +283,7 @@ impl PolicyState {
             blacklist: BTreeMap::new(),
             nodes: Vec::new(),
             epoch_length: 0,
+            config: BlacklistConfig::default(),
         };
         for line in text.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -215,6 +324,17 @@ impl PolicyState {
     /// `update`: the state of the next epoch. `punished` are the original leaders of the blocks that were ordered in a view other than the first (a view change);
     /// a node that led a segment and was not punished succeeded; one that did not lead did not take part.
     pub fn next(&self, new_nodes: &[String], punished: &BTreeSet<String>) -> Self {
+        self.next_with(new_nodes, punished, self.config)
+    }
+
+    /// [`Self::next`] with the next epoch's blacklist configuration: the statuses are updated with its `howLongToBlacklist`
+    /// (`BlacklistLeaderSelectionPolicyState.updateBlacklist` reads the new topology's), and the next state keeps it.
+    pub fn next_with(
+        &self,
+        new_nodes: &[String],
+        punished: &BTreeSet<String>,
+        new_config: BlacklistConfig,
+    ) -> Self {
         let leaders: BTreeSet<String> = self.leaders().into_iter().collect();
         let mut blacklist: BTreeMap<String, Status> = self
             .blacklist
@@ -230,7 +350,7 @@ impl PolicyState {
             } else {
                 HowEpochWent::DidNotParticipate
             };
-            match update_status(blacklist.get(node).copied(), went) {
+            match update_status(blacklist.get(node).copied(), went, new_config.how_long) {
                 Some(s) => {
                     blacklist.insert(node.clone(), s);
                 }
@@ -245,6 +365,7 @@ impl PolicyState {
             blacklist,
             nodes: sorted(new_nodes),
             epoch_length: self.epoch_length,
+            config: new_config,
         }
     }
 }
@@ -385,5 +506,217 @@ mod tests {
         }
         // four nodes tolerate one fault: only one of them is kept off (the greater id on a tie)
         assert_eq!(state.blacklisted_nodes(), ["SEQ::sequencer1"]);
+    }
+
+    /// `HowLongToBlacklist.punishNodeThatFailed` and `updateLeftUntilNextTrial` as the official Canton 3.7.2 classes compute them
+    /// (`doc/evidence/2026-12-02-u74-s9/05-oracle-sequencing-parameters.log`, `PUNISH` and `LEFT` lines): `(failed epochs, epochs left)`, `-1`
+    /// for on trial, `None` for clean.
+    #[test]
+    fn each_how_long_policy_punishes_as_the_official_one() {
+        /// A policy, what it does after so many failed epochs, and the epochs it leaves of 0, 5 and 300.
+        type Row = (HowLongToBlacklist, [(i64, Option<i64>); 8], [i64; 3]);
+        let oracle: [Row; 8] = [
+            (
+                HowLongToBlacklist::Linear { maximum: Some(250) },
+                [
+                    (1, Some(1)),
+                    (3, Some(3)),
+                    (4, Some(4)),
+                    (10, Some(10)),
+                    (62, Some(62)),
+                    (63, Some(63)),
+                    (70, Some(70)),
+                    (300, Some(250)),
+                ],
+                [0, 5, 250],
+            ),
+            (
+                HowLongToBlacklist::Linear { maximum: None },
+                [
+                    (1, Some(1)),
+                    (3, Some(3)),
+                    (4, Some(4)),
+                    (10, Some(10)),
+                    (62, Some(62)),
+                    (63, Some(63)),
+                    (70, Some(70)),
+                    (300, Some(300)),
+                ],
+                [0, 5, 300],
+            ),
+            (
+                HowLongToBlacklist::LinearWithParameters {
+                    maximum: None,
+                    slope: 2,
+                    initial_value: 1,
+                },
+                [
+                    (1, Some(3)),
+                    (3, Some(7)),
+                    (4, Some(9)),
+                    (10, Some(21)),
+                    (62, Some(125)),
+                    (63, Some(127)),
+                    (70, Some(141)),
+                    (300, Some(601)),
+                ],
+                [0, 5, 300],
+            ),
+            (
+                HowLongToBlacklist::LinearWithParameters {
+                    maximum: None,
+                    slope: 0,
+                    initial_value: 0,
+                },
+                [
+                    (1, Some(-1)),
+                    (3, Some(-1)),
+                    (4, Some(-1)),
+                    (10, Some(-1)),
+                    (62, Some(-1)),
+                    (63, Some(-1)),
+                    (70, Some(-1)),
+                    (300, Some(-1)),
+                ],
+                [0, 5, 300],
+            ),
+            (
+                HowLongToBlacklist::Exponential {
+                    maximum: None,
+                    initial_value: 0,
+                },
+                [
+                    (1, Some(2)),
+                    (3, Some(8)),
+                    (4, Some(16)),
+                    (10, Some(1024)),
+                    (62, Some(4611686018427387904)),
+                    (63, Some(i64::MAX)),
+                    (70, Some(i64::MAX)),
+                    (300, Some(i64::MAX)),
+                ],
+                [0, 5, 300],
+            ),
+            (
+                HowLongToBlacklist::Exponential {
+                    maximum: None,
+                    initial_value: 5,
+                },
+                [
+                    (1, Some(7)),
+                    (3, Some(13)),
+                    (4, Some(21)),
+                    (10, Some(1029)),
+                    (62, Some(4611686018427387909)),
+                    (63, Some(i64::MAX)),
+                    (70, Some(i64::MAX)),
+                    (300, Some(i64::MAX)),
+                ],
+                [0, 5, 300],
+            ),
+            (
+                HowLongToBlacklist::Exponential {
+                    maximum: Some(100),
+                    initial_value: 0,
+                },
+                [
+                    (1, Some(2)),
+                    (3, Some(8)),
+                    (4, Some(16)),
+                    (10, Some(100)),
+                    (62, Some(100)),
+                    (63, Some(100)),
+                    (70, Some(100)),
+                    (300, Some(100)),
+                ],
+                [0, 5, 100],
+            ),
+            (
+                HowLongToBlacklist::NoBlacklisting,
+                [
+                    (1, None),
+                    (3, None),
+                    (4, None),
+                    (10, None),
+                    (62, None),
+                    (63, None),
+                    (70, None),
+                    (300, None),
+                ],
+                [0, 0, 0],
+            ),
+        ];
+        for (policy, punished, lefts) in oracle {
+            for (failed, expected) in punished {
+                let got = match policy.punish(failed) {
+                    None => None,
+                    Some(Status::OnTrial(n)) => {
+                        assert_eq!(n, failed, "{policy:?} {failed}");
+                        Some(-1)
+                    }
+                    Some(Status::Blacklisted {
+                        failed_attempts_before,
+                        epochs_left_until_new_trial,
+                    }) => {
+                        assert_eq!(failed_attempts_before, failed, "{policy:?} {failed}");
+                        Some(epochs_left_until_new_trial)
+                    }
+                };
+                assert_eq!(
+                    got, expected,
+                    "{policy:?} punished after {failed} failed epochs"
+                );
+            }
+            for (before, after) in [0, 5, 300].into_iter().zip(lefts) {
+                assert_eq!(
+                    policy.update_left_until_next_trial(before),
+                    after,
+                    "{policy:?} {before}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_next_epochs_configuration_decides_how_long_and_how_many() {
+        let nodes = names();
+        let rs1: BTreeSet<String> = ["SEQ::rs1".to_string()].into();
+        let start = at_epoch(&PolicyState::first(&nodes, 40), 7);
+        let exp = BlacklistConfig {
+            how_long: HowLongToBlacklist::Exponential {
+                maximum: None,
+                initial_value: 0,
+            },
+            how_many: HowManyCanWeBlacklist::NumFaultsTolerated,
+        };
+        let punished = start.next_with(&nodes, &rs1, exp);
+        assert_eq!(
+            punished.config, exp,
+            "the next state keeps the new configuration"
+        );
+        assert_eq!(
+            punished.blacklist.get("SEQ::rs1"),
+            Some(&Status::Blacklisted {
+                failed_attempts_before: 1,
+                epochs_left_until_new_trial: 2,
+            }),
+            "2^1 epochs"
+        );
+        assert_eq!(punished.blacklisted_nodes(), ["SEQ::rs1"]);
+        let mut none = punished;
+        none.config.how_many = HowManyCanWeBlacklist::NoBlacklisting;
+        assert!(
+            none.blacklisted_nodes().is_empty(),
+            "howManyCanWeBlacklist = none"
+        );
+        let off = BlacklistConfig {
+            how_long: HowLongToBlacklist::NoBlacklisting,
+            how_many: HowManyCanWeBlacklist::NumFaultsTolerated,
+        };
+        let cleared = start.next_with(&nodes, &rs1, off);
+        assert!(
+            cleared.blacklist.is_empty(),
+            "no blacklisting: a failure keeps no status"
+        );
     }
 }

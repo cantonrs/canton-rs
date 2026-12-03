@@ -9,13 +9,13 @@ use std::time::Duration;
 /// A CA and a leaf certificate for `localhost` / 127.0.0.1 made with the `openssl` command (RSA: the rustls of this repository does not
 /// read the explicit-parameter EC keys of LibreSSL). Returns `(ca, leaf certificate, leaf key)` as PEM, or `None` without `openssl`.
 fn certificates(label: &str) -> Option<(String, String, String)> {
-    let dir = std::env::temp_dir().join(format!("canton-rs-tls-{}-{label}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("oltenrs-tls-{}-{label}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).ok()?;
     let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
     write(
         "ca.cnf",
-        "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = v3_ca\n[dn]\nCN = canton-rs-test-ca\n[v3_ca]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\n",
+        "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = v3_ca\n[dn]\nCN = oltenrs-test-ca\n[v3_ca]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\n",
     );
     write(
         "leaf.cnf",
@@ -334,13 +334,13 @@ struct MtlsCerts {
 }
 
 fn mtls_certificates(label: &str) -> Option<MtlsCerts> {
-    let dir = std::env::temp_dir().join(format!("canton-rs-mtls-{}-{label}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("oltenrs-mtls-{}-{label}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).ok()?;
     let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
     write(
         "ca.cnf",
-        "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = v3_ca\n[dn]\nCN = canton-rs-mtls-ca\n[v3_ca]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\n",
+        "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = v3_ca\n[dn]\nCN = oltenrs-mtls-ca\n[v3_ca]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\n",
     );
     write(
         "server.cnf",

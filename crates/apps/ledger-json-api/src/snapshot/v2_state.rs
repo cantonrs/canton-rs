@@ -197,6 +197,8 @@ pub(super) fn encode_v2_state(v2: &V2State) -> Result<V2StateRepr, String> {
         exex: _,
         commit_publish_lock: _,
         vetting_update_lock: _,
+        recorded_topology_times: _,
+        updates_notify: _,
     } = v2;
 
     let encoded_updates = updates
@@ -363,6 +365,8 @@ pub(super) fn restore_v2_state(v2: &V2State, repr: V2StateRepr) -> Result<(), St
         exex: _,
         commit_publish_lock: _,
         vetting_update_lock: _,
+        recorded_topology_times: _,
+        updates_notify: _,
     } = v2;
 
     let current_participant = v2.participant_id();
@@ -430,7 +434,11 @@ pub(super) fn restore_v2_state(v2: &V2State, repr: V2StateRepr) -> Result<(), St
 
     *parties.lock().map_err(|_| "parties poisoned")? = repr.parties;
     ledger_end.store(repr.ledger_end, Ordering::SeqCst);
-    *updates.lock().map_err(|_| "updates poisoned")? = decoded_updates;
+    {
+        let mut updates_guard = updates.lock().map_err(|_| "updates poisoned")?;
+        *updates_guard = decoded_updates;
+        v2.seed_recorded_topology_times(&updates_guard);
+    }
     *packages.lock().map_err(|_| "packages poisoned")? = repr.packages;
     *party_meta.lock().map_err(|_| "party_meta poisoned")? = repr.party_meta;
     *completions.lock().map_err(|_| "completions poisoned")? = decoded_completions;

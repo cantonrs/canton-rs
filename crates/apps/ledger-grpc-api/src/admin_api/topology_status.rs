@@ -270,7 +270,7 @@ pub fn handle_status_server_streaming(
         let req: h30::HealthDumpRequest = decode_typed(request)?;
         let _ = started_at;
         let json_bytes = health_dump_json(ledger);
-        let zip_bytes = build_single_file_zip("canton-rs-health-dump.json", &json_bytes);
+        let zip_bytes = build_single_file_zip("oltenrs-health-dump.json", &json_bytes);
         let chunk_size = req.chunk_size.unwrap_or(65_536).max(1) as usize;
         let mut out = Vec::new();
         for chunk in zip_bytes.chunks(chunk_size) {

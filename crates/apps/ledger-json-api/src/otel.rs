@@ -105,7 +105,7 @@ impl Default for OtelConfig {
             max_batch_size: DEFAULT_MAX_BATCH_SIZE,
             flush_interval_ms: DEFAULT_FLUSH_INTERVAL_MS,
             io_timeout_ms: DEFAULT_IO_TIMEOUT_MS,
-            service_name: "canton-rs".to_string(),
+            service_name: "oltenrs".to_string(),
         }
     }
 }
@@ -317,7 +317,7 @@ fn parse_nonzero_port(raw_port: &str, endpoint: &str) -> Result<u16, OtelConfigE
 
 /// Environment opt-in allowing non-loopback private (RFC 1918 / ULA) OTLP collectors.
 /// Cloud metadata / link-local ranges (`169.254.0.0/16`, `fe80::/10`) remain unconditionally blocked.
-pub const OTLP_ALLOW_PRIVATE_ENV: &str = "CANTON_RS_OTLP_ALLOW_PRIVATE";
+pub const OTLP_ALLOW_PRIVATE_ENV: &str = "OLTENRS_OTLP_ALLOW_PRIVATE";
 
 fn otlp_allow_private_from_env() -> bool {
     std::env::var(OTLP_ALLOW_PRIVATE_ENV)
@@ -567,7 +567,7 @@ pub fn encode_otlp_traces_json(service_name: &str, spans: &[OtelSpan]) -> Json {
             },
             "scopeSpans": [{
                 "scope": {
-                    "name": "canton-rs.otel",
+                    "name": "oltenrs.otel",
                     "version": env!("CARGO_PKG_VERSION")
                 },
                 "spans": encoded_spans
@@ -1280,7 +1280,7 @@ mod tests {
         assert!(!span.set_str_attr("exercise_result", "SECRET_SALARY_999"));
         assert!(!span.set_str_attr("custom.secret", "SECRET_SALARY_999"));
 
-        let payload = encode_otlp_traces_json("canton-rs", &[span]);
+        let payload = encode_otlp_traces_json("oltenrs", &[span]);
         let raw = serde_json::to_string(&payload).expect("serialize");
         assert!(!raw.contains("SECRET_SALARY_999"));
         assert!(!raw.contains("create_arguments"));

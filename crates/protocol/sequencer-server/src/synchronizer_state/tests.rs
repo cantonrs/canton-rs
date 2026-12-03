@@ -636,3 +636,90 @@ fn r13g_load_topology_propagates_required_schemes_error() {
         "load_topology must not swallow required_schemes error: {err}"
     );
 }
+
+/// The synchronizer's `DynamicSequencingParametersState` with `payload` at serial `serial` (its removal with `remove`), signed by both owners of
+/// the synchronizer's namespace.
+fn sequencing_parameters_broadcast(
+    keys: &SynchronizerKeys,
+    serial: u32,
+    payload: &[u8],
+    remove: bool,
+) -> Vec<u8> {
+    use canton_proto::com::digitalasset::canton::protocol::v30::{
+        DynamicSequencingParameters, DynamicSequencingParametersState,
+    };
+    use canton_proto::com::digitalasset::canton::protocol::v31::{
+        topology_mapping, TopologyMapping, TopologyTransaction,
+    };
+    use prost::Message;
+    let template = tw::synchronizer_parameters_state(
+        &format!("sync::{}", keys.synchronizer_namespace()),
+        tw::default_dynamic_parameters(),
+    );
+    let (data, version) = tw::unversioned(&template).unwrap();
+    let mut tx = TopologyTransaction::decode(data.as_slice()).unwrap();
+    tx.serial = serial;
+    tx.operation = if remove { 2 } else { 1 };
+    tx.mapping = Some(TopologyMapping {
+        mapping: Some(topology_mapping::Mapping::SequencingDynamicParametersState(
+            DynamicSequencingParametersState {
+                synchronizer_id: format!("sync::{}", keys.synchronizer_namespace()),
+                sequencing_parameters: Some(DynamicSequencingParameters {
+                    payload: payload.to_vec(),
+                }),
+            },
+        )),
+    });
+    let bytes = tw::versioned(tx.encode_to_vec(), version);
+    let signatures = vec![
+        keys.namespace.sign_transaction(&bytes),
+        keys.mediator_namespace.sign_transaction(&bytes),
+    ];
+    tw::topology_broadcast("sync", &[tw::signed(bytes, signatures)])
+}
+
+/// U-74 S9: the BFT orderer reads the dynamic sequencing parameters in force at an epoch's start; a change counts from its effective time on, and
+/// after its removal there are none (the defaults).
+#[test]
+fn the_sequencing_parameters_in_force_follow_their_effective_time() {
+    let (store, keys) = store();
+    assert_eq!(
+        store.sequencing_parameters_at(i64::MAX),
+        None,
+        "none at genesis"
+    );
+    let outcomes = store
+        .accept_broadcast(
+            &sequencing_parameters_broadcast(&keys, 1, b"p1", false),
+            1_000_000,
+        )
+        .unwrap();
+    assert!(outcomes[0].is_in_force(), "{:?}", outcomes[0]);
+    let effective = 1_000_000 + TOPOLOGY_CHANGE_DELAY_MICROS;
+    assert_eq!(
+        store.sequencing_parameters_at(effective),
+        None,
+        "inside the delay"
+    );
+    assert_eq!(
+        store.sequencing_parameters_at(effective + 1).as_deref(),
+        Some(&b"p1"[..])
+    );
+    let outcomes = store
+        .accept_broadcast(
+            &sequencing_parameters_broadcast(&keys, 2, b"p1", true),
+            2_000_000,
+        )
+        .unwrap();
+    assert!(outcomes[0].is_in_force(), "{:?}", outcomes[0]);
+    assert_eq!(
+        store.sequencing_parameters_at(2_000_000 + TOPOLOGY_CHANGE_DELAY_MICROS + 1),
+        None,
+        "removed"
+    );
+    assert_eq!(
+        store.sequencing_parameters_at(effective + 1).as_deref(),
+        Some(&b"p1"[..]),
+        "before the removal it still was in force"
+    );
+}

@@ -57,6 +57,7 @@ pub mod rate_limit;
 pub mod sequencer_identity;
 pub mod sequencer_service;
 pub mod sequencing;
+pub mod snapshot;
 pub mod status_http;
 pub(crate) mod submission;
 pub(crate) mod submission_validator;
@@ -383,6 +384,17 @@ impl ConnectService {
                         }
                         Some(b'T' | b'P') => {
                             sequencer.restore_traffic(line).ok_or_else(damaged)?;
+                        }
+                        Some(b'O') => {
+                            let block =
+                                sequencing::ordered_recovery_line(line).ok_or_else(damaged)?;
+                            sequencer.restore_taken_block(block);
+                            sequencer.note_replayed_block_height(block);
+                        }
+                        Some(b'M') => {
+                            let (member, ts) = sequencing::member_previous_timestamp_line(line)
+                                .ok_or_else(damaged)?;
+                            sequencer.restore_member_previous_timestamp(member, ts);
                         }
                         Some(b'E') => {
                             let (member, event) =
@@ -828,7 +840,7 @@ pub struct ServeOptions {
     /// How often the running server shortens its journal and forgets the events every member acknowledged (see
     /// [`sequencing::Sequencer::compact_running`]); only with a state directory. Without it the journal is shortened when the server starts.
     pub compact_every: Option<std::time::Duration>,
-    /// The mediators run as processes of their own (`canton-rs mediator run --state-dir`, the same directory): the mediators inside the
+    /// The mediators run as processes of their own (`oltenrs mediator run --state-dir`, the same directory): the mediators inside the
     /// sequencer are switched off and each group is served by the member `MED::rm<group + 1>::<namespace>`, which authenticates with the
     /// mediator's key kept in the state directory. Needs `state_dir`.
     pub external_mediator: bool,
@@ -905,7 +917,7 @@ pub async fn serve_seeded_with(
             control: options.control,
             compact_every: options.compact_every,
             admin_address,
-            bft_admin: None,
+            ..Default::default()
         },
     )
     .await?;
@@ -953,7 +965,7 @@ pub async fn serve_with(
             control: options.control,
             compact_every: options.compact_every,
             admin_address: options.admin_address,
-            bft_admin: None,
+            ..Default::default()
         },
     )
     .await?;
@@ -981,7 +993,19 @@ pub async fn serve_connect_with_admin(
     serve_connect_with_bft_admin(address, admin_address, config, connect, shutdown, None).await
 }
 
-/// Like [`serve_connect_with_admin`], optionally also serving BFT administration & BFT pruning administration gRPC services.
+/// Optional BFT administration, snapshot additional-info, and onboarding initialization gRPC services.
+#[derive(Default)]
+pub struct BftAdminServices {
+    pub bft_admin: Option<(
+        bft_admin::BftAdminService,
+        bft_admin::BftPruningAdminService,
+    )>,
+    pub additional_info_provider: Option<snapshot::AdditionalInfoProvider>,
+    pub initialization_service: Option<snapshot::OnboardingInitService>,
+}
+
+/// Like [`serve_connect_with_admin`], optionally also serving BFT administration & BFT pruning administration gRPC services
+/// and automatically attaching BFT `SequencerSnapshotAdditionalInfo` when `bft_admin` is present.
 pub async fn serve_connect_with_bft_admin(
     address: std::net::SocketAddr,
     admin_address: Option<std::net::SocketAddr>,
@@ -993,6 +1017,40 @@ pub async fn serve_connect_with_bft_admin(
         bft_admin::BftPruningAdminService,
     )>,
 ) -> Result<(), tonic::transport::Error> {
+    let additional_info_provider = bft_admin
+        .as_ref()
+        .map(|(a, _)| a.consensus().additional_info_provider(connect.store()));
+    serve_connect_with_bft_admin_services(
+        address,
+        admin_address,
+        config,
+        connect,
+        shutdown,
+        BftAdminServices {
+            bft_admin,
+            additional_info_provider,
+            initialization_service: None,
+        },
+    )
+    .await
+}
+
+/// Like [`serve_connect_with_bft_admin`], accepting explicit [`BftAdminServices`] including optional
+/// `SequencerInitializationService`.
+pub async fn serve_connect_with_bft_admin_services(
+    address: std::net::SocketAddr,
+    admin_address: Option<std::net::SocketAddr>,
+    config: SynchronizerConfig,
+    connect: ConnectService,
+    shutdown: Option<std::sync::Arc<tokio::sync::Notify>>,
+    bft_services: BftAdminServices,
+) -> Result<(), tonic::transport::Error> {
+    let additional_info_provider = bft_services.additional_info_provider.or_else(|| {
+        bft_services
+            .bft_admin
+            .as_ref()
+            .map(|(a, _)| a.consensus().additional_info_provider(connect.store()))
+    });
     serve_service(
         address,
         config,
@@ -1003,7 +1061,9 @@ pub async fn serve_connect_with_bft_admin(
         shutdown,
         ServeBft {
             admin_address,
-            bft_admin,
+            bft_admin: bft_services.bft_admin,
+            additional_info_provider,
+            initialization_service: bft_services.initialization_service,
             ..Default::default()
         },
     )
@@ -1021,6 +1081,8 @@ struct ServeBft {
         bft_admin::BftAdminService,
         bft_admin::BftPruningAdminService,
     )>,
+    additional_info_provider: Option<snapshot::AdditionalInfoProvider>,
+    initialization_service: Option<snapshot::OnboardingInitService>,
 }
 
 async fn serve_service(
@@ -1116,7 +1178,7 @@ async fn serve_service(
     }
     // every call is logged by its path (`RPC <service>/<method>`), also the ones no service here implements: the next unit of G6 is the
     // first call a participant makes that is not served
-    let log_paths = tower::layer::layer_fn(|inner| LogPaths { inner });
+    let log_paths = tower::layer::layer_fn(|inner| transport::LogPaths { inner });
     {
         let watching = connect.sequencer();
         tokio::spawn(async move {
@@ -1155,7 +1217,7 @@ async fn serve_service(
     // and health services); traffic purchases, topology writes and reads and the BFT administration are `admin-api` services, served on
     // the admin port only.
     // [CANTON-NOTE: LIMITATION] A server started without an admin port (a Canton node always has one) keeps them on the public port, where
-    // the operator commands that name only `--sequencer-url` (`canton-rs sequencer add-mediator`) reach them; it says so at start.
+    // the operator commands that name only `--sequencer-url` (`oltenrs sequencer add-mediator`) reach them; it says so at start.
     let limit = crate::transport::MAX_INBOUND_MESSAGE_SIZE;
     macro_rules! public_services {
         ($router:expr, $config:expr, $connect:expr) => {{
@@ -1177,11 +1239,12 @@ async fn serve_service(
         }};
     }
     macro_rules! admin_services {
-        ($router:expr, $config:expr, $connect:expr, $bft_admin:expr) => {{
+        ($router:expr, $config:expr, $connect:expr, $bft_admin:expr, $additional:expr, $init_svc:expr) => {{
+            let admin_config = $config.clone();
             let topology_admin = topology_admin::TopologyAdmin::new($config, $connect.sequencer());
             $router
                 .add_service(
-                    canton_proto::com::digitalasset::canton::sequencer::admin::v30::sequencer_administration_service_server::SequencerAdministrationServiceServer::new(admin::AdminService::new($connect.registry(), $connect.sequencer())).max_decoding_message_size(limit),
+                    canton_proto::com::digitalasset::canton::sequencer::admin::v30::sequencer_administration_service_server::SequencerAdministrationServiceServer::new(admin::AdminService::with_snapshot_support($connect.registry(), $connect.sequencer(), admin_config, $additional)).max_decoding_message_size(limit),
                 )
                 .add_service(
                     canton_proto::com::digitalasset::canton::sequencer::admin::v30::sequencer_pruning_administration_service_server::SequencerPruningAdministrationServiceServer::new(pruning_admin::SequencerPruning::new($connect.sequencer())).max_decoding_message_size(limit),
@@ -1194,6 +1257,9 @@ async fn serve_service(
                 }))
                 .add_optional_service($bft_admin.as_ref().map(|(_, p)| {
                     canton_proto::com::digitalasset::canton::sequencer::admin::v30::sequencer_bft_pruning_administration_service_server::SequencerBftPruningAdministrationServiceServer::new(p.clone()).max_decoding_message_size(limit)
+                }))
+                .add_optional_service($init_svc.map(|svc| {
+                    canton_proto::com::digitalasset::canton::sequencer::admin::v30::sequencer_initialization_service_server::SequencerInitializationServiceServer::new(svc).max_decoding_message_size(limit)
                 }))
                 .add_service(
                     canton_proto::com::digitalasset::canton::topology::admin::v30::topology_manager_write_service_server::TopologyManagerWriteServiceServer::new(topology_admin.clone()).max_decoding_message_size(limit),
@@ -1213,9 +1279,10 @@ async fn serve_service(
         server = server.tls_config(tls_config)?;
     }
     let one_port = bft.admin_address.is_none_or(|a| a == address);
+    let mut init_svc = bft.initialization_service;
     if bft.admin_address.is_none() {
         crate::diag::diag_eprintln!(
-            "ADMIN the administration services (traffic, topology, BFT) are served on the public port {address}: give the sequencer an admin port (CANTON_RS_SEQUENCER_ADMIN_BIND, or --admin-bind on run-bft) to serve them apart"
+            "ADMIN the administration services (traffic, topology, BFT) are served on the public port {address}: give the sequencer an admin port (OLTENRS_SEQUENCER_ADMIN_BIND, or --admin-bind on run-bft) to serve them apart"
         );
     }
     if let Some(admin_addr) = bft.admin_address.filter(|a| *a != address) {
@@ -1228,7 +1295,9 @@ async fn serve_service(
                 .add_service(ApiInfoServiceServer::new(ApiInfo).max_decoding_message_size(limit)),
             config.clone(),
             connect.clone(),
-            bft.bft_admin
+            bft.bft_admin,
+            bft.additional_info_provider.clone(),
+            init_svc.take()
         );
         let admin_grace = std::sync::Arc::clone(&grace);
         tokio::spawn(async move {
@@ -1248,7 +1317,14 @@ async fn serve_service(
         connect.clone()
     );
     let public_router = if one_port {
-        admin_services!(public_router, config, connect, bft.bft_admin)
+        admin_services!(
+            public_router,
+            config,
+            connect,
+            bft.bft_admin,
+            bft.additional_info_provider,
+            init_svc.take()
+        )
     } else {
         public_router
     };
@@ -1346,41 +1422,5 @@ async fn control(
             Some(ordering) => ordering.control(line),
             None => format!("CONTROL unknown command: {line}"),
         },
-    }
-}
-
-/// Logs the path of every HTTP/2 request before the service sees it.
-#[derive(Clone)]
-struct LogPaths<S> {
-    inner: S,
-}
-
-impl<S, B> tower::Service<tonic::codegen::http::Request<B>> for LogPaths<S>
-where
-    S: tower::Service<tonic::codegen::http::Request<B>>,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = S::Future;
-
-    fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
-        let path = request.uri().path();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() % 1_000_000)
-            .unwrap_or(0);
-        if path.ends_with("/Subscribe") || path.ends_with("/GetTime") {
-            crate::diag::diag_poll_eprintln!("PATH {path} at {now}");
-        } else {
-            crate::diag::diag_eprintln!("PATH {path} at {now}");
-        }
-        self.inner.call(request)
     }
 }

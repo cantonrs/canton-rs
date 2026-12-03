@@ -14,7 +14,7 @@ use crate::http::{HttpRequest, HttpResponse};
 use crate::service::ExecutionService;
 
 /// `1220` (the multihash prefix of SHA-256) + 64 hex digits: the shape of a Canton namespace fingerprint.
-fn namespace() -> String {
+pub(crate) fn namespace() -> String {
     // a fixed fingerprint for this participant: SHA-256 of a constant text, written out so the crate needs no hash dependency
     "12204e24ac89d9fb4bb2b9a40aab08c20c660ccd3c0d257a5b49ef84d9b04016b25d".to_string()
 }
@@ -238,6 +238,12 @@ pub struct V2State {
     /// (mirroring Canton 3.7.2 `PackageOpsImpl.vettingExecutionQueue`, `PackageOps.scala:132-292,441`)
     /// so `expectedTopologySerial` CAS checks and topology broadcasts cannot race (U-61-R2-F2, U-61-R3-F1).
     pub(crate) vetting_update_lock: Mutex<()>,
+    /// Recorded `(logical_synchronizer_id -> {effective_time_micros})` set for idempotent
+    /// `TopologyTransaction` deduplication across outbox replays and restarts (U-75).
+    pub(crate) recorded_topology_times:
+        Mutex<std::collections::BTreeMap<String, std::collections::BTreeSet<i64>>>,
+    /// Wakes waiters (e.g. `G9` `AllocateParty` waiting for indexed topology events) when a new update lands.
+    pub(crate) updates_notify: std::sync::Condvar,
 }
 
 /// The administration state in the shape of the official tables (`lapi_users`, `lapi_user_rights`, `lapi_user_annotations`, `lapi_party_records`,
@@ -347,6 +353,8 @@ impl V2State {
             exex,
             commit_publish_lock: Mutex::new(()),
             vetting_update_lock: Mutex::new(()),
+            recorded_topology_times: Mutex::new(Default::default()),
+            updates_notify: std::sync::Condvar::new(),
         })
     }
 
@@ -581,7 +589,23 @@ impl V2State {
             completions.push(comp);
         }
         updates.push(update);
+        self.updates_notify.notify_all();
         true
+    }
+
+    /// Seeds `recorded_topology_times` from restored `StoredUpdate` history so startup outbox replay stays idempotent.
+    pub(crate) fn seed_recorded_topology_times(&self, items: &[crate::v2_commands::StoredUpdate]) {
+        if let Ok(mut recorded) = self.recorded_topology_times.lock() {
+            for u in items {
+                if let Some(topo) = &u.topology {
+                    let sync = canton_algo::member_signature::logical_synchronizer_id(
+                        &topo.synchronizer_id,
+                    )
+                    .to_string();
+                    recorded.entry(sync).or_default().insert(u.at_micros);
+                }
+            }
+        }
     }
 
     /// Puts the updates of an official participant's history before the updates of this service (they are read again at every start, so they
@@ -656,68 +680,6 @@ impl V2State {
     }
 }
 
-fn error_body(code: &str, cause: &str, grpc: u64, context: Value) -> Value {
-    json!({
-        "code": code,
-        "cause": cause,
-        "correlationId": null,
-        "traceId": "0000000000000000",
-        "context": context,
-        "resources": [],
-        "errorCategory": 8,
-        "grpcCodeValue": grpc,
-        "retryInfo": null,
-        "definiteAnswer": null
-    })
-}
-
-pub(crate) fn party_json(state: &V2State, party: &str, own: bool) -> Value {
-    // the participant's own party has an empty resource version until it is updated (measured)
-    let official = state
-        .official_parties
-        .load(std::sync::atomic::Ordering::SeqCst);
-    let (version, annotations) = state
-        .party_meta
-        .lock()
-        .ok()
-        .and_then(|m| m.get(party).cloned())
-        .map(|(v, a)| (v.to_string(), a))
-        .unwrap_or_else(|| {
-            (
-                // on an official database a party without a record is listed with an empty version, the way the official API lists it
-                if own || official {
-                    String::new()
-                } else {
-                    "0".into()
-                },
-                Default::default(),
-            )
-        });
-    let is_local = !state
-        .remote_parties
-        .lock()
-        .map(|r| r.contains(party))
-        .unwrap_or(false);
-    let idp = state
-        .party_idp
-        .lock()
-        .ok()
-        .and_then(|m| m.get(party).cloned())
-        .unwrap_or_default();
-    json!({
-        "party": party,
-        "isLocal": is_local,
-        "localMetadata": { "resourceVersion": version, "annotations": annotations },
-        "identityProviderId": idp
-    })
-}
-
-/// The characters Daml-LF allows in a party identifier (letters, digits, `:`, `-`, `_` and space).
-fn invalid_party_char(hint: &str) -> Option<char> {
-    hint.chars()
-        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | ' ')))
-}
-
 pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::new();
@@ -755,9 +717,12 @@ pub(crate) fn decode_page_token(token: &str) -> Option<String> {
     if raw.first() != Some(&0x0a) {
         return None;
     }
-    let (mut len, mut shift, mut i) = (0usize, 0, 1);
+    let (mut len, mut shift, mut i) = (0usize, 0u32, 1usize);
     loop {
         let b = *raw.get(i)?;
+        if shift >= 63 {
+            return None;
+        }
         len |= usize::from(b & 0x7f) << shift;
         i += 1;
         if b & 0x80 == 0 {
@@ -765,7 +730,10 @@ pub(crate) fn decode_page_token(token: &str) -> Option<String> {
         }
         shift += 7;
     }
-    (raw.len() == i + len).then(|| String::from_utf8_lossy(&raw[i..]).into_owned())
+    if raw.len().checked_sub(i) != Some(len) {
+        return None;
+    }
+    std::str::from_utf8(&raw[i..]).ok().map(String::from)
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -793,11 +761,20 @@ pub(crate) fn base64(data: &[u8]) -> String {
 }
 
 pub(crate) fn unbase64(s: &str) -> Option<Vec<u8>> {
+    let trimmed = s.trim_end_matches('=');
+    if trimmed.len() % 4 == 1 {
+        return None;
+    }
     let mut out = Vec::new();
     let mut buf = 0u32;
     let mut bits = 0;
-    for c in s.trim_end_matches('=').bytes() {
-        let v = B64.iter().position(|b| *b == c)? as u32;
+    for c in trimmed.bytes() {
+        let normalized = match c {
+            b'-' => b'+',
+            b'_' => b'/',
+            other => other,
+        };
+        let v = B64.iter().position(|b| *b == normalized)? as u32;
         buf = (buf << 6) | v;
         bits += 6;
         if bits >= 8 {
@@ -1164,25 +1141,7 @@ fn route_inner(service: &ExecutionService, req: &HttpRequest) -> Option<HttpResp
             }))
         }
         ("GET", "/v2/state/connected-synchronizers") => {
-            // [CANTON-NOTE: SEMANTICS] with several synchronizers behind the service, each with its alias (the JVM names the hosting
-            // permission of the asked party; S-NET-040 recording)
-            let has_committer = service
-                .committer
-                .read()
-                .ok()
-                .is_some_and(|c| c.as_ref().is_some_and(|c| !c.synchronizers().is_empty()));
-            let permission = if has_committer {
-                "PARTICIPANT_PERMISSION_SUBMISSION"
-            } else {
-                "PARTICIPANT_PERMISSION_UNSPECIFIED"
-            };
-            ok(json!({
-                "connectedSynchronizers": service.connected_synchronizers().into_iter().map(|(alias, id)| json!({
-                    "synchronizerAlias": alias,
-                    "synchronizerId": id,
-                    "permission": permission
-                })).collect::<Vec<_>>()
-            }))
+            Some(crate::v2_misc::connected_synchronizers(service, req))
         }
         ("GET", "/v2/state/latest-pruned-offsets") => {
             let pruned = state.pruned_up_to.load(Ordering::SeqCst);
@@ -1199,123 +1158,8 @@ fn route_inner(service: &ExecutionService, req: &HttpRequest) -> Option<HttpResp
         ("GET", "/v2/parties/participant-id") => {
             ok(json!({ "participantId": state.participant_id() }))
         }
-        ("GET", "/v2/parties") => {
-            let parties = state.parties.lock().ok()?;
-            // alphabetical like Canton; the participant's own party is listed with an empty resourceVersion
-            let mut all: Vec<&String> = parties.iter().collect();
-            all.sort();
-            let after = req
-                .query_params
-                .get("pageToken")
-                .and_then(|t| decode_page_token(t));
-            let size = req
-                .query_params
-                .get("pageSize")
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|n| *n > 0)
-                .unwrap_or(10000);
-            let rest: Vec<&String> = all
-                .into_iter()
-                .filter(|p| after.as_ref().is_none_or(|a| p.as_str() > a.as_str()))
-                .collect();
-            let page: Vec<&String> = rest.iter().copied().take(size).collect();
-            let next = match page.last() {
-                Some(last) if rest.len() > size => page_token(last),
-                _ => String::new(),
-            };
-            ok(json!({
-                "partyDetails": page.iter().map(|p| party_json(state, p, **p == state.participant_id())).collect::<Vec<_>>(),
-                "nextPageToken": next
-            }))
-        }
-        ("POST", "/v2/parties") => {
-            let body: Value = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(_) => return Some(HttpResponse::json(400, &json!("Invalid value for: body"))),
-            };
-            let raw_hint = body["partyIdHint"].as_str().unwrap_or("");
-            // [CANTON-NOTE: SEMANTICS] Canton PartyId requires a non-empty hint prefix before
-            // `::<fingerprint>`. When `partyIdHint` is omitted or empty, generate a deterministic
-            // unique non-empty prefix so `POST /v2/parties` never allocates malformed `::<fp>`.
-            let generated_hint;
-            let hint = if raw_hint.is_empty() {
-                generated_hint = format!(
-                    "party-{}",
-                    state.submission_seq.fetch_add(1, Ordering::SeqCst)
-                );
-                generated_hint.as_str()
-            } else {
-                raw_hint
-            };
-            if let Some(c) = invalid_party_char(hint) {
-                return Some(HttpResponse::json(
-                    400,
-                    &error_body(
-                        "INVALID_ARGUMENT",
-                        &format!(
-                            "The submitted request has invalid arguments: non expected character 0x{:x} in Daml-LF Party \"{hint}\"",
-                            c as u32
-                        ),
-                        3,
-                        json!({
-                            "participant": format!("'{}'", state.participant_id().split("::").next().unwrap_or("").to_string()),
-                            "parties": format!("['{hint}']"),
-                            "category": "8",
-                            "tid": "0000000000000000",
-                            "definite_answer": "false"
-                        }),
-                    ),
-                ));
-            }
-            let id = match service.protocol_party(hint) {
-                Some(Ok(id)) => id,
-                Some(Err(e)) => {
-                    return Some(HttpResponse::json(
-                        500,
-                        &error_body("INTERNAL", &e.to_string(), 13, json!({})),
-                    ))
-                }
-                None => format!("{hint}::{}", namespace()),
-            };
-            let inserted_party = if let Ok(mut parties) = state.parties.lock() {
-                if !parties.contains(&id) {
-                    parties.push(id.clone());
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if inserted_party {
-                crate::v2_topology_events::record_party_authorization(
-                    service,
-                    None,
-                    vec![crate::v2_topology_events::StoredTopologyEvent {
-                        party_id: id.clone(),
-                        participant_id: state.participant_id(),
-                        kind: crate::v2_topology_events::TopologyAuthorizationKind::Added(1),
-                    }],
-                    3,
-                );
-            }
-            if let Ok(mut api) = state.api_parties.lock() {
-                api.insert(id.clone());
-            }
-            // [CANTON-NOTE: SEMANTICS] The party record the official participant creates with the party carries the annotations of the request
-            // (`localMetadata.annotations`) at resource version 0.
-            let annotations: std::collections::BTreeMap<String, String> = body
-                .pointer("/localMetadata/annotations")
-                .and_then(Value::as_object)
-                .into_iter()
-                .flatten()
-                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-                .collect();
-            if let Ok(mut meta) = state.party_meta.lock() {
-                meta.entry(id.clone()).or_insert((0, annotations));
-            }
-            ok(json!({ "partyDetails": party_json(state, &id, false) }))
-        }
+        ("GET", "/v2/parties") => Some(crate::v2_parties::list(service, req)),
+        ("POST", "/v2/parties") => Some(crate::v2_parties::allocate(service, req)),
         ("POST", "/v2/parties/external/generate-topology") => {
             Some(crate::v2_interactive::generate_topology(service, req))
         }
@@ -1323,14 +1167,11 @@ fn route_inner(service: &ExecutionService, req: &HttpRequest) -> Option<HttpResp
             Some(crate::v2_interactive::allocate_external_party(service, req))
         }
         ("GET", p) if p.starts_with("/v2/parties/") && !p.starts_with("/v2/parties/external/") => {
-            let party = percent_decode(&p["/v2/parties/".len()..]);
-            let parties = state.parties.lock().ok()?;
-            let found: Vec<Value> = parties
-                .iter()
-                .filter(|x| **x == party)
-                .map(|x| party_json(state, x, *x == state.participant_id()))
-                .collect();
-            ok(json!({ "partyDetails": found }))
+            Some(crate::v2_parties::get(
+                service,
+                req,
+                &percent_decode(&p["/v2/parties/".len()..]),
+            ))
         }
         ("POST", "/v2/state/active-contracts") => {
             Some(crate::v2_commands::active_contracts(service, req))

@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-During the pre-1.0 preview cycle, security fixes are provided for the latest `0.8.x` release:
+During the pre-1.0 preview cycle, security fixes are provided for the latest `0.9.x` release:
 
 | Version | Supported |
 |---|---|
-| `0.8.x` (latest) | Yes |
-| `< 0.8.0` | No |
+| `0.9.x` (latest) | Yes |
+| `< 0.9.0` | No |
 
 ## Reporting a Vulnerability
 
@@ -15,11 +15,11 @@ During the pre-1.0 preview cycle, security fixes are provided for the latest `0.
 
 Instead, send a report directly to:
 
-- **Email**: `hello@getcantonrs.dev`
-- **Subject prefix**: `[SECURITY] canton-rs: <short summary>`
+- **Email**: `hello@oltenrs.dev`
+- **Subject prefix**: `[SECURITY] oltenrs: <short summary>`
 
 Please include as much of the following as possible:
-- `canton-rs --version` and OS / architecture
+- `oltenrs --version` and OS / architecture
 - Affected subcommand, crate, or API endpoint
 - Minimal reproduction steps (or a redacted `.simrun` bundle / test vector)
 - Potential impact (e.g., sub-transaction privacy leak, authentication bypass, denial of service, state corruption)
@@ -32,5 +32,5 @@ Please include as much of the following as possible:
 
 ## Scope Notes
 
-- `canton-rs` binds local observability endpoints (`--metrics-bind`) to `127.0.0.1` by default. Exposing unauthenticated metrics or development flags (`--dev-auth`) on public interfaces is out of scope.
-- Experimental Labs repositories (such as ZK PoC prototypes) are tracked separately from the core `canton-rs` runtime.
+- `oltenrs` binds local observability endpoints (`--metrics-bind`) to `127.0.0.1` by default. Exposing unauthenticated metrics or development flags (`--dev-auth`) on public interfaces is out of scope.
+- Experimental Labs repositories (such as ZK PoC prototypes) are tracked separately from the core `oltenrs` runtime.

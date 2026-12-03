@@ -543,7 +543,7 @@ fn status_service_health_dump_log_level_and_participant_status() {
             "expected ZIP magic bytes"
         );
         let zip_str = String::from_utf8_lossy(&zip_bytes);
-        assert!(zip_str.contains("canton-rs-health-dump.json"));
+        assert!(zip_str.contains("oltenrs-health-dump.json"));
         assert!(zip_str.contains("\"logLevel\": \"DEBUG\""));
 
         // ParticipantStatus populates ports, topologyQueues, components

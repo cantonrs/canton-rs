@@ -163,7 +163,7 @@ pub fn mock_external_authorization(
         .iter()
         .filter_map(|(party, keys)| {
             let (keys, threshold) = keys.as_ref()?;
-            let seed = |i: usize| format!("canton-rs mock signature {party} {i}");
+            let seed = |i: usize| format!("oltenrs mock signature {party} {i}");
             let signatures: Vec<Signature> = if hints.expected_signatures.is_empty() {
                 keys.iter()
                     .take(*threshold as usize)

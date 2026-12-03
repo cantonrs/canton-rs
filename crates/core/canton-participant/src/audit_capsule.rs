@@ -1,5 +1,5 @@
 //! Selective Audit Capsule (`.audit-pack`): a Merkle inclusion proof of one disclosed view plus an Ed25519
-//! signature over the root (`canton-rs dpm audit-pack <create|verify>`).
+//! signature over the root (`oltenrs dpm audit-pack <create|verify>`).
 //!
 //! [CANTON-NOTE: LIMITATION] The views are caller-supplied JSON; nothing here extracts them from a ledger
 //! transaction, and the Merkle layout and `root_hash` are this module's own, not Canton's transaction
@@ -19,14 +19,14 @@ use crate::topology::PURPOSE_SIGNED_PROTOCOL_MESSAGE;
 const AUDIT_CAPSULE_VERSION: u32 = 2;
 const LEAF_DOMAIN_PREFIX: u8 = 0x00;
 const NODE_DOMAIN_PREFIX: u8 = 0x01;
-const CAPSULE_SIGN_TAG: &[u8] = b"CANTON_RS_SELECTIVE_AUDIT_CAPSULE_V2:";
+const CAPSULE_SIGN_TAG: &[u8] = b"OLTENRS_SELECTIVE_AUDIT_CAPSULE_V2:";
 /// Minimum decoded length of `view_salt_hex`. Randomness itself cannot be checked.
 pub const MIN_VIEW_SALT_BYTES: usize = 16;
 
 /// What a successful verification does not establish, stated in every summary.
 pub const CAPSULE_SCOPE_NOTE: &str =
     "views are caller-supplied, not extracted from a ledger transaction; \
-root_hash is a canton-rs capsule hash, not a Canton transaction root hash";
+root_hash is a oltenrs capsule hash, not a Canton transaction root hash";
 
 /// Domain error enum for `.audit-pack` creation and offline verification.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

@@ -157,7 +157,7 @@ fn shutdown_waits_for_the_requests_in_flight() {
     assert!(serving.is_finished(), "the server returns once drained");
 }
 
-/// R-13h: external HTTP requests strip `x-canton-rs-via-grpc` and `x-canton-rs-generated-traceparent` so external clients
+/// R-13h: external HTTP requests strip `x-oltenrs-via-grpc` and `x-oltenrs-generated-traceparent` so external clients
 /// cannot evade HTTP metrics or suppress their own `traceparent`, while in-process gRPC calls still set `via-grpc`.
 #[test]
 fn r13h_external_http_strips_internal_headers() {
@@ -239,8 +239,8 @@ fn r13h_external_http_strips_internal_headers() {
             (status, json)
         };
 
-    // 1. Attempt to spoof `x-canton-rs-via-grpc` on an external TCP HTTP GET /v2/version.
-    let (st_ver, _) = send_http("GET", "/v2/version", &[("X-Canton-Rs-Via-Grpc", "1")], b"");
+    // 1. Attempt to spoof `x-oltenrs-via-grpc` on an external TCP HTTP GET /v2/version.
+    let (st_ver, _) = send_http("GET", "/v2/version", &[("X-Oltenrs-Via-Grpc", "1")], b"");
     assert_eq!(st_ver, 200);
     let tele = service.observability.telemetry_json(&service);
     let http_ver_count: u64 = tele["requests_total"]
@@ -255,7 +255,7 @@ fn r13h_external_http_strips_internal_headers() {
         "external HTTP request must not evade HTTP counter with spoofed via-grpc header: {tele}"
     );
 
-    // 2. Attempt to spoof `x-canton-rs-generated-traceparent` alongside a caller traceparent.
+    // 2. Attempt to spoof `x-oltenrs-generated-traceparent` alongside a caller traceparent.
     let cmd_body = json!({ "commands": {
         "commands": [{"CreateCommand": {
             "templateId": "#sample-contract:AssetHolding:AssetHolding",
@@ -272,7 +272,7 @@ fn r13h_external_http_strips_internal_headers() {
         &[
             ("Content-Type", "application/json"),
             ("traceparent", TRACE),
-            ("X-Canton-Rs-Generated-Traceparent", "1"),
+            ("X-Oltenrs-Generated-Traceparent", "1"),
         ],
         cmd_body.as_bytes(),
     );
@@ -307,7 +307,7 @@ fn r13h_external_http_strips_internal_headers() {
 
     // Positive control B: in-process dispatch with VIA_GRPC_HEADER still does not increment http GET /v2/version count.
     let mut grpc_headers = HashMap::new();
-    grpc_headers.insert("x-canton-rs-via-grpc".to_string(), "1".to_string());
+    grpc_headers.insert("x-oltenrs-via-grpc".to_string(), "1".to_string());
     let inproc = dispatch_request(
         &service,
         &HttpRequest {

@@ -143,6 +143,30 @@ impl World {
         constructor_order::registered_type_count()
     }
 
+    /// An evaluation world for this world's main package that can also resolve every package of `others` (`M-018`).
+    ///
+    /// [CANTON-NOTE: SEMANTICS] Canton evaluates a command against every package vetted on the participant, not only the
+    /// packages of the DAR that carries the command's template: an interface choice of one DAR may fetch or exercise a
+    /// template implemented in another (`UBFetchInterface`). The packages of this world win on an id clash (a package id names
+    /// one immutable package, so a clash is the same package). Packages are shared, not copied (`M-008`); the value and
+    /// constructor caches start empty.
+    pub fn linked<'a>(&self, others: impl IntoIterator<Item = &'a World>) -> Self {
+        let mut packages = self.packages.clone();
+        for other in others {
+            for (id, package) in &other.packages {
+                packages
+                    .entry(id.clone())
+                    .or_insert_with(|| Arc::clone(package));
+            }
+        }
+        Self {
+            main_package_id: self.main_package_id.clone(),
+            packages,
+            val_cache: ValCache::default(),
+            ctor_cache: CtorCache::default(),
+        }
+    }
+
     /// Builds a `World` from a [`SharedLoadedDar`], sharing [`Arc<Package>`] ASTs without deep clones (`M-008`).
     pub fn from_shared_dar(loaded: &SharedLoadedDar) -> Result<Self, EvalError> {
         let world = Self::from_shared_dar_unregistered(loaded)?;
@@ -1640,4 +1664,51 @@ pub fn render_numeric(coeff: i128, scale: u8) -> String {
         out.push_str(std::str::from_utf8(dslice).unwrap_or(""));
     }
     out
+}
+
+#[cfg(test)]
+mod linked_tests {
+    use super::*;
+
+    fn world(main: &str, ids: &[&str]) -> World {
+        World {
+            main_package_id: main.to_string(),
+            packages: ids
+                .iter()
+                .map(|id| (id.to_string(), Arc::new(Package::default())))
+                .collect(),
+            val_cache: ValCache::default(),
+            ctor_cache: CtorCache::default(),
+        }
+    }
+
+    /// `M-018` `C-018-3`: a linked world shares every package AST with the worlds it links (`M-008`), so
+    /// linking adds map entries only, never a second copy of a package.
+    #[test]
+    fn linked_world_shares_package_asts_and_keeps_main() {
+        let consumer = world("consumer", &["consumer", "iface"]);
+        let implementer = world("impl", &["impl", "iface"]);
+        let linked = consumer.linked([&implementer]);
+
+        assert_eq!(linked.main_package_id(), "consumer");
+        assert_eq!(linked.package_ids(), vec!["consumer", "iface", "impl"]);
+        assert!(Arc::ptr_eq(
+            linked.package_arc("consumer").unwrap(),
+            consumer.package_arc("consumer").unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            linked.package_arc("impl").unwrap(),
+            implementer.package_arc("impl").unwrap()
+        ));
+        // a package id carried by both: this world's copy wins, and no new allocation is made
+        assert!(Arc::ptr_eq(
+            linked.package_arc("iface").unwrap(),
+            consumer.package_arc("iface").unwrap()
+        ));
+        // exactly two owners of the consumer package AST: `consumer` and `linked`
+        assert_eq!(
+            Arc::strong_count(consumer.package_arc("consumer").unwrap()),
+            2
+        );
+    }
 }

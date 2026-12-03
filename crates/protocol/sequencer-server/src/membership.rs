@@ -68,6 +68,7 @@ pub fn follow_broadcast(
         return;
     };
     let mut groups_changed = false;
+    let mut sequencers_changed = false;
     for (raw, outcome) in stored.into_iter().zip(outcomes) {
         if !outcome.is_in_force() {
             continue;
@@ -84,13 +85,23 @@ pub fn follow_broadcast(
             Some(Mapping::OwnerToKeyMapping(m)) => {
                 if let Some(previous) = registry.get(&m.member) {
                     registry.insert(rekeyed(previous, m, store));
+                } else if m.member.starts_with("SEQ::") {
+                    sequencers_changed = true;
                 }
             }
             Some(Mapping::SynchronizerTrustCertificate(c)) if removed => {
                 registry.disable(&format!("PAR::{}", c.participant_uid));
             }
             Some(Mapping::MediatorSynchronizerState(_)) => groups_changed = true,
+            Some(Mapping::SequencerSynchronizerState(_)) => sequencers_changed = true,
             _ => {}
+        }
+    }
+    if sequencers_changed {
+        for reg in in_force(store) {
+            if reg.member.starts_with("SEQ::") {
+                registry.insert(reg);
+            }
         }
     }
     if groups_changed {

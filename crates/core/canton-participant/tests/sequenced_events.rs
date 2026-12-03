@@ -422,7 +422,7 @@ fn an_event_that_declares_a_timestamp_of_signing_key_is_refused() {
 
 fn state_dir(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "canton-rs-sequenced-events-{label}-{}",
+        "oltenrs-sequenced-events-{label}-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);

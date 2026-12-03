@@ -1,7 +1,7 @@
 //! Centralized diagnostic log sink for `canton-sequencer-server`.
 //!
 //! Preserves exact default `stderr` output (relied upon by oracle harnesses) unless
-//! `CANTON_RS_LOG` is explicitly set:
+//! `OLTENRS_LOG` is explicitly set:
 //! - `off` | `0` | `false` | `warn` | `error`: disables all diagnostic lines.
 //! - `normal` | `info` | `quiet-polls` | `no-polls`: keeps state/submission RPC diagnostics while
 //!   suppressing high-frequency idle `Subscribe` / `GetTime` poll lines at the source.
@@ -19,7 +19,7 @@ enum DiagLevel {
 fn level() -> DiagLevel {
     static LEVEL: OnceLock<DiagLevel> = OnceLock::new();
     *LEVEL.get_or_init(|| {
-        std::env::var("CANTON_RS_LOG").map_or(DiagLevel::All, |v| {
+        std::env::var("OLTENRS_LOG").map_or(DiagLevel::All, |v| {
             match v.trim().to_ascii_lowercase().as_str() {
                 "off" | "0" | "false" | "warn" | "error" | "none" => DiagLevel::Off,
                 "normal" | "info" | "quiet-polls" | "no-polls" => DiagLevel::Normal,
@@ -29,7 +29,7 @@ fn level() -> DiagLevel {
     })
 }
 
-/// Returns whether domain diagnostic output is enabled (`CANTON_RS_LOG` gate).
+/// Returns whether domain diagnostic output is enabled (`OLTENRS_LOG` gate).
 pub(crate) fn enabled() -> bool {
     level() != DiagLevel::Off
 }
@@ -46,7 +46,7 @@ pub(crate) fn emit_stderr(args: std::fmt::Arguments<'_>) {
     }
 }
 
-/// Emits a high-frequency polling diagnostic line only when `CANTON_RS_LOG` is `all`/unset.
+/// Emits a high-frequency polling diagnostic line only when `OLTENRS_LOG` is `all`/unset.
 pub(crate) fn emit_poll_stderr(args: std::fmt::Arguments<'_>) {
     if poll_enabled() {
         eprintln!("{args}");

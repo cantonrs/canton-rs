@@ -105,10 +105,10 @@ pub(super) fn prepare_v12_material() -> Option<([u8; 32], [u8; 32])> {
         let cur = *seq;
         *seq += 1;
         let salt: [u8; 32] =
-            sha2::Sha256::digest(format!("canton-rs:prepare-v12-salt:{uuid}:{cur}").as_bytes())
+            sha2::Sha256::digest(format!("oltenrs:prepare-v12-salt:{uuid}:{cur}").as_bytes())
                 .into();
         let disc: [u8; 32] =
-            sha2::Sha256::digest(format!("canton-rs:prepare-v12-disc:{uuid}:{cur}").as_bytes())
+            sha2::Sha256::digest(format!("oltenrs:prepare-v12-disc:{uuid}:{cur}").as_bytes())
                 .into();
         Some((salt, disc))
     })

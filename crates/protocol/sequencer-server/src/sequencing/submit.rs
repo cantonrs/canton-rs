@@ -378,8 +378,11 @@ impl Sequencer {
             receivers.push(member.to_string());
         }
         for receiver in receivers {
+            let previous = events
+                .get(&receiver)
+                .and_then(|log| log.last().map(|e| e.timestamp))
+                .or_else(|| self.member_previous_timestamp(&receiver));
             let log = events.entry(receiver.clone()).or_default();
-            let previous = log.last().map(|e| e.timestamp);
             let is_sender = receiver == member;
             if std::env::var_os("BFT_SEQUENCED_TRACE").is_some() {
                 // what a member's event log gets (the participant logs of the official nodes say the same: counter, time, message id, envelopes)
@@ -420,24 +423,7 @@ impl Sequencer {
         self.inner.news.notify_waiters();
         let sends_to_all = submission.sends_to_all();
         if !expired && !aggregation_pending {
-            let mut bt = self
-                .inner
-                .block_ticks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !bt.initialized {
-                bt.initialized = true;
-                bt.last_block_ts = timestamp - 1;
-            }
-            bt.last_chunk_ts = bt.last_chunk_ts.max(timestamp);
-            bt.latest_bft_block_ts = Some(
-                bt.latest_bft_block_ts
-                    .map_or(timestamp, |t| t.max(timestamp)),
-            );
-            if sends_to_all {
-                bt.latest_pending_topology_tx_ts = Some(timestamp);
-                bt.latest_topology_tx_ts = Some(timestamp);
-            }
+            self.note_sequenced_chunk(timestamp, sends_to_all);
         }
         // a topology broadcast changes the synchronizer's topology state (if it is authorized) before anyone reads the state at a later time
         if !expired {
@@ -551,13 +537,14 @@ impl Sequencer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         aggregations.expire_before(timestamp);
-        let outcome = aggregations.contribute(
+        let outcome = aggregations.contribute_with_rule(
             digest,
             submission.max_sequencing_time,
             member,
             signatures.clone(),
             threshold,
             timestamp,
+            Some(rule.clone()),
         );
         let delivered_at = match &outcome {
             crate::aggregation::Contribution::Pending => Some(None),
@@ -565,12 +552,14 @@ impl Sequencer {
             _ => None,
         };
         if let (Some(delivered_at), Some(journal)) = (delivered_at, self.inner.journal.get()) {
-            if let Err(err) = journal.write(&crate::aggregation::contribution_line(
+            if let Err(err) = journal.write(&crate::aggregation::contribution_line_with_meta(
                 &digest,
                 submission.max_sequencing_time,
                 member,
                 delivered_at,
                 &signatures,
+                timestamp,
+                rule,
             )) {
                 crate::diag::diag_eprintln!(
                     "JOURNAL write failed for aggregation contribution of {member}: {err}"

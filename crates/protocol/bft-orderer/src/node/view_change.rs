@@ -1,6 +1,6 @@
 //! View changes of a consensus node: segments, leaders, new views and their validation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30 as bft;
 
@@ -8,9 +8,9 @@ use crate::consensus::pre_prepare_message;
 
 use super::{ConsensusNode, Event};
 
-/// Maximum view number ahead of a segment's current view accepted into `view_changes` to prevent
-/// unbounded future-view map DoS (`RT-033`).
-pub const MAX_FUTURE_VIEWS: i64 = 16;
+/// Factor multiplied by `topology.len()` for the maximum accepted future `ViewChange` view
+/// (`SegmentState.ViewNumbersWindowTopologySizeFactor`, `SegmentState.scala:66-69, 970`).
+pub const VIEW_NUMBERS_WINDOW_TOPOLOGY_SIZE_FACTOR: usize = 2;
 
 impl ConsensusNode {
     pub(super) fn segment_index_of_block(&self, block: i64) -> Option<usize> {
@@ -31,6 +31,11 @@ impl ConsensusNode {
             .position(|l| *l == self.epoch.segments[segment].original_leader)?;
         let n = leaders.len() as i64;
         Some(leaders[((original as i64 + view.rem_euclid(n)) % n) as usize].clone())
+    }
+
+    fn view_change_window_size(&self) -> i64 {
+        let factor = self.config.consensus_view_change_numbers_window_factor;
+        self.nodes.len().saturating_mul(factor) as i64
     }
 
     fn weak(&self) -> usize {
@@ -130,7 +135,7 @@ impl ConsensusNode {
                 .insert(self.me.clone(), signed.clone());
             out.push(signed);
         }
-        self.advance_view_change(segment, view, now_ms, out);
+        self.advance_view_change(segment, view, now_ms, now_ms as i64 * 1000, out);
     }
 
     /// What the state of a view change allows, once each (`SegmentState.advanceViewChange`): start it on a weak quorum of view changes, start the nested timer on a
@@ -140,6 +145,7 @@ impl ConsensusNode {
         segment: usize,
         view: i64,
         now_ms: u64,
+        now_micros: i64,
         out: &mut Vec<bft::SignedMessage>,
     ) {
         let weak = self.weak();
@@ -178,7 +184,7 @@ impl ConsensusNode {
             .get(&view)
             .and_then(|v| v.new_view.clone());
         if let Some(new_view) = new_view {
-            self.complete_view_change(segment, view, &new_view, now_ms, out);
+            self.complete_view_change(segment, view, &new_view, now_ms, now_micros, out);
         }
     }
 
@@ -281,13 +287,51 @@ impl ConsensusNode {
         Some(self.sign(&message))
     }
 
+    /// Validates all consensus certificates embedded in a `ViewChange` message for `segment` and
+    /// `view`.
+    ///
+    /// [CANTON-NOTE: SEMANTICS] `ViewChangeMessageValidator.scala:70-83, 182-187`: every embedded
+    /// certificate must verify for the epoch, belong to `segment`, and target a distinct
+    /// `block_number` (at most one consensus certificate per block in a `ViewChange`).
+    fn check_view_change_certs(
+        &self,
+        segment: usize,
+        view: i64,
+        vc: &bft::ViewChange,
+    ) -> Result<(), String> {
+        let epoch = self.epoch.info.number;
+        let slots = &self.epoch.segments[segment].slots;
+        let mut seen_blocks = BTreeSet::new();
+        for cert in &vc.consensus_certs {
+            self.verify_certificate(cert, view)?;
+            let Some(pp) = Self::pre_prepare_of(cert).and_then(|s| Self::decode_consensus(&s))
+            else {
+                return Err("an undecodable certificate proposal".into());
+            };
+            let cmeta = pp.block_metadata.unwrap_or_default();
+            if cmeta.epoch_number != epoch || !slots.contains(&cmeta.block_number) {
+                return Err(format!(
+                    "a certificate for block {} of epoch {} outside segment",
+                    cmeta.block_number, cmeta.epoch_number
+                ));
+            }
+            if !seen_blocks.insert(cmeta.block_number) {
+                return Err(format!(
+                    "more than one consensus certificate for block {}",
+                    cmeta.block_number
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// A `ViewChange` or `NewView` of another node (its signature checked by the caller).
     pub(super) fn on_view_change_message(
         &mut self,
         signed: bft::SignedMessage,
         message: bft::ConsensusMessage,
         now_ms: u64,
-        _now_micros: i64,
+        now_micros: i64,
         out: &mut Vec<bft::SignedMessage>,
     ) {
         let Some(meta) = message.block_metadata else {
@@ -307,11 +351,17 @@ impl ConsensusNode {
         {
             return;
         }
-        // [CANTON-NOTE: DEFENSIVE] Reject view-change messages far ahead of the segment's active
-        // view so a single Byzantine node cannot bloat `SegmentView.view_changes` unboundedly (`RT-033`).
-        if view > self.segments[segment].view.saturating_add(MAX_FUTURE_VIEWS) {
+        // [CANTON-NOTE: SEMANTICS] `SegmentState.scala:522-553`: reject `ViewChange` messages
+        // beyond `currentView + 2 * topology.len()`, but NEVER reject valid `NewView` messages
+        // advancing past the window (since a `NewView` embeds a strong quorum).
+        let window_size = self.view_change_window_size();
+        if matches!(
+            message.message,
+            Some(bft::consensus_message::Message::ViewChange(_))
+        ) && view > self.segments[segment].view.saturating_add(window_size)
+        {
             self.push_event(Event::Dropped(format!(
-                "a view-change message of {} for distant future view {view} (current {})",
+                "a view-change message of {} for distant future view {view} (current {}, window {window_size})",
                 message.from, self.segments[segment].view
             )));
             return;
@@ -320,33 +370,12 @@ impl ConsensusNode {
             Some(bft::consensus_message::Message::ViewChange(ref vc)) => {
                 // [CANTON-NOTE: INVARIANT] Validate every certificate embedded in a `ViewChange`
                 // before storing it so a Byzantine peer cannot poison an honest leader's `make_new_view` (`RT-033`).
-                let epoch = self.epoch.info.number;
-                let slots = &self.epoch.segments[segment].slots;
-                for cert in &vc.consensus_certs {
-                    if let Err(why) = self.verify_certificate(cert, view) {
-                        self.push_event(Event::Dropped(format!(
-                            "a view change of {} for view {view} carries an invalid certificate: {why}",
-                            message.from
-                        )));
-                        return;
-                    }
-                    let Some(pp) =
-                        Self::pre_prepare_of(cert).and_then(|s| Self::decode_consensus(&s))
-                    else {
-                        self.push_event(Event::Dropped(format!(
-                            "a view change of {} for view {view} carries an undecodable certificate proposal",
-                            message.from
-                        )));
-                        return;
-                    };
-                    let cmeta = pp.block_metadata.unwrap_or_default();
-                    if cmeta.epoch_number != epoch || !slots.contains(&cmeta.block_number) {
-                        self.push_event(Event::Dropped(format!(
-                            "a view change of {} for view {view} carries a certificate for block {} of epoch {} outside segment",
-                            message.from, cmeta.block_number, cmeta.epoch_number
-                        )));
-                        return;
-                    }
+                if let Err(why) = self.check_view_change_certs(segment, view, vc) {
+                    self.push_event(Event::Dropped(format!(
+                        "a view change of {} for view {view} carries an invalid certificate: {why}",
+                        message.from
+                    )));
+                    return;
                 }
                 self.segments[segment]
                     .view_changes
@@ -379,12 +408,12 @@ impl ConsensusNode {
             }
             _ => return,
         }
-        self.advance_view_change(segment, view, now_ms, out);
+        self.advance_view_change(segment, view, now_ms, now_micros, out);
     }
 
     /// `ViewChangeMessageValidator.validateNewViewMessage`: the view changes are of this segment and view, from distinct nodes and enough of them, and the
     /// pre-prepares are exactly what the view changes call for. Signatures of what a `NewView` embeds are checked when the node has the keys.
-    fn validate_new_view(
+    pub(super) fn validate_new_view(
         &self,
         segment: usize,
         view: i64,
@@ -396,7 +425,7 @@ impl ConsensusNode {
         let slots = &self.epoch.segments[segment].slots;
         let first = slots[0];
         let epoch = self.epoch.info.number;
-        let mut senders = std::collections::BTreeSet::new();
+        let mut senders = BTreeSet::new();
         let mut decoded = Vec::new();
         for m in &nv.view_changes {
             self.verify_embedded(m)?;
@@ -429,20 +458,7 @@ impl ConsensusNode {
             ));
         }
         for vc in &decoded {
-            for cert in &vc.consensus_certs {
-                self.verify_certificate(cert, view)?;
-                let Some(pp) = Self::pre_prepare_of(cert).and_then(|s| Self::decode_consensus(&s))
-                else {
-                    return Err("a view change certificate with an undecodable pre-prepare".into());
-                };
-                let cmeta = pp.block_metadata.unwrap_or_default();
-                if cmeta.epoch_number != epoch || !slots.contains(&cmeta.block_number) {
-                    return Err(format!(
-                        "a view change certificate for block {} of epoch {} outside segment",
-                        cmeta.block_number, cmeta.epoch_number
-                    ));
-                }
-            }
+            self.check_view_change_certs(segment, view, vc)?;
         }
         let certs = Self::certificate_per_block(&decoded);
         if nv.pre_prepares.len() != slots.len() {
@@ -516,12 +532,58 @@ impl ConsensusNode {
     /// with the captured `epoch` before ordering blocks, and return immediately whenever
     /// `self.epoch.info.number != epoch` so no stale `segment` index or old-epoch `slots` leak
     /// into the newly started epoch.
+    fn drain_votes_for_view(seg: &mut super::SegmentView, view: i64) -> Vec<bft::SignedMessage> {
+        let mut votes = Vec::new();
+        let mut keep_rehydrated = std::collections::VecDeque::new();
+        while let Some(signed) = seg.rehydrated_future.pop_front() {
+            let Some(msg) = Self::decode_consensus(&signed) else {
+                continue;
+            };
+            if msg.view_number == view {
+                if matches!(
+                    msg.message,
+                    Some(
+                        bft::consensus_message::Message::Prepare(_)
+                            | bft::consensus_message::Message::Commit(_)
+                    )
+                ) {
+                    votes.push(signed);
+                }
+            } else if msg.view_number > view {
+                keep_rehydrated.push_back(signed);
+            }
+        }
+        seg.rehydrated_future = keep_rehydrated;
+
+        for signed in seg.future.drain() {
+            let Some(msg) = Self::decode_consensus(&signed) else {
+                continue;
+            };
+            if msg.view_number == view {
+                if matches!(
+                    msg.message,
+                    Some(
+                        bft::consensus_message::Message::Prepare(_)
+                            | bft::consensus_message::Message::Commit(_)
+                    )
+                ) {
+                    votes.push(signed);
+                }
+            } else if msg.view_number > view {
+                let from = signed.from.clone();
+                let _ = seg.future.enqueue(&from, signed);
+            }
+        }
+        votes
+    }
+
     fn complete_view_change(
         &mut self,
         segment: usize,
         view: i64,
         new_view: &bft::SignedMessage,
         now_ms: u64,
+        now_micros: i64,
         out: &mut Vec<bft::SignedMessage>,
     ) {
         let Some(message) = Self::decode_consensus(new_view) else {
@@ -557,6 +619,11 @@ impl ConsensusNode {
             first_block: slots[0],
             view,
         });
+        let vote_micros = if now_micros > 0 {
+            now_micros
+        } else {
+            now_ms as i64 * 1000
+        };
         // a block that is complete stays; the others begin the new view
         for block in &slots {
             if self.is_ordered(*block) {
@@ -565,7 +632,7 @@ impl ConsensusNode {
             if let Some(bft::consensus_certificate::Certificate::CommitCertificate(c)) =
                 certs.get(block).and_then(|c| c.certificate.clone())
             {
-                self.order_with_commit_certificate(*block, c, now_ms, 0, out);
+                self.order_with_commit_certificate(*block, c, now_ms, vote_micros, out);
                 if self.epoch.info.number != epoch {
                     return;
                 }
@@ -577,6 +644,17 @@ impl ConsensusNode {
             state.prepares.clear();
             state.commits.clear();
             state.commit_sent = false;
+            state.missing_pre_prepare_requested = false;
+        }
+        // [CANTON-NOTE: SEMANTICS] `SegmentState.scala:915-944`: replay queued `Prepare`/`Commit`
+        // votes (discarding queued `PrePrepare`s) BEFORE installing the `NewView`'s `PrePrepare`s so
+        // rehydrated local votes suppress duplicate signing and queued quorum votes advance immediately.
+        let queued_votes = Self::drain_votes_for_view(&mut self.segments[segment], view);
+        for message in queued_votes {
+            self.accept(message, now_ms, vote_micros, out);
+            if self.epoch.info.number != epoch {
+                return;
+            }
         }
         // the proposals the new view carries, as pre-prepares of the blocks that are not complete
         for (block, signed) in slots.iter().zip(&nv.pre_prepares) {
@@ -590,15 +668,7 @@ impl ConsensusNode {
             }
         }
         for block in &slots {
-            self.advance(*block, now_ms, now_ms as i64 * 1000, out);
-            if self.epoch.info.number != epoch {
-                return;
-            }
-        }
-        // the votes of this view that came while it was being installed
-        let queued = self.segments[segment].future.drain();
-        for message in queued {
-            self.accept(message, now_ms, now_ms as i64 * 1000, out);
+            self.advance(*block, now_ms, vote_micros, out);
             if self.epoch.info.number != epoch {
                 return;
             }

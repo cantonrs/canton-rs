@@ -4,7 +4,7 @@ use clap::Parser;
 #[derive(Parser)]
 #[command(
     name = "ledger-grpc-server",
-    about = "Ledger API v2 over gRPC for canton-rust"
+    about = "Ledger API v2 over gRPC for oltenrs"
 )]
 struct Cli {
     #[command(flatten)]

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to package (e.g. v0.9.3); creates a Draft Release only"
+        description: "Release tag to package (e.g. v0.9.4); creates a Draft Release only"
         required: true
         type: string
 
@@ -16,7 +16,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  PACKAGE_NAME: canton-rs
+  PACKAGE_NAME: oltenrs
   BINARY_NAME: oltenrs
 
 jobs:
@@ -117,7 +117,6 @@ jobs:
 
           cp "target/${{ matrix.target }}/release/${{ env.BINARY_NAME }}" "${STAGE_DIR}/${{ env.BINARY_NAME }}"
           chmod +x "${STAGE_DIR}/${{ env.BINARY_NAME }}"
-          ln -s "${{ env.BINARY_NAME }}" "${STAGE_DIR}/canton-rs"
           cp LICENSE-APACHE NOTICE "${STAGE_DIR}/"
           if [[ -f README.md ]]; then
             cp README.md "${STAGE_DIR}/"

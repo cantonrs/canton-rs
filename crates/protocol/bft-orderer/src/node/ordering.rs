@@ -1,16 +1,14 @@
 //! Ordering of a consensus node: commit certificates, pre-prepares, output draining and epochs.
 
+use std::collections::BTreeSet;
+
 use canton_proto::com::digitalasset::canton::synchronizer::sequencing::sequencer::bftordering::v30 as bft;
 
-use crate::consensus::{
-    block_hash_of_evidence, commit_message, pre_prepare_message, prepare_message,
-};
+use crate::consensus::{block_hash_of_evidence, commit_message, prepare_message};
 use crate::epoch::Epoch;
-use crate::verify::MAX_PROOFS_PER_PROPOSAL;
 
 use super::{
     hex_of, BatchRef, ConsensusNode, EpochTopology, Event, ReceivedCommit, StoredPrePrepare,
-    EMPTY_BLOCK_CREATION_MILLIS,
 };
 
 impl ConsensusNode {
@@ -94,6 +92,18 @@ impl ConsensusNode {
             return;
         }
         let empty = proofs.is_empty();
+        let started_batches: Vec<BatchRef> = if !self.replaying && !empty {
+            proofs
+                .iter()
+                .map(|p| BatchRef {
+                    id: p.batch_id.clone(),
+                    epoch: p.epoch_number,
+                    ackers: p.acks.iter().map(|a| a.from.clone()).collect(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         if std::env::var_os("BFT_NODE_DUMP").is_some() {
             self.push_event(Event::Dropped(format!(
                 "DUMP pre-prepare block {block} evidence {} hash {}",
@@ -101,12 +111,26 @@ impl ConsensusNode {
                 hex_of(&hash)
             )));
         }
-        let state = self.blocks.entry(block).or_default();
-        state.pre_prepare = Some(StoredPrePrepare {
-            hash,
-            empty,
-            signed,
-        });
+        let already_ordered = {
+            let state = self.blocks.entry(block).or_default();
+            state.missing_pre_prepare_requested = false;
+            state.pre_prepare = Some(StoredPrePrepare {
+                hash,
+                empty,
+                signed,
+            });
+            state.ordered.is_some()
+        };
+        if !already_ordered && !started_batches.is_empty() {
+            // [CANTON-NOTE: SEMANTICS] `OutputModule.scala:616-629`, `IssConsensusModule.scala:449, 894`:
+            // notify availability as soon as a non-empty `PrePrepare` arrives so missing batches
+            // can be pre-fetched before consensus completes.
+            self.push_event(Event::BlockStarted {
+                epoch: self.epoch.info.number,
+                block,
+                batches: started_batches,
+            });
+        }
     }
 
     /// The steps of a block that its state allows, once each (`PbftBlockState.advance`).
@@ -124,6 +148,25 @@ impl ConsensusNode {
             return;
         };
         let Some(pp) = &state.pre_prepare else {
+            // [CANTON-NOTE: SEMANTICS] `PbftBlockState.scala:142-160, 249-250`: in view 0, once
+            // a weak quorum of `Prepare`s arrives while `PrePrepare` is still missing, emit
+            // `RequestMissingPrePrepare` once per block from `prepareMap` keys.
+            let weak = crate::topology::weak_quorum_size(self.nodes.len());
+            if state.view == 0
+                && !state.missing_pre_prepare_requested
+                && state.ordered.is_none()
+                && state.prepares.len() >= weak
+            {
+                let nodes_with_pre_prepare: Vec<String> = state.prepares.keys().cloned().collect();
+                if let Some(state_mut) = self.blocks.get_mut(&block) {
+                    state_mut.missing_pre_prepare_requested = true;
+                }
+                self.push_event(Event::RequestMissingPrePrepare {
+                    epoch,
+                    block,
+                    nodes_with_pre_prepare,
+                });
+            }
             return;
         };
         let hash = pp.hash.clone();
@@ -219,6 +262,16 @@ impl ConsensusNode {
             .encode_to_vec()
         });
         state.ordered = Some(certificate);
+        let ordered_batches: std::collections::BTreeSet<Vec<u8>> = state
+            .pre_prepare
+            .as_ref()
+            .and_then(|p| Self::decode_consensus(&p.signed))
+            .and_then(|c| match c.message {
+                Some(bft::consensus_message::Message::PrePrepare(pp)) => pp.block,
+                _ => None,
+            })
+            .map(|b| b.proofs.into_iter().map(|p| p.batch_id).collect())
+            .unwrap_or_default();
         // a block ordered in a view other than the first (its proposal is the one of a new view): its original leader is punished in the next epoch
         let proposal_view = state
             .pre_prepare
@@ -230,6 +283,19 @@ impl ConsensusNode {
             if let Some(leader) = self.epoch.leader_of(block) {
                 self.punished.insert(leader.to_string());
             }
+        }
+        // [CANTON-NOTE: SEMANTICS] `OriginalLeaderSegmentState.scala:84-89, 211-213` and
+        // `IssSegmentModule.scala:435, 471-475`: once any block in this node's own original
+        // segment is ordered with `view_number > 0` (via normal commits, `CommitCertificate`
+        // retransmission, `NewView`, or startup PBFT replay), a quorum has already view-changed
+        // the segment, so the original leader stops proposing view-0 blocks for this epoch.
+        if proposal_view > 0
+            && self
+                .epoch
+                .segment_of(&self.me)
+                .is_some_and(|s| s.slots.contains(&block))
+        {
+            self.observed_nonzero_view_block = true;
         }
         if let Some(certificate) = certified {
             self.push_event(Event::BlockCertified {
@@ -243,8 +309,105 @@ impl ConsensusNode {
             block,
             empty,
         });
+        self.return_unordered_proofs(block, &ordered_batches);
         self.drain_output();
         self.on_ordered(block, now_ms, now_micros, out);
+    }
+
+    /// What this node proposed for `block` and the ordered block does not carry goes back to the front of `pending_proofs`, if still valid: the
+    /// next proposal names it again.
+    ///
+    /// [CANTON-NOTE: SEMANTICS] `IssSegmentModule.scala:304-317, 476-486`, `AvailabilityModule.scala:793-818`: availability keeps a proposal's batches
+    /// until consensus reports them ordered, and proposes again what a bottom block (a new view's empty block) replaced. U-74 L2: the proofs used to
+    /// be gone once proposed, so the requests of a proposal lost to a view change were never ordered.
+    /// [CANTON-NOTE: LIMITATION] The proposed proofs are in memory, as `pending_proofs` is: a restart loses them (the official availability state is
+    /// in memory too, and its dissemination starts over).
+    pub(super) fn return_unordered_proofs(
+        &mut self,
+        block: i64,
+        ordered_batches: &std::collections::BTreeSet<Vec<u8>>,
+    ) {
+        let Some(proposed) = self.proposed_proofs.remove(&block) else {
+            return;
+        };
+        let epoch = self.epoch.info.number;
+        let back: Vec<bft::ProofOfAvailability> = proposed
+            .into_iter()
+            .filter(|p| !ordered_batches.contains(&p.batch_id))
+            .filter(|p| crate::verify::batch_still_valid(p.epoch_number, epoch))
+            .collect();
+        if back.is_empty() {
+            return;
+        }
+        let room = crate::node::MAX_PENDING_PROOFS.saturating_sub(self.pending_proofs.len());
+        let count = back.len().min(room);
+        self.pending_proofs
+            .splice(0..0, back.into_iter().take(count));
+    }
+
+    /// Drains availability proofs whose valid acks fell below the active weak quorum after a
+    /// topology or key change so the availability layer can re-disseminate them
+    /// (`DisseminationStatus.changeMembership`).
+    pub fn take_regressed_proofs(&mut self) -> Vec<bft::ProofOfAvailability> {
+        std::mem::take(&mut self.regressed_proofs)
+    }
+
+    /// Revalidates `self.pending_proofs` against the active epoch's topology, keys, and epoch
+    /// validity window, trimming stale/invalid acks and moving proofs below weak quorum into
+    /// `self.regressed_proofs`.
+    ///
+    /// [CANTON-NOTE: SEMANTICS] `DisseminationStatus.scala:78-107` and
+    /// `AvailabilityModule.scala:821-901`: when the ordering topology or keys change at an epoch
+    /// boundary, acks from removed nodes or unverified keys are stripped (`updateAcks`); proofs
+    /// still meeting `weak_quorum_size(nodes.len())` remain queued for proposal while proofs below
+    /// weak quorum regress for re-dissemination instead of producing invalid proposals (`check_proofs`).
+    pub fn revalidate_pending_proofs(&mut self) {
+        let epoch = self.epoch.info.number;
+        let weak = crate::topology::weak_quorum_size(self.nodes.len());
+        let pending = std::mem::take(&mut self.pending_proofs);
+        let mut kept = Vec::with_capacity(pending.len());
+        for mut proof in pending {
+            if proof.epoch_number > epoch
+                || !crate::verify::batch_still_valid(proof.epoch_number, epoch)
+            {
+                continue;
+            }
+            let Ok(batch_id) = crate::availability::BatchId::from_proto(&proof.batch_id) else {
+                continue;
+            };
+            let mut seen = BTreeSet::new();
+            let mut valid_acks = Vec::with_capacity(proof.acks.len());
+            for ack in proof.acks {
+                if !self.nodes.contains(&ack.from) || seen.contains(&ack.from) {
+                    continue;
+                }
+                let Some(sig) = ack.signature.as_ref() else {
+                    continue;
+                };
+                let Some(key) = (self.keys)(&ack.from, &sig.signed_by) else {
+                    continue;
+                };
+                if crate::availability::verify_ack(
+                    &batch_id,
+                    proof.epoch_number,
+                    &ack.from,
+                    sig,
+                    &key,
+                )
+                .is_ok()
+                {
+                    seen.insert(ack.from.clone());
+                    valid_acks.push(ack);
+                }
+            }
+            proof.acks = valid_acks;
+            if proof.acks.len() >= weak {
+                kept.push(proof);
+            } else if self.regressed_proofs.len() < super::MAX_PENDING_PROOFS {
+                self.regressed_proofs.push(proof);
+            }
+        }
+        self.pending_proofs = kept;
     }
 
     /// The blocks that are ordered and whose turn it is, in the order of their numbers (`OutputModule`): each gets its BFT time from the commits that ordered the block
@@ -285,7 +448,10 @@ impl ConsensusNode {
                     crate::bft_time::block_bft_time(&commit_times, previous),
                     true,
                 ),
-                None => (crate::bft_time::median(&commit_times), false),
+                // [CANTON-NOTE: SEMANTICS] `OutputModule.scala:1558-1563`, `BftTime.scala:37-45`:
+                // when no prior block BFT time is recorded, Canton passes `CantonTimestamp.Epoch` (0)
+                // to `BftTime.blockBftTime`, yielding `max(median, Epoch + 1ms)`.
+                None => (crate::bft_time::first_block_bft_time(&commit_times), false),
             };
             self.last_block_bft_time = Some(time);
             self.next_output_block += 1;
@@ -329,7 +495,8 @@ impl ConsensusNode {
             .segment_of(&self.me)
             .is_some_and(|s| s.slots.contains(&block))
         {
-            self.propose_not_before_ms = now_ms + EMPTY_BLOCK_CREATION_MILLIS;
+            self.propose_not_before_ms =
+                now_ms + self.config.consensus_empty_block_creation_timeout_ms;
         }
         // the segment made progress: its timer starts over (`IssSegmentModule`, after `OrderedBlockStored`), and stops when the segment is complete
         if let Some(si) = self.segment_index_of_block(block) {
@@ -345,6 +512,13 @@ impl ConsensusNode {
         let ordered = self.blocks.values().filter(|b| b.ordered.is_some()).count() as i64;
         if ordered == self.epoch.info.length {
             self.next_epoch(now_ms, now_micros, out);
+        } else if !self.replaying && self.is_progress_blocked() {
+            // [CANTON-NOTE: SEMANTICS] `IssSegmentModule.scala:355-361`: after any block orders,
+            // if this leader can propose and is blocking progress, immediately propose an empty
+            // block (or flush remaining slots) without waiting for `EMPTY_BLOCK_CREATION_MILLIS`.
+            // Suppressed during restart replay (`self.replaying`) so saved `PrePrepare`s are
+            // restored before any new proposals are minted.
+            self.maybe_propose(now_ms, now_micros, out);
         }
     }
 
@@ -356,12 +530,32 @@ impl ConsensusNode {
             .get(&last)
             .and_then(|b| b.ordered.clone())
             .unwrap_or_default();
-        // [CANTON-NOTE: SEMANTICS] The next epoch runs on the ordering topology in force at its start (`NewEpochTopology`): its nodes lead, vote and
-        // make its quorums, and the leader selection carries the blacklist over to them.
-        let next = self
+        // [CANTON-NOTE: SEMANTICS] `OutputModule.fetchNewEpochTopologyIfNeeded` / `IssConsensusModule.processNewEpochTopology`:
+        // the next epoch starts once the output has the epoch's last block and the topology at its end (`NewEpochMembership`),
+        // and pauses while downstream output backpressure is active (`OutputModule.scala:1351-1370`).
+        if self.deferred_epoch_start || self.output_paused {
+            self.awaiting_next_epoch = true;
+            return;
+        }
+        let topology = self
             .topology_source
             .as_ref()
-            .and_then(|source| source(self.epoch.info.number + 1))
+            .and_then(|source| source(self.epoch.info.number + 1));
+        self.enter_next_epoch(topology, None, now_ms, now_micros, out);
+    }
+
+    /// The next epoch on `topology` (or the current nodes and length), with `keys` when they changed.
+    pub(super) fn enter_next_epoch(
+        &mut self,
+        topology: Option<EpochTopology>,
+        keys: Option<crate::verify::KeyLookup>,
+        now_ms: u64,
+        now_micros: i64,
+        out: &mut Vec<bft::SignedMessage>,
+    ) {
+        // [CANTON-NOTE: SEMANTICS] The next epoch runs on the ordering topology in force at its start (`NewEpochTopology`): its nodes lead, vote and
+        // make its quorums, and the leader selection carries the blacklist over to them.
+        let next = topology
             .map(|mut t| {
                 t.nodes.sort();
                 t.nodes.dedup();
@@ -371,17 +565,35 @@ impl ConsensusNode {
             .unwrap_or_else(|| EpochTopology {
                 nodes: self.nodes.clone(),
                 length: self.epoch.info.length,
+                params: None,
             });
+        // the next epoch's parameters, and its blacklisting for the leader selection (`updateBlacklist` reads the new topology's)
+        if let Some(params) = next.params {
+            self.params = params;
+        }
         let info = self.epoch.info.next(next.length);
         self.previous_nodes = Some(std::mem::replace(&mut self.nodes, next.nodes));
-        self.policy = self.policy.next(&self.nodes, &self.punished);
+        // the keys of the epoch before stay for the canonical commits of its last block (`previousCryptoProvider`)
+        self.previous_keys = keys.map(|k| std::mem::replace(&mut self.keys, k));
+        self.policy = self
+            .policy
+            .next_with(&self.nodes, &self.punished, self.params.blacklist);
         self.policy.epoch_length = next.length;
         self.punished.clear();
         self.epoch = Epoch::with_leaders(info, self.policy.leaders());
         self.blocks.clear();
+        // [CANTON-NOTE: SEMANTICS] `IssConsensusModule.scala:721-748`: a node the new ordering topology does not have does not start the epoch and
+        // waits to be decommissioned; it neither proposes nor votes (U-74 S6).
+        if !self.nodes.contains(&self.me) {
+            self.offboarded = true;
+            self.push_event(Event::OffBoarded { epoch: info.number });
+            return;
+        }
+        self.revalidate_pending_proofs();
         self.reset_segments(now_ms);
         self.next_slot_index = 0;
-        self.propose_not_before_ms = now_ms + EMPTY_BLOCK_CREATION_MILLIS;
+        self.observed_nonzero_view_block = false;
+        self.propose_not_before_ms = now_ms + self.config.consensus_empty_block_creation_timeout_ms;
         self.push_event(Event::EpochStarted {
             epoch: info.number,
             start_block: info.start_block_number,
@@ -398,77 +610,61 @@ impl ConsensusNode {
         now_micros: i64,
         out: &mut Vec<bft::SignedMessage>,
     ) {
-        let Some(segment) = self.epoch.segment_of(&self.me).cloned() else {
+        let Some((slots, slot_idx)) = self
+            .next_proposable_slot()
+            .map(|(s, idx)| (s.slots.clone(), idx))
+        else {
             return;
         };
-        if now_ms < self.propose_not_before_ms && self.pending_proofs.is_empty() {
-            return;
-        }
-        // a segment in another view is led by the leader of that view, with a proposal for every block in the `NewView`
-        if let Some(si) = self.segment_index_of_block(segment.slots[0]) {
-            if self.segments[si].view != 0 || self.segments[si].in_view_change {
-                return;
-            }
-        }
-        // [CANTON-NOTE: RESTART] a slot of this segment that already has a proposal (one this node made before it was restarted, learned again from the peers' retransmission)
-        // is not proposed again: the others have it, and a second, different proposal for the slot would be a lie
-        while segment
-            .slots
-            .get(self.next_slot_index)
-            .is_some_and(|b| self.blocks.get(b).is_some_and(|s| s.pre_prepare.is_some()))
+        // [CANTON-NOTE: SEMANTICS] `OriginalLeaderSegmentState.scala:67-68` and
+        // `IssSegmentModule.scala:355-361`: do not wait for `EMPTY_BLOCK_CREATION_MILLIS` when
+        // proofs are pending or `BlockedProgressDetector` sees this segment blocking progress.
+        if now_ms < self.propose_not_before_ms
+            && self.pending_proofs.is_empty()
+            && !self.is_progress_blocked()
         {
-            self.next_slot_index += 1;
-        }
-        let Some(&block) = segment.slots.get(self.next_slot_index) else {
-            return;
-        };
-        // one block at a time: the previous slot of the segment is ordered
-        if self.next_slot_index > 0 && !self.is_ordered(segment.slots[self.next_slot_index - 1]) {
             return;
         }
+        let block = slots[slot_idx];
         // the commits that ordered the previous block of the segment, or the last block of the epoch before
-        let commits: Vec<bft::SignedMessage> = if self.next_slot_index > 0 {
+        let commits: Vec<bft::SignedMessage> = if slot_idx > 0 {
             self.blocks
-                .get(&segment.slots[self.next_slot_index - 1])
+                .get(&slots[slot_idx - 1])
                 .and_then(|b| b.ordered.clone())
                 .unwrap_or_default()
         } else {
             self.last_epoch_last_commits.clone()
         };
-        let message = pre_prepare_message(
-            self.epoch.info.number,
-            block,
-            0,
-            &self.me,
-            bft::OrderingBlock {
-                // the first block of a genesis segment is empty (its canonical commit set is), or the others refuse it
-                proofs: if self.epoch.info.number == 0 && self.next_slot_index == 0 {
-                    Vec::new()
-                } else {
-                    let take = self.pending_proofs.len().min(MAX_PROOFS_PER_PROPOSAL);
-                    let drained: Vec<_> = self.pending_proofs.drain(..take).collect();
-                    if self.pending_proofs.capacity() > 256
-                        && self.pending_proofs.len().saturating_mul(4)
-                            < self.pending_proofs.capacity()
-                    {
-                        self.pending_proofs
-                            .shrink_to(self.pending_proofs.len().max(64));
-                    }
-                    drained
-                },
+        // the first block of a genesis segment is empty (its canonical commit set is), or the others refuse it
+        let proofs = if self.epoch.info.number == 0 && slot_idx == 0 {
+            Vec::new()
+        } else {
+            let take = self
+                .pending_proofs
+                .len()
+                .min(self.params.max_batches_per_proposal);
+            let drained: Vec<_> = self.pending_proofs.drain(..take).collect();
+            if !drained.is_empty() {
+                self.proposed_proofs.insert(block, drained.clone());
+            }
+            if self.pending_proofs.capacity() > 256
+                && self.pending_proofs.len().saturating_mul(4) < self.pending_proofs.capacity()
+            {
+                self.pending_proofs
+                    .shrink_to(self.pending_proofs.len().max(64));
+            }
+            drained
+        };
+        self.propose_slot_or_flush(
+            super::blocked_progress::ProposalSpec {
+                slots: &slots,
+                slot_idx,
+                proofs,
+                commits,
+                now_ms,
+                now_micros,
             },
-            bft::CanonicalCommitSet {
-                canonical_commits: commits,
-            },
+            out,
         );
-        let signed = self.sign(&message);
-        self.next_slot_index += 1;
-        // not again before the block is ordered
-        self.propose_not_before_ms = u64::MAX;
-        // the proposal comes back into this node as if it had been received (its own Prepare follows)
-        let mut mine = Vec::new();
-        self.accept(signed.clone(), now_ms, now_micros, &mut mine);
-        out.push(signed);
-        out.extend(mine);
     }
 }

@@ -226,6 +226,8 @@ fn is_followed(code: Code) -> bool {
             | Code::SynchronizerParametersState
             | Code::MediatorSynchronizerState
             | Code::SequencerSynchronizerState
+            // the BFT orderer of a sequencer runs each epoch on the parameters in force at its start (U-74 S9)
+            | Code::SequencingParametersState
             | Code::LsuAnnouncement
             | Code::LsuSequencerConnectionSuccessor
     )
@@ -523,6 +525,53 @@ impl Tracker {
             })
     }
 
+    /// Read-only snapshot of ALL participants' active `VettedPackages` mappings in force
+    /// (`participant_uid -> (serial, Vec<VettedPackageEntry>)`), deterministically ordered by UID.
+    ///
+    /// [CANTON-NOTE: SEMANTICS] Mirrors Canton 3.7.2 `PackageOps.scala:294-389`: exposes every
+    /// participant's in-force vetting entries (local + remote) including validity bounds and serial.
+    pub fn all_vetted_package_windows(&self) -> BTreeMap<String, (u32, Vec<VettedPackageEntry>)> {
+        self.vetted_package_windows
+            .iter()
+            .map(|(uid, entries)| {
+                let serial = self.vetted_serial_of(uid).unwrap_or(0);
+                (uid.clone(), (serial, entries.clone()))
+            })
+            .collect()
+    }
+
+    /// Returns `(participant_uid, permission)` entries for `party` that can currently host
+    /// (`HOSTING_STATE_ACTIVE` / `HOSTING_STATE_ONBOARDING` / legacy `UNSPECIFIED`), excluding
+    /// `Nominated` and `Freezing` and returning empty when any entry is `Freezing`
+    /// (`IdentityProvidingServiceClient.scala:474-499`, `TopologyMapping.scala:1946-2059`).
+    fn active_party_hosts(&self, party: &str, fallback: &[(String, i32)]) -> Vec<(String, i32)> {
+        let head_entry = self.head.get(&UniqueKey {
+            code: Code::PartyToParticipant,
+            key: party.to_string(),
+        });
+        let Some((tx, _)) = head_entry else {
+            return fallback.to_vec();
+        };
+        if tx.operation == REMOVE {
+            return Vec::new();
+        }
+        let Some(Mapping::PartyToParticipant(p)) =
+            tx.mapping.as_ref().and_then(|m| m.mapping.as_ref())
+        else {
+            return fallback.to_vec();
+        };
+        // Canton `HostingState`: 0 = Unspecified (legacy Active), 1 = Nominated, 2 = Freezing,
+        // 3 = Onboarding, 4 = Active. Any Freezing entry freezes the whole party in default view.
+        if p.participants.iter().any(|h| h.state == 2) {
+            return Vec::new();
+        }
+        p.participants
+            .iter()
+            .filter(|h| matches!(h.state, 0 | 3 | 4))
+            .map(|h| (h.participant_uid.clone(), h.permission))
+            .collect()
+    }
+
     /// Who hosts `party` now and with which threshold: the uids of the participants that may confirm for it (permission submission or
     /// confirmation) and the number of them that has to approve. `None` for a party no authorized mapping names.
     ///
@@ -548,12 +597,17 @@ impl Tracker {
     }
 
     /// Every participant that hosts `party` now, with its permission (1 submission, 2 confirmation, 3 observation), and the hosting
-    /// threshold. `None` for a party no authorized mapping names, except an active participant's implicit admin party (`PAR::<party>`).
+    /// threshold. `None` for a party no authorized mapping names (or while frozen / only nominated), except an active participant's
+    /// implicit admin party (`PAR::<party>`).
     pub fn hosts_of(&self, party: &str) -> Option<(u32, Vec<(String, i32)>)> {
         if let Some((_, hosts)) = self.parties.get(party) {
+            let active = self.active_party_hosts(party, hosts);
+            if active.is_empty() {
+                return None;
+            }
             return Some((
                 self.party_thresholds.get(party).copied().unwrap_or(1),
-                hosts.clone(),
+                active,
             ));
         }
         if self.members.contains_key(&format!("PAR::{party}")) {
@@ -570,7 +624,7 @@ impl Tracker {
     /// Read-only snapshot of `party`'s in-force `PartyToParticipant` hosting (serial, threshold, deterministically sorted hosts).
     pub fn party_hosting_snapshot(&self, party: &str) -> Option<PartyHostingSnapshot> {
         if let Some((serial, hosts)) = self.parties.get(party) {
-            let mut sorted: Vec<(String, i32)> = hosts.clone();
+            let mut sorted: Vec<(String, i32)> = self.active_party_hosts(party, hosts);
             sorted.sort();
             return Some(PartyHostingSnapshot {
                 serial: *serial,
@@ -590,10 +644,15 @@ impl Tracker {
 
     /// Read-only snapshot of all in-force `PartyToParticipant` hostings (including implicit participant admin parties),
     /// keyed deterministically by party ID (`S-DIAG-004`).
+    ///
+    /// [CANTON-NOTE: SEMANTICS] Unlike `learned().hosted_parties` (submission/confirmation only), this snapshot preserves
+    /// all non-revoked hosting entries including `Observation` permissions and `HOSTING_STATE_ONBOARDING`, while filtering
+    /// out `Nominated` and `Freezing` per Canton 3.7.2 `TopologyTransactionDiff.scala:170-183` and
+    /// `PartyStorageBackendTemplate.scala:60-80` (`isLocal = true`).
     pub fn all_party_hosting_snapshots(&self) -> BTreeMap<String, PartyHostingSnapshot> {
         let mut out = BTreeMap::new();
         for (party, (serial, hosts)) in &self.parties {
-            let mut sorted: Vec<(String, i32)> = hosts.clone();
+            let mut sorted: Vec<(String, i32)> = self.active_party_hosts(party, hosts);
             sorted.sort();
             out.insert(
                 party.clone(),
@@ -612,6 +671,72 @@ impl Tracker {
                         threshold: 1,
                         hosts: vec![(uid.to_string(), 1)],
                     });
+            }
+        }
+        out
+    }
+
+    /// Snapshot of all `(party -> participant_uid (bare) -> (permission, is_onboarding))` hostings
+    /// whose `HostingState` can host (`Unspecified`/`Onboarding`/`Active`), including implicit
+    /// `PAR::` admin parties from `members` (U-75).
+    ///
+    /// [CANTON-NOTE: SEMANTICS] Mirrors Canton 3.7.2 `TopologyTransactionDiff.scala:166-198`
+    /// (`participant.state.canHost`, `forAdminParties`): `Nominated(1)` and `Freezing(2)` entries
+    /// are filtered out per participant so freezing one host emits no events for other hosts of
+    /// the same party, while implicit `PAR::<uid>` admin parties carry `(Submission=1, false)`.
+    pub fn all_party_can_host(&self) -> BTreeMap<String, BTreeMap<String, (i32, bool)>> {
+        let mut out: BTreeMap<String, BTreeMap<String, (i32, bool)>> = BTreeMap::new();
+        for (party, (_, fallback_hosts)) in &self.parties {
+            let head_entry = self.head.get(&UniqueKey {
+                code: Code::PartyToParticipant,
+                key: party.clone(),
+            });
+            let hosts: BTreeMap<String, (i32, bool)> = match head_entry {
+                Some((tx, _)) if tx.operation == REMOVE => continue,
+                Some((tx, _)) => match tx.mapping.as_ref().and_then(|m| m.mapping.as_ref()) {
+                    Some(Mapping::PartyToParticipant(p)) => p
+                        .participants
+                        .iter()
+                        .filter(|h| matches!(h.state, 0 | 3 | 4))
+                        .map(|h| {
+                            let uid = h
+                                .participant_uid
+                                .strip_prefix("PAR::")
+                                .unwrap_or(&h.participant_uid)
+                                .to_string();
+                            (uid, (h.permission, h.state == 3))
+                        })
+                        .collect(),
+                    _ => fallback_hosts
+                        .iter()
+                        .map(|(uid, perm)| {
+                            (
+                                uid.strip_prefix("PAR::").unwrap_or(uid).to_string(),
+                                (*perm, false),
+                            )
+                        })
+                        .collect(),
+                },
+                None => fallback_hosts
+                    .iter()
+                    .map(|(uid, perm)| {
+                        (
+                            uid.strip_prefix("PAR::").unwrap_or(uid).to_string(),
+                            (*perm, false),
+                        )
+                    })
+                    .collect(),
+            };
+            if !hosts.is_empty() {
+                out.insert(party.clone(), hosts);
+            }
+        }
+        for member in self.members.keys() {
+            if let Some(uid) = member.strip_prefix("PAR::") {
+                out.entry(uid.to_string())
+                    .or_default()
+                    .entry(uid.to_string())
+                    .or_insert((1, false));
             }
         }
         out

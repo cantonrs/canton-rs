@@ -2,8 +2,8 @@
 //!
 //! Schema (created on connect when missing):
 //! ```sql
-//! canton_rs_schema(version int)                       -- the layout version, checked on connect
-//! canton_rs_ledger_log(
+//! oltenrs_schema(version int)                       -- the layout version, checked on connect
+//! oltenrs_ledger_log(
 //!   ledger_id text, seq bigint, at_micros bigint,     -- (ledger_id, seq) is the primary key; seq counts 1, 2, 3 ... without gaps
 //!   method text, path text, status integer,           -- readable copies for people looking at the table
 //!   record bytea,                                     -- the encoded `LoggedRequest`: the source of truth
@@ -36,7 +36,7 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 }
 
 fn default_retry_window() -> Duration {
-    let secs = std::env::var("CANTON_RS_STATE_PG_RETRY_SECONDS")
+    let secs = std::env::var("OLTENRS_STATE_PG_RETRY_SECONDS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(30);
@@ -155,7 +155,7 @@ impl PgLog {
     fn query_snapshot(client: &mut Client, ledger: &str) -> io::Result<Option<LogSnapshot>> {
         let row = client
             .query_opt(
-                "SELECT seq, state FROM canton_rs_ledger_snapshot WHERE ledger_id = $1",
+                "SELECT seq, state FROM oltenrs_ledger_snapshot WHERE ledger_id = $1",
                 &[&ledger],
             )
             .map_err(io_err)?;
@@ -176,7 +176,7 @@ impl PgLog {
         let after_i64 = after_seq as i64;
         let rows = client
             .query(
-                "SELECT seq, record FROM canton_rs_ledger_log WHERE ledger_id = $1 AND seq > $2 ORDER BY seq",
+                "SELECT seq, record FROM oltenrs_ledger_log WHERE ledger_id = $1 AND seq > $2 ORDER BY seq",
                 &[&ledger, &after_i64],
             )
             .map_err(io_err)?;
@@ -223,8 +223,8 @@ impl PgLog {
     fn create_tables(client: &mut Client) -> io::Result<()> {
         client
             .batch_execute(
-                "CREATE TABLE IF NOT EXISTS canton_rs_schema (version integer NOT NULL);
-                 CREATE TABLE IF NOT EXISTS canton_rs_ledger_log (
+                "CREATE TABLE IF NOT EXISTS oltenrs_schema (version integer NOT NULL);
+                 CREATE TABLE IF NOT EXISTS oltenrs_ledger_log (
                      ledger_id text   NOT NULL,
                      seq       bigint NOT NULL,
                      at_micros bigint NOT NULL,
@@ -234,7 +234,7 @@ impl PgLog {
                      record    bytea  NOT NULL,
                      PRIMARY KEY (ledger_id, seq)
                  );
-                 CREATE TABLE IF NOT EXISTS canton_rs_ledger_snapshot (
+                 CREATE TABLE IF NOT EXISTS oltenrs_ledger_snapshot (
                      ledger_id text   PRIMARY KEY,
                      seq       bigint NOT NULL,
                      state     bytea  NOT NULL
@@ -242,13 +242,13 @@ impl PgLog {
             )
             .map_err(io_err)?;
         let found = client
-            .query("SELECT version FROM canton_rs_schema", &[])
+            .query("SELECT version FROM oltenrs_schema", &[])
             .map_err(io_err)?;
         match found.first() {
             None => {
                 client
                     .execute(
-                        "INSERT INTO canton_rs_schema (version) VALUES ($1)",
+                        "INSERT INTO oltenrs_schema (version) VALUES ($1)",
                         &[&SCHEMA_VERSION],
                     )
                     .map_err(io_err)?;
@@ -333,7 +333,7 @@ impl RequestLog for PgLog {
         }
         let encoded = rec.encode();
         let insert_res = self.client.execute(
-            "INSERT INTO canton_rs_ledger_log (ledger_id, seq, at_micros, method, path, status, record)
+            "INSERT INTO oltenrs_ledger_log (ledger_id, seq, at_micros, method, path, status, record)
              VALUES ($1, $2, $3, $4, $5, $6, $7)",
             &[
                 &self.ledger,
@@ -359,7 +359,7 @@ impl RequestLog for PgLog {
                 loop {
                     self.reconnect_and_lock(deadline)?;
                     if let Ok(Some(row)) = self.client.query_opt(
-                        "SELECT record FROM canton_rs_ledger_log WHERE ledger_id = $1 AND seq = $2",
+                        "SELECT record FROM oltenrs_ledger_log WHERE ledger_id = $1 AND seq = $2",
                         &[&self.ledger, &self.next_seq],
                     ) {
                         let existing: Vec<u8> = row.get(0);
@@ -375,7 +375,7 @@ impl RequestLog for PgLog {
                         ));
                     }
                     match self.client.execute(
-                        "INSERT INTO canton_rs_ledger_log (ledger_id, seq, at_micros, method, path, status, record)
+                        "INSERT INTO oltenrs_ledger_log (ledger_id, seq, at_micros, method, path, status, record)
                          VALUES ($1, $2, $3, $4, $5, $6, $7)",
                         &[
                             &self.ledger,
@@ -418,7 +418,7 @@ impl RequestLog for PgLog {
             io::Error::new(io::ErrorKind::InvalidInput, "snapshot seq exceeds i64::MAX")
         })?;
         let res = self.client.execute(
-            "INSERT INTO canton_rs_ledger_snapshot (ledger_id, seq, state)
+            "INSERT INTO oltenrs_ledger_snapshot (ledger_id, seq, state)
              VALUES ($1, $2, $3)
              ON CONFLICT (ledger_id) DO UPDATE SET seq = EXCLUDED.seq, state = EXCLUDED.state",
             &[&self.ledger, &seq_i64, &snap.payload],
@@ -433,7 +433,7 @@ impl RequestLog for PgLog {
                 self.reconnect_and_lock(deadline)?;
                 self.client
                     .execute(
-                        "INSERT INTO canton_rs_ledger_snapshot (ledger_id, seq, state)
+                        "INSERT INTO oltenrs_ledger_snapshot (ledger_id, seq, state)
                          VALUES ($1, $2, $3)
                          ON CONFLICT (ledger_id) DO UPDATE SET seq = EXCLUDED.seq, state = EXCLUDED.state",
                         &[&self.ledger, &seq_i64, &snap.payload],
@@ -455,7 +455,7 @@ impl RequestLog for PgLog {
         })?;
         self.client
             .execute(
-                "DELETE FROM canton_rs_ledger_log WHERE ledger_id = $1 AND seq <= $2",
+                "DELETE FROM oltenrs_ledger_log WHERE ledger_id = $1 AND seq <= $2",
                 &[&self.ledger, &seq_i64],
             )
             .map(|_| ())

@@ -1,0 +1,11 @@
+sdk-version: 3.7.0
+name: xdar-impl
+source: daml
+version: 1.0.0
+build-options:
+  - --target=2.2
+dependencies:
+  - daml-prim
+  - daml-stdlib
+data-dependencies:
+  - ../xdar-iface/.daml/dist/xdar-iface-1.0.0.dar

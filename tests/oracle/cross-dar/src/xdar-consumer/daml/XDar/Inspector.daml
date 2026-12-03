@@ -1,0 +1,21 @@
+-- | M-018 fixture: fetches and exercises an `Asset` whose implementation lives in another DAR (xdar-impl),
+--   which this DAR neither depends on nor carries.
+module XDar.Inspector where
+
+import XDar.Asset
+
+template Inspector
+  with
+    owner : Party
+  where
+    signatory owner
+
+    nonconsuming choice Inspector_Peek : Text
+      with
+        assetCid : ContractId Asset
+      controller owner
+      do
+        asset <- fetch assetCid
+        let v = view asset
+        described <- exercise assetCid Asset_Describe with actor = owner
+        pure (v.label <> "|" <> described)

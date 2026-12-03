@@ -90,12 +90,13 @@ impl Node {
         } = self;
         let mut fresh: Vec<Applied> = Vec::new();
         let mut late: Vec<(crate::in_flight::Settled, Option<Applied>)> = Vec::new();
+        let mut topo: Vec<crate::participant_runtime::EffectiveTopologyTransaction> = Vec::new();
         let outcome = runtime.poll_until(
             client,
             token,
             &identity.signing_key,
             wait,
-            &mut |step: &Step| sort_step(step, &board, &mut fresh, &mut late),
+            &mut |step: &Step| sort_step(step, &board, &mut fresh, &mut late, &mut topo),
         );
         // [CANTON-NOTE: INVARIANT] Observe the advanced cursor immediately after `poll_until`
         // returns and push each completed `LateFate` incrementally so a mid-batch journal failure
@@ -112,8 +113,23 @@ impl Node {
             let tx = self.show(applied)?;
             self.remote.push(tx);
         }
+        for effective in topo {
+            self.topology_remote.push(self.show_topology(effective));
+        }
         outcome?;
         Ok(())
+    }
+
+    pub(super) fn show_topology(
+        &self,
+        tx: crate::participant_runtime::EffectiveTopologyTransaction,
+    ) -> crate::node::RemoteTopologyTransaction {
+        crate::node::RemoteTopologyTransaction {
+            synchronizer_id: canton_algo::member_signature::logical_synchronizer_id(&self.physical)
+                .to_string(),
+            effective_time_micros: tx.effective_time_micros,
+            events: tx.events,
+        }
     }
 
     /// An approved transaction this node did not apply for a waiter: what it created and consumed is what this node can exercise from now
@@ -445,6 +461,7 @@ fn sort_step(
     board: &Board,
     fresh: &mut Vec<Applied>,
     late: &mut Vec<(crate::in_flight::Settled, Option<Applied>)>,
+    topo: &mut Vec<crate::participant_runtime::EffectiveTopologyTransaction>,
 ) -> bool {
     let mut awaited_approvals = BTreeSet::new();
     let mut woke = false;
@@ -475,6 +492,7 @@ fn sort_step(
         }
     }
     late.extend(found.into_iter().map(|s| (s, None)));
+    topo.extend(step.topology_effective.iter().cloned());
     woke
 }
 
@@ -703,6 +721,7 @@ mod tests {
             board: std::sync::Arc::new(Board::default()),
             most_in_flight: 0,
             remote: Vec::new(),
+            topology_remote: Vec::new(),
             late: Vec::new(),
             clock: TimeKeeper::new(Instant::now(), 0),
         };
@@ -956,6 +975,7 @@ mod tests {
             board: Arc::new(Board::default()),
             most_in_flight: 0,
             remote: Vec::new(),
+            topology_remote: Vec::new(),
             late: Vec::new(),
             clock: TimeKeeper::new(Instant::now(), 0),
         };

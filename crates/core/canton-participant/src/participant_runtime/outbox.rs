@@ -1,11 +1,14 @@
-//! The approved transactions this participant applied that whoever shows them (the JSON API) has not recorded yet (P-13).
+//! The approved transactions and effective topology diffs this participant applied that whoever shows them (the JSON API) has not recorded yet (P-13, U-75).
 //!
 //! [CANTON-NOTE: WHY] The contract set's journal and the cursor move past an approval before the API records its transaction. A crash in
 //! between lost the transaction: its creations come back when the node reconciles its contracts at start, its consumptions do not, so the
-//! API kept showing archived contracts as active. Once [`Runtime::keep_applied_until_shown`] is called, every [`Applied`] of an event is kept
-//! (`applied.journal`, before the cursor moves past the event) until [`Runtime::applied_shown`] marks it recorded; after a restart the ones
-//! not marked are [`Runtime::unshown_applied`]. Records: `A\t<request id>\t<consumed>\t<created>\t<reassignment>\t<root_hash_hex>\t<remote_events_hex>` and `D\t<request id>`.
-use super::Runtime;
+//! API kept showing archived contracts as active. Once [`Runtime::keep_applied_until_shown`] is called, every [`Applied`] and
+//! [`EffectiveTopologyTransaction`] of an event is kept (`applied.journal`, before the cursor moves past the event) until
+//! [`Runtime::applied_shown`] / [`Runtime::mark_topology_shown`] marks it recorded; after a restart the ones not marked are
+//! [`Runtime::unshown_applied`] / [`Runtime::unshown_topology`]. Records:
+//! `A\t<request id>\t<consumed>\t<created>\t<reassignment>\t<root_hash_hex>\t<remote_events_hex>`, `D\t<request id>`,
+//! `T\t<effective_time_micros>\t<events_json_hex>`, and `U\t<effective_time_micros>`.
+use super::{EffectivePartyAuthEvent, EffectiveTopologyTransaction, Runtime};
 use crate::reassignment_wire::Kind;
 use crate::state_store::StateStore;
 use crate::view_acs::{Applied, RemoteEvent, RemoteExercise};
@@ -19,20 +22,34 @@ const JOURNAL: &str = "applied.journal";
 #[derive(Default)]
 pub(super) struct Outbox {
     store: Option<Arc<dyn StateStore>>,
-    /// Whether the applied transactions are kept (see the module documentation).
+    /// Whether the applied transactions and effective topology diffs are kept (see the module documentation).
     hold: bool,
     unshown: BTreeMap<i64, Applied>,
+    unshown_topology: BTreeMap<i64, EffectiveTopologyTransaction>,
 }
 
 impl Outbox {
     /// What `store` keeps that was not marked shown; the journal is rewritten without the rest.
+    ///
+    /// [CANTON-NOTE: INVARIANT] Only complete `\n`-terminated records are applied so a crash-truncated
+    /// trailing `D`/`U` line can never match an earlier ID, and any incomplete tail or superseded
+    /// `A`/`D`/`T`/`U` history is compacted atomically on open (`U-75` 4-part lifecycle).
     pub(super) fn open(store: Option<Arc<dyn StateStore>>) -> Result<Self, String> {
         let Some(kept) = &store else {
             return Ok(Self::default());
         };
         let journal = kept.read(JOURNAL)?.unwrap_or_default();
         let mut unshown = BTreeMap::new();
-        for line in journal.lines() {
+        let mut unshown_topology = BTreeMap::new();
+        let mut complete_lines = 0usize;
+        let mut has_incomplete_tail = false;
+        for raw_line in journal.split_inclusive('\n') {
+            let Some(line) = raw_line.strip_suffix('\n') else {
+                has_incomplete_tail = true;
+                break;
+            };
+            let line = line.trim_end_matches('\r');
+            complete_lines += 1;
             match line.split('\t').collect::<Vec<_>>().as_slice() {
                 ["D", request] => {
                     if let Ok(request) = request.parse::<i64>() {
@@ -44,17 +61,32 @@ impl Outbox {
                         unshown.insert(applied.request_id, applied);
                     }
                 }
+                ["U", ts] => {
+                    if let Ok(effective_time_micros) = ts.parse::<i64>() {
+                        unshown_topology.remove(&effective_time_micros);
+                    }
+                }
+                ["T", ..] => {
+                    if let Some(topo) = parse_topology(line) {
+                        unshown_topology.insert(topo.effective_time_micros, topo);
+                    }
+                }
                 _ => {}
             }
         }
-        if unshown.len() < journal.lines().count() {
-            let text: String = unshown.values().map(|a| record(a) + "\n").collect();
+        if has_incomplete_tail || unshown.len() + unshown_topology.len() < complete_lines {
+            let mut text: String = unshown.values().map(|a| record(a) + "\n").collect();
+            for topo in unshown_topology.values() {
+                text.push_str(&record_topology(topo)?);
+                text.push('\n');
+            }
             kept.write(JOURNAL, &text)?;
         }
         Ok(Outbox {
             store,
             hold: false,
             unshown,
+            unshown_topology,
         })
     }
 
@@ -73,10 +105,35 @@ impl Outbox {
         }
         Ok(())
     }
+
+    pub(super) fn keep_topology(
+        &mut self,
+        items: &[EffectiveTopologyTransaction],
+    ) -> Result<(), String> {
+        if !self.hold {
+            return Ok(());
+        }
+        for item in items {
+            if item.events.is_empty()
+                || self
+                    .unshown_topology
+                    .contains_key(&item.effective_time_micros)
+            {
+                continue;
+            }
+            let line = record_topology(item)?;
+            if let Some(store) = &self.store {
+                store.append(JOURNAL, &line)?;
+            }
+            self.unshown_topology
+                .insert(item.effective_time_micros, item.clone());
+        }
+        Ok(())
+    }
 }
 
 impl Runtime {
-    /// From now on the approved transactions are kept until [`Runtime::applied_shown`] (see the module documentation).
+    /// From now on the approved transactions and effective topology diffs are kept until marked shown (see the module documentation).
     pub fn keep_applied_until_shown(&mut self) {
         self.outbox.hold = true;
     }
@@ -88,10 +145,31 @@ impl Runtime {
 
     /// Whoever shows the transaction of `request_id` recorded it: it is not handed over again.
     pub fn applied_shown(&mut self, request_id: i64) -> Result<(), String> {
-        if self.outbox.unshown.remove(&request_id).is_some() {
+        if self.outbox.unshown.contains_key(&request_id) {
             if let Some(store) = &self.outbox.store {
                 store.append(JOURNAL, &format!("D\t{request_id}"))?;
             }
+            self.outbox.unshown.remove(&request_id);
+        }
+        Ok(())
+    }
+
+    /// The effective topology authorization diffs kept and not marked shown, oldest effective time first (`U-75`).
+    pub fn unshown_topology(&self) -> Vec<EffectiveTopologyTransaction> {
+        self.outbox.unshown_topology.values().cloned().collect()
+    }
+
+    /// Whoever shows the effective topology transaction at `effective_time_micros` recorded it: it is not handed over again (`U-75`).
+    pub fn mark_topology_shown(&mut self, effective_time_micros: i64) -> Result<(), String> {
+        if self
+            .outbox
+            .unshown_topology
+            .contains_key(&effective_time_micros)
+        {
+            if let Some(store) = &self.outbox.store {
+                store.append(JOURNAL, &format!("U\t{effective_time_micros}"))?;
+            }
+            self.outbox.unshown_topology.remove(&effective_time_micros);
         }
         Ok(())
     }
@@ -561,6 +639,30 @@ fn parse(line: &str) -> Option<Applied> {
         reassignment,
         root_hash,
         remote_events,
+    })
+}
+
+fn record_topology(t: &EffectiveTopologyTransaction) -> Result<String, String> {
+    let json = serde_json::to_vec(&t.events)
+        .map_err(|e| format!("failed to serialize effective topology events: {e}"))?;
+    Ok(format!(
+        "T\t{}\t{}",
+        t.effective_time_micros,
+        hex::encode(json)
+    ))
+}
+
+fn parse_topology(line: &str) -> Option<EffectiveTopologyTransaction> {
+    let parts: Vec<&str> = line.split('\t').collect();
+    let ["T", ts, events_hex] = parts.as_slice() else {
+        return None;
+    };
+    let effective_time_micros = ts.parse::<i64>().ok()?;
+    let raw = hex::decode(events_hex).ok()?;
+    let events: Vec<EffectivePartyAuthEvent> = serde_json::from_slice(&raw).ok()?;
+    Some(EffectiveTopologyTransaction {
+        effective_time_micros,
+        events,
     })
 }
 

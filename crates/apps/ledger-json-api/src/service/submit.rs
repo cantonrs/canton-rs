@@ -156,7 +156,8 @@ impl ExecutionService {
                                 .fetch_max(working_ledger.contracts.len() as u64, Ordering::SeqCst);
 
                             let (ledger_time, _lt_guard) = self.enter_command_ledger_time();
-                            let mut engine = Engine::new(&package.world);
+                            let exec_world = self.exec_world(&package);
+                            let mut engine = Engine::new(&exec_world);
                             // [CANTON-NOTE: SEMANTICS] `getTime` of a choice is the ledger time of the command (the clock of the service or pinned synchronizer time), not 0: the rounds
                             // of the official Splice DARs open at the bootstrap time and their `opensAt` checks compare with it.
                             engine.set_time_micros(ledger_time);
@@ -331,7 +332,8 @@ impl ExecutionService {
                                 staged_root_package_id = Some(package.main_package_id.clone());
                             }
                             let (ledger_time, _lt_guard) = self.enter_command_ledger_time();
-                            let mut engine = Engine::new(&package.world);
+                            let exec_world = self.exec_world(&package);
+                            let mut engine = Engine::new(&exec_world);
                             // [CANTON-NOTE: SEMANTICS] `getTime` of a choice is the ledger time of the command (the clock of the service or pinned synchronizer time), not 0: the rounds
                             // of the official Splice DARs open at the bootstrap time and their `opensAt` checks compare with it.
                             engine.set_time_micros(ledger_time);
@@ -352,13 +354,16 @@ impl ExecutionService {
                                 .import_contract(seed)
                                 .map_err(|e| ApiError::Ledger(e.to_string()))?;
 
-                            // Seed other active generic contracts of the same package for nested fetch/exercise
+                            // Seed the other active generic contracts the linked world can evaluate, for nested fetch/exercise.
+                            // [CANTON-NOTE: SEMANTICS] `M-018`: a choice may fetch a contract of another package through an interface
+                            // (`UBFetchInterface`); seeding only the target's own package hid it (`CONTRACT_NOT_FOUND`).
                             let mut other_active: Vec<&GenericContract> = working_generic
                                 .values()
                                 .filter(|other| {
                                     other.active
                                         && other.contract_id != existing.contract_id
-                                        && other.package_id == existing.package_id
+                                        && (other.package_id == existing.package_id
+                                            || exec_world.has_package(&other.package_id))
                                 })
                                 .collect();
                             other_active.sort_by_key(|c| (c.creation_seq, c.contract_id.as_str()));

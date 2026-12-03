@@ -229,7 +229,7 @@ fn expected_signer_rejects_other_keys_and_stripped_signatures() {
 
 #[test]
 fn streaming_verify_and_partial_replay_match_and_flag_incomplete_chains() {
-    let dir = std::env::temp_dir().join(format!("canton_rs_cold_stream_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("oltenrs_cold_stream_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let key = [5u8; 32];
     let pk = hex::encode(EdSigningKey::from_bytes(&key).verifying_key().to_bytes());
@@ -352,7 +352,7 @@ fn prune_coverage_rejects_jsonl_participant_unsigned_and_other_signer() {
         expected_synchronizer_id: "sync-1",
         expected_signer_public_key_hex: &pk_a,
     };
-    let tmp = std::env::temp_dir().join(format!("canton_rs_r3_prov_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("oltenrs_r3_prov_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
 
     // 1. Unsigned PG segment refused (in-memory & streaming dir)

@@ -15,7 +15,7 @@ fmt:
 
 # Docker management targets
 docker-build:
-	@echo "==> Building all Docker images (canton-rs, daml-builder)..."
+	@echo "==> Building all Docker images (oltenrs, daml-builder)..."
 	./scripts/docker-run.sh build
 
 docker-up:

@@ -3,7 +3,7 @@
 //! `scripts/oracle-db-startup.sh`): whether the node starts, what the database holds afterwards (the history's tail, whether migration 7.1's
 //! table exists) and the words of the refusal.
 //!
-//! Needs a PostgreSQL server (`CANTON_RS_PG_URL`) and the fetched Canton references: `scripts/verify-pg-migrate.sh`.
+//! Needs a PostgreSQL server (`OLTENRS_PG_URL`) and the fetched Canton references: `scripts/verify-pg-migrate.sh`.
 #![cfg(feature = "pg-tests")]
 
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ fn root() -> PathBuf {
 }
 
 fn url() -> String {
-    std::env::var("CANTON_RS_PG_URL").expect("CANTON_RS_PG_URL must point at a PostgreSQL server")
+    std::env::var("OLTENRS_PG_URL").expect("OLTENRS_PG_URL must point at a PostgreSQL server")
 }
 
 fn connect(db: &str) -> Client {
@@ -283,12 +283,12 @@ fn two_nodes_starting_together_on_an_empty_database_migrate_it_once() {
     admin(&format!("DROP DATABASE {db}"));
 }
 
-/// AT-D06: on the PostgreSQL server of `CANTON_RS_PG_URL` (major version `CANTON_RS_PG_MAJOR`) a start on an empty database comes up or not
+/// AT-D06: on the PostgreSQL server of `OLTENRS_PG_URL` (major version `OLTENRS_PG_MAJOR`) a start on an empty database comes up or not
 /// as the official participant did on that version, with the standard config and without (`tests/oracle/db-startup/versions.tsv`). Run by
 /// `scripts/verify-pg-versions.sh`, once for each server.
 #[test]
 fn a_node_starts_on_a_postgres_version_as_the_official_participant_did() {
-    let Ok(major) = std::env::var("CANTON_RS_PG_MAJOR") else {
+    let Ok(major) = std::env::var("OLTENRS_PG_MAJOR") else {
         eprintln!("not run: scripts/verify-pg-versions.sh names the server's version");
         return;
     };

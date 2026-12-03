@@ -1,10 +1,13 @@
 //! Streaming and pointwise `TopologyTransaction` updates (`UpdateFormat.includeTopologyEvents`, A-8).
 //!
 //! [CANTON-NOTE: SEMANTICS] Aligns with Canton `3.7.2` `topology_transaction.proto`, `JsUpdateService.scala`,
-//! `TransactionLogUpdatesConversions.scala`, and `RequiredClaims.scala` (`updateFormatClaims`):
+//! `TransactionLogUpdatesConversions.scala`, `ParticipantTopologyTerminateProcessing.scala:103-144, 536-543`,
+//! `Update.scala:127-128`, `TopologyTransactionsStreamReader.scala:139-167`, and `RequiredClaims.scala`:
 //! - Each `PartyToParticipant` authorization change records a `StoredUpdate { topology: Some(...), .. }` at its assigned offset.
-//! - `includeTopologyEvents.includeParticipantAuthorizationEvents.parties` filters emitted `TopologyEvent` entries per party;
-//!   empty/absent `parties` matches all parties and requires `ReadAsAnyParty`.
+//! - Effective runtime topology diffs use `effective_time_micros` for both `recordTime` and `effectiveAt` (`Update.scala:127-128`).
+//! - `includeTopologyEvents.includeParticipantAuthorizationEvents.parties` filters emitted `TopologyEvent` entries per party
+//!   across both local and remote parties (`TopologyTransactionsStreamReader.scala:139-167`); empty/absent `parties` matches
+//!   all parties and requires `ReadAsAnyParty`.
 //! - When filtered events are empty, the `TopologyTransaction` update is omitted from the stream / lookup response.
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -13,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 
 use crate::service::ExecutionService;
+#[cfg(feature = "protocol")]
+use crate::v2_commands::rfc3339_from_micros;
 use crate::v2_commands::{now_rfc3339, update_id, StoredUpdate, SYNCHRONIZER};
 
 /// Authorization change variant carried inside `TopologyEvent.event`.
@@ -247,6 +252,156 @@ pub(crate) fn record_party_authorization(
     state.record_update(update);
     state.ledger_end.store(offset, Ordering::SeqCst);
     Some(offset)
+}
+
+/// Records an effective runtime topology diff from `canton-participant` idempotently by
+/// `(logical_synchronizer_id, effective_time_micros)` (`U-75`).
+///
+/// [CANTON-NOTE: SEMANTICS] Mirrors Canton `3.7.2` `ParticipantTopologyTerminateProcessing.scala:103-144, 536-543`
+/// and `Update.scala:127-128`: `recordTime` and `effectiveAt` both equal the synchronizer effective time
+/// (`effective_time_micros`), `synchronizerId` is normalized to the logical synchronizer ID, and outbox
+/// replay after restart is deduplicated without advancing `ledger_end` twice.
+#[cfg(feature = "protocol")]
+pub(crate) fn record_effective_topology_transaction(
+    service: &ExecutionService,
+    tx: canton_participant::node::RemoteTopologyTransaction,
+) -> Result<Option<u64>, String> {
+    if tx.events.is_empty() {
+        return Ok(None);
+    }
+    let state = service.v2_state();
+    let sync =
+        canton_algo::member_signature::logical_synchronizer_id(&tx.synchronizer_id).to_string();
+    let effective_iso = rfc3339_from_micros(tx.effective_time_micros);
+    let events: Vec<StoredTopologyEvent> = tx
+        .events
+        .into_iter()
+        .map(|ev| StoredTopologyEvent {
+            party_id: ev.party_id,
+            participant_id: ev
+                .participant_id
+                .strip_prefix("PAR::")
+                .unwrap_or(&ev.participant_id)
+                .to_string(),
+            kind: match ev.kind {
+                canton_participant::participant_runtime::EffectivePartyAuthKind::Added(perm) => {
+                    TopologyAuthorizationKind::Added(perm)
+                }
+                canton_participant::participant_runtime::EffectivePartyAuthKind::ChangedTo(
+                    perm,
+                ) => TopologyAuthorizationKind::Changed(perm),
+                canton_participant::participant_runtime::EffectivePartyAuthKind::Revoked => {
+                    TopologyAuthorizationKind::Revoked
+                }
+                canton_participant::participant_runtime::EffectivePartyAuthKind::Onboarding(
+                    perm,
+                ) => TopologyAuthorizationKind::Onboarding(perm),
+            },
+        })
+        .collect();
+
+    let _publish_guard = state
+        .commit_publish_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    {
+        let recorded = state
+            .recorded_topology_times
+            .lock()
+            .map_err(|_| "recorded_topology_times lock poisoned".to_string())?;
+        if recorded
+            .get(&sync)
+            .is_some_and(|times| times.contains(&tx.effective_time_micros))
+        {
+            return Ok(None);
+        }
+    }
+    let offset = state.ledger_end.load(Ordering::SeqCst) + 1;
+    let update = StoredUpdate {
+        update_id: update_id(offset),
+        offset,
+        command_id: String::new(),
+        effective_at: effective_iso.clone(),
+        events: Vec::new(),
+        at_micros: tx.effective_time_micros,
+        external_transaction_hash: None,
+        reassignment: None,
+        topology: Some(Box::new(StoredTopologyTransaction {
+            synchronizer_id: sync.clone(),
+            record_time: effective_iso,
+            events,
+        })),
+        official: None,
+        trace_parent: crate::trace_context::current(),
+        act_as: Vec::new(),
+    };
+    if !state.record_update(update) {
+        return Err(format!(
+            "failed to persist TopologyTransaction update at offset {offset} for {sync}@{}",
+            tx.effective_time_micros
+        ));
+    }
+    state.ledger_end.store(offset, Ordering::SeqCst);
+    state
+        .recorded_topology_times
+        .lock()
+        .map_err(|_| "recorded_topology_times lock poisoned".to_string())?
+        .entry(sync)
+        .or_default()
+        .insert(tx.effective_time_micros);
+    Ok(Some(offset))
+}
+
+/// Waits until `(party_id, participant_id, Added(_))` has been indexed in `V2State.updates` (`G9`).
+///
+/// [CANTON-NOTE: SEMANTICS] Mirrors Canton `3.7.2` `ApiPartyManagementService.scala:333, 354-369`:
+/// `AllocateParty` completes only after the participant's Ledger API indexer observes the
+/// effective `ParticipantAuthorizationAdded` update for `(partyId, localParticipantId)`.
+pub(crate) fn wait_for_party_authorization(
+    service: &ExecutionService,
+    party_id: &str,
+    participant_id: &str,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let bare_uid = participant_id
+        .strip_prefix("PAR::")
+        .unwrap_or(participant_id);
+    let state = service.v2_state();
+    let is_indexed = |updates: &[StoredUpdate]| -> bool {
+        updates.iter().any(|u| {
+            u.topology.as_ref().is_some_and(|topo| {
+                topo.events.iter().any(|ev| {
+                    ev.party_id == party_id
+                        && ev.participant_id == bare_uid
+                        && matches!(ev.kind, TopologyAuthorizationKind::Added(_))
+                })
+            })
+        })
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    let mut guard = state
+        .updates
+        .lock()
+        .map_err(|_| "updates lock poisoned".to_string())?;
+    loop {
+        if is_indexed(&guard) {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "timed out waiting for TopologyTransaction authorization of {party_id} on {bare_uid} within {timeout:?}"
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let (next_guard, _) = state
+            .updates_notify
+            .wait_timeout(guard, remaining)
+            .map_err(|_| {
+                "updates lock poisoned while waiting for party authorization".to_string()
+            })?;
+        guard = next_guard;
+    }
 }
 
 /// Computes deterministic `Added`, `Onboarding`, `Changed`, and `Revoked` authorization events across two `canHost` snapshots

@@ -111,6 +111,12 @@ pub mod view_validation;
 #[cfg(feature = "sequencer-grpc")]
 pub mod view_vetting;
 
+#[cfg(feature = "sequencer-grpc")]
+pub use node::{RemoteTopologyTransaction, TopologyHandler};
+#[cfg(feature = "sequencer-grpc")]
+pub use participant_runtime::{
+    EffectivePartyAuthEvent, EffectivePartyAuthKind, EffectiveTopologyTransaction,
+};
 pub use splice::{
     AmuletEntry, AutomationJobState, GovernanceAction, GovernanceProposal, MiningRoundState,
     ScanPage, ScanTransactionRecord, SpliceError, SpliceServiceHost, SvScanObservation,

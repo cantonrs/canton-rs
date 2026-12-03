@@ -13,7 +13,7 @@ use prost::Message as _;
 /// Sends the same aggregated request (an envelope to this node itself, a rule that lets only this node send it) twice, and writes what
 /// comes back to `out`, one line at a time.
 ///
-/// [CANTON-NOTE: WHY] The report is user output of `canton-rs sequencer probe-dedup`; the library hands each line to the command's sink
+/// [CANTON-NOTE: WHY] The report is user output of `oltenrs sequencer probe-dedup`; the library hands each line to the command's sink
 /// instead of printing (`S-QUAL-003`), so lines still appear as they arrive.
 pub fn dedup(
     identity: &SequencerIdentity,

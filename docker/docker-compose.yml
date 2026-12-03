@@ -30,13 +30,13 @@ services:
   canton-localnet:
     build:
       context: .
-      dockerfile: docker/Dockerfile.canton-rs
+      dockerfile: docker/Dockerfile.oltenrs
     container_name: canton-localnet
     restart: unless-stopped
     depends_on:
       canton-db:
         condition: service_healthy
-    command: ["/usr/local/bin/canton-rs", "localnet", "start", "--nodes", "2", "--dar", "/home/canton/contracts/target/sample-contract.dar", "--foreground"]
+    command: ["/usr/local/bin/oltenrs", "localnet", "start", "--nodes", "2", "--dar", "/home/canton/contracts/target/sample-contract.dar", "--foreground"]
     ports:
       - "5011:5011"   # Participant 1 Ledger API
       - "5021:5021"   # Participant 2 Ledger API
@@ -53,7 +53,7 @@ services:
   ledger-json-api:
     build:
       context: .
-      dockerfile: docker/Dockerfile.canton-rs
+      dockerfile: docker/Dockerfile.oltenrs
     container_name: canton-ledger-json-api
     restart: unless-stopped
     entrypoint: ["/usr/bin/tini", "--", "/usr/local/bin/ledger-json-api"]

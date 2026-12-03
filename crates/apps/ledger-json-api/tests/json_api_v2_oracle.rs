@@ -406,8 +406,8 @@ pub fn run_corpus(
 #[test]
 fn v2_responses_agree_with_the_node_across_restarts_on_postgres() {
     use ledger_json_api::store_pg::PgLog;
-    let url = std::env::var("CANTON_RS_PG_URL")
-        .expect("CANTON_RS_PG_URL must point at a PostgreSQL server");
+    let url =
+        std::env::var("OLTENRS_PG_URL").expect("OLTENRS_PG_URL must point at a PostgreSQL server");
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

@@ -712,7 +712,7 @@ fn kept_in(b: &Built, mediator: &ParticipantIdentity, dir: &Path) -> Runtime {
 
 fn state_dir(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "canton-rs-request-validation-{label}-{}",
+        "oltenrs-request-validation-{label}-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -4558,7 +4558,7 @@ fn u60_c1_shared_unassignments_are_scoped_by_target_synchronizer_and_legacy_fail
 
     // Step 4: Legacy pre-C1 journal record without `target_synchronizer` deserializes as empty and fails closed.
     let legacy_dir = std::env::temp_dir().join(format!(
-        "canton_rs_u60_c1_legacy_{}_{}",
+        "oltenrs_u60_c1_legacy_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4620,7 +4620,7 @@ fn u60_c3_completed_assignment_refuses_replay_even_after_leaving_and_across_rest
     let extra = [erin_hosted(&b, 1), sample_vetted(&b)];
 
     let base_dir = std::env::temp_dir().join(format!(
-        "canton_rs_u60_c3_{}_{}",
+        "oltenrs_u60_c3_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

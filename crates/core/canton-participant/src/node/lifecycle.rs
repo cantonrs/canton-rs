@@ -210,6 +210,7 @@ impl Node {
             board: Arc::new(Board::default()),
             most_in_flight: 0,
             remote: Vec::new(),
+            topology_remote: Vec::new(),
             late: Vec::new(),
             clock: crate::sequencer_time::TimeKeeper::new(Instant::now(), start_cursor),
         };
@@ -731,7 +732,7 @@ mod tests {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "canton_rs_lifecycle_{label}_{}_{}_{}",
+            "oltenrs_lifecycle_{label}_{}_{}_{}",
             std::process::id(),
             seq,
             std::time::SystemTime::now()
@@ -860,6 +861,7 @@ mod tests {
             board: Arc::new(Board::default()),
             most_in_flight: 0,
             remote: Vec::new(),
+            topology_remote: Vec::new(),
             late: Vec::new(),
             clock: TimeKeeper::new(Instant::now(), 0),
         }

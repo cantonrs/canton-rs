@@ -25,7 +25,7 @@ This repository is licensed as a whole under the Apache License, Version 2.0 ([`
 
 ## Open Items
 
-- **Copyright holder**: `"canton-rs contributors"` in [`NOTICE`](NOTICE) is a placeholder to be finalized with the official copyright holder before GA distribution.
+- **Copyright holder**: `"oltenrs contributors"` in [`NOTICE`](NOTICE) is a placeholder to be finalized with the official copyright holder before GA distribution.
 - **Per-file SPDX headers**: Omitted across the tree because the entire repository uses a single license (`Apache-2.0`).
 - **Disclaimer**: This document is not legal advice. Seek legal review prior to commercial distribution.
 

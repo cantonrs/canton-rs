@@ -1,5 +1,5 @@
 //! G9 (AT-R08): the Rust writer and an official participant on one database. Run by `scripts/oracle-db-writer.sh`, which starts the official
-//! node on the database `CANTON_RS_WRITER_DB` and says what to expect (`CANTON_RS_WRITER_EXPECT`): `held` while the node runs, `free` after it
+//! node on the database `OLTENRS_WRITER_DB` and says what to expect (`OLTENRS_WRITER_EXPECT`): `held` while the node runs, `free` after it
 //! stopped. Prints `WRITER <outcome>` for the script's record.
 #![cfg(feature = "pg-tests")]
 
@@ -9,9 +9,9 @@ use postgres::{Client, NoTls};
 #[test]
 fn the_rust_writer_takes_a_database_only_when_no_official_node_writes_it() {
     let (Ok(url), Ok(db), Ok(expect)) = (
-        std::env::var("CANTON_RS_PG_URL"),
-        std::env::var("CANTON_RS_WRITER_DB"),
-        std::env::var("CANTON_RS_WRITER_EXPECT"),
+        std::env::var("OLTENRS_PG_URL"),
+        std::env::var("OLTENRS_WRITER_DB"),
+        std::env::var("OLTENRS_WRITER_EXPECT"),
     ) else {
         eprintln!("not run: scripts/oracle-db-writer.sh sets the database and what to expect");
         return;

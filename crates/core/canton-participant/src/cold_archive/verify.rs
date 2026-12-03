@@ -9,8 +9,8 @@ use super::{
 };
 
 const COLD_ARCHIVE_FORMAT_VERSION: u32 = 1;
-const DOMAIN_TAG_COLD_SEGMENT: &[u8] = b"CANTON_RS_COLD_ARCHIVE_SEGMENT_V1:";
-const DOMAIN_TAG_ACS_ROOT: &[u8] = b"CANTON_RS_COLD_ARCHIVE_ACS_ROOT_V1:";
+const DOMAIN_TAG_COLD_SEGMENT: &[u8] = b"OLTENRS_COLD_ARCHIVE_SEGMENT_V1:";
+const DOMAIN_TAG_ACS_ROOT: &[u8] = b"OLTENRS_COLD_ARCHIVE_ACS_ROOT_V1:";
 
 /// Computes canonical SHA-256 hex of an arbitrary JSON payload value.
 pub fn hash_payload_json(payload: Option<&serde_json::Value>) -> String {

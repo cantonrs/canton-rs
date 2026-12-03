@@ -1,4 +1,4 @@
-// S-TOOLS-001: console statements run by the official Canton 3.7.2 console and by `canton-rs console` (scripts/verify-console.sh).
+// S-TOOLS-001: console statements run by the official Canton 3.7.2 console and by `oltenrs console` (scripts/verify-console.sh).
 // `$DAR` is the path of tests/oracle/script-host/script-host.dar as each side sees it.
 // The ledger end is read but not printed: on a freshly booted sandbox it depends on when the bootstrap's and the allocation's topology
 // changes reach the ledger (measured on the official console: 7 then 9 in one run, 7 then 8 in the next, 10 or 12 after the allocation).

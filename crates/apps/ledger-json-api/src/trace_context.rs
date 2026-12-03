@@ -12,13 +12,13 @@ use serde_json::{json, Value as Json};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The header the HTTP server adds to a request whose `traceparent` it made up for its request log (the client sent none).
-pub const GENERATED_HEADER: &str = "x-canton-rs-generated-traceparent";
+pub const GENERATED_HEADER: &str = "x-oltenrs-generated-traceparent";
 
 /// Internal in-process header carrying the upstream gRPC span `(trace_id, span_id)` into `ExecutionService` dispatch.
 ///
 /// [CANTON-NOTE: DEFENSIVE] Stripped on external wire ingress in `http::parse_within` alongside `VIA_GRPC_HEADER`
 /// and `GENERATED_HEADER` so external HTTP clients can never spoof internal parent span linkage.
-pub const OTEL_PARENT_HEADER: &str = "x-canton-rs-otel-parent";
+pub const OTEL_PARENT_HEADER: &str = "x-oltenrs-otel-parent";
 
 /// The trace context of a command that names none.
 pub const EMPTY: &str = "00-00000000000000000000000000000000-0000000000000000-00";

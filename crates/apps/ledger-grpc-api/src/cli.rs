@@ -1,4 +1,4 @@
-//! The Ledger API v2 gRPC server as a command (`ledger-grpc-server`, and `canton-rs ledger-api`).
+//! The Ledger API v2 gRPC server as a command (`ledger-grpc-server`, and `oltenrs ledger-api`).
 use std::{path::PathBuf, sync::Arc};
 
 use ledger_json_api::{admin_api_auth::AdminApiAuth, cli::BannerSink, ExecutionService};
@@ -13,12 +13,12 @@ pub struct ServeArgs {
     /// Require JWT bearer tokens signed with this HMAC-SHA256 secret
     #[arg(long)]
     pub jwt_hmac_secret: Option<String>,
-    /// Start on the database of an official Canton 3.7.2 participant (libpq or JDBC PostgreSQL URL; prefer `CANTON_RS_OFFICIAL_PG_URL`): its parties,
+    /// Start on the database of an official Canton 3.7.2 participant (libpq or JDBC PostgreSQL URL; prefer `OLTENRS_OFFICIAL_PG_URL`): its parties,
     /// users, DARs, active contracts and ledger end are read, read-only, and are this server's (U-47).
     #[cfg(feature = "official")]
     #[arg(
         long,
-        env = "CANTON_RS_OFFICIAL_PG_URL",
+        env = "OLTENRS_OFFICIAL_PG_URL",
         hide_env_values = true,
         hide = true
     )]
@@ -26,7 +26,7 @@ pub struct ServeArgs {
     /// A Canton configuration file (`canton.conf`): its storage block names the database the API reads from, its `ledger-api` port is the
     /// port with `--conf-port`, and a `jwt-rs-256-crt` auth service turns RS256 token checks on.
     #[cfg(feature = "official")]
-    #[arg(long, env = "CANTON_RS_CANTON_CONF")]
+    #[arg(long, env = "OLTENRS_CANTON_CONF")]
     pub canton_conf: Option<PathBuf>,
     /// With `--canton-conf`: the participant of the file (default: the only one).
     #[cfg(feature = "official")]
@@ -62,11 +62,11 @@ pub struct ServeArgs {
 }
 
 /// Starts the gRPC Ledger API for an existing service on `host:port` in a thread of its own (no TLS), so a process that serves another API from the
-/// same service (`canton-rs json-api --with-grpc`) answers both. The thread lives as long as the process. An error that stops the thread
+/// same service (`oltenrs json-api --with-grpc`) answers both. The thread lives as long as the process. An error that stops the thread
 /// after the start goes to `on_error`.
 ///
 /// [CANTON-NOTE: WHY] Library crates print nothing themselves (`S-QUAL-003`); the binary passes a sink that writes to stderr, so a server
-/// that stops in the background is still reported whatever `CANTON_RS_LOG` says.
+/// that stops in the background is still reported whatever `OLTENRS_LOG` says.
 pub fn serve_in_background(
     service: Arc<ExecutionService>,
     host: &str,

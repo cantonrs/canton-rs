@@ -55,7 +55,7 @@ pub fn parse_jsonl_history_reader<R: std::io::BufRead>(
             .get("synchronizer_id")
             .or_else(|| v.get("synchronizerId"))
             .and_then(|x| x.as_str())
-            .unwrap_or("canton-rs::sync")
+            .unwrap_or("oltenrs::sync")
             .to_string();
         let record_time_micros = v
             .get("record_time_micros")

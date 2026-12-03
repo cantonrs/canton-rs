@@ -1,4 +1,4 @@
-# Recorded by scripts/verify-rust-reassignment.sh (RA_FACTS_OUT), 2026-11-16: JVM participant p1 (Canton 3.7.2) on two Rust synchronizers (canton-rs sequencer run, Rust mediator).
+# Recorded by scripts/verify-rust-reassignment.sh (RA_FACTS_OUT), 2026-11-16: JVM participant p1 (Canton 3.7.2) on two Rust synchronizers (oltenrs sequencer run, Rust mediator).
 # The JVM accepted every Rust mediator verdict; the Rust mediators logged: registered + verdict for the create, unassignment and assignment of each round.
 SCF connect_a=connected
 SCF connect_b=connected

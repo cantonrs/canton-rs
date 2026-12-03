@@ -21,3 +21,39 @@ pub fn server() -> tonic::transport::Server {
         .http2_keepalive_interval(Some(Duration::from_secs(40)))
         .http2_keepalive_timeout(Some(Duration::from_secs(20)))
 }
+
+/// Logs the path of every HTTP/2 request before the service sees it.
+#[derive(Clone)]
+pub(crate) struct LogPaths<S> {
+    pub(crate) inner: S,
+}
+
+impl<S, B> tower::Service<tonic::codegen::http::Request<B>> for LogPaths<S>
+where
+    S: tower::Service<tonic::codegen::http::Request<B>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
+        let path = request.uri().path();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() % 1_000_000)
+            .unwrap_or(0);
+        if path.ends_with("/Subscribe") || path.ends_with("/GetTime") {
+            crate::diag::diag_poll_eprintln!("PATH {path} at {now}");
+        } else {
+            crate::diag::diag_eprintln!("PATH {path} at {now}");
+        }
+        self.inner.call(request)
+    }
+}

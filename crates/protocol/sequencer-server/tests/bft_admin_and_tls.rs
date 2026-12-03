@@ -42,7 +42,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(prefix: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "canton-rs-{prefix}-{}-{}",
+            "oltenrs-{prefix}-{}-{}",
             std::process::id(),
             rand::random::<u64>()
         ));
@@ -272,7 +272,7 @@ async fn bft_admin_peer_endpoints_topology_and_readiness() {
         None,
         Some(Arc::clone(&stop)),
     );
-    let bft_admin = BftAdminService::new(Arc::clone(&peer_mgr), Arc::clone(&consensus), 4);
+    let bft_admin = BftAdminService::new(Arc::clone(&peer_mgr), Arc::clone(&consensus));
     let bft_pruning = BftPruningAdminService::new(None, Some(Arc::clone(&consensus)));
 
     let public_addr = free_addr();
@@ -294,7 +294,7 @@ async fn bft_admin_peer_endpoints_topology_and_readiness() {
     let channel = connect_channel(admin_addr).await;
     let mut client = SequencerBftAdministrationServiceClient::new(channel);
 
-    // Initially no peers authenticated, while weak quorum for 4 nodes is 3 -> needs 2 other peers.
+    // Initially 0 remote peers authenticated -> self counts as 1, while weak quorum for 4 nodes is f + 1 = 2 (`MempoolModule.scala:148-163`).
     let wr = client
         .get_write_readiness(admin_v30::GetWriteReadinessRequest {})
         .await
@@ -303,8 +303,8 @@ async fn bft_admin_peer_endpoints_topology_and_readiness() {
     match wr.readiness.unwrap() {
         Readiness::P2pNotReady(not_ready) => {
             let p2p = not_ready.p2p.unwrap();
-            assert_eq!(p2p.authenticated_peers_count, 0);
-            assert_eq!(p2p.required_quorum, 1);
+            assert_eq!(p2p.authenticated_peers_count, 1);
+            assert_eq!(p2p.required_quorum, 2);
         }
         other => panic!("expected P2pNotReady, got {other:?}"),
     }
@@ -433,7 +433,7 @@ async fn bft_pruning_admin_status_schedule_and_prune() {
         None,
         Some(Arc::clone(&stop)),
     );
-    let bft_admin = BftAdminService::new(peer_mgr, Arc::clone(&consensus), 4);
+    let bft_admin = BftAdminService::new(peer_mgr, Arc::clone(&consensus));
     let bft_pruning = BftPruningAdminService::new(None, Some(Arc::clone(&consensus)));
 
     let public_addr = free_addr();
@@ -665,7 +665,7 @@ async fn bft_p2p_orders_blocks_over_mtls_and_closes_receive_stream_cleanly() {
         None,
         Some(Arc::clone(&stop)),
     );
-    let bft_admin1 = BftAdminService::new(Arc::clone(&pm1), Arc::clone(&c1), 20);
+    let bft_admin1 = BftAdminService::new(Arc::clone(&pm1), Arc::clone(&c1));
     let bft_pruning1 = BftPruningAdminService::new(None, Some(Arc::clone(&c1)));
     let pub_addr1 = free_addr();
     let adm_addr1 = free_addr();
@@ -1010,15 +1010,16 @@ async fn bft_p2p_orders_blocks_over_mtls_and_closes_receive_stream_cleanly() {
         canton_bft_orderer::wire::AuthenticatedMessageType::BftSignedStateTransferMessage,
         &bft_v30::SignedMessage {
             message: st_ev,
-            from: member2,
+            from: member2.clone(),
             signature: Some(st_sig),
         }
     )
     .is_ok());
 
-    fresh.on_empty_transferred_epoch().unwrap();
+    // two nodes: a weak quorum of empty answers is the one peer (U-74 S7)
+    fresh.on_empty_transferred_epoch(&member2).unwrap();
     assert!(!fresh.is_started(), "epoch 1 still needs transfer");
-    fresh.on_empty_transferred_epoch().unwrap();
+    fresh.on_empty_transferred_epoch(&member2).unwrap();
     assert!(
         fresh.is_started(),
         "U-52: fresh node must join epoch 2 after empty catchup"

@@ -581,7 +581,7 @@ mod tests {
 
     #[test]
     fn a_state_directory_is_opened_by_one_server_at_a_time() {
-        let dir = std::env::temp_dir().join(format!("canton-rs-lock-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("oltenrs-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (first, _) = Journal::open(&dir).unwrap();
         let why = match Journal::open(&dir) {
@@ -596,7 +596,7 @@ mod tests {
 
     #[test]
     fn a_journal_cut_short_in_the_middle_of_a_line_loses_that_line_only() {
-        let dir = std::env::temp_dir().join(format!("canton-rs-journal-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("oltenrs-journal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (journal, lines) = Journal::open(&dir).unwrap();
         assert!(lines.is_empty());

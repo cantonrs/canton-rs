@@ -1,6 +1,6 @@
 [package]
 name = "lf-archive"
-version = "0.9.2"
+version = "0.9.4"
 edition = "2021"
 description = "Canton / Daml DAR & DALF archive decoder and package identifier"
 license = "Apache-2.0"
