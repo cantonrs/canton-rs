@@ -105,6 +105,8 @@ oltenrs daemon snapshot --name dev --out dev.tar
 
 ## Why `oltenrs`?
 
+**Pronounced *"Olten-RS"*** *(or simply **"Olten"** in conversation).* In Switzerland, every *canton*’s rail tracks pass through **Olten**—the central railway junction linking the country together. **`oltenrs`** brings that same hub role to **Canton Network** in pure **Rust** (`-rs`). *(Formerly `canton-rs`; renamed to respect [Canton trademark guidelines](https://www.canton.network/brand-kit-trademark-use) while keeping full unmodified `.dar` and Ledger API v2 compatibility.)*
+
 - **One Binary, 13 Clean Commands**: Daily workflows (`test`, `simulate`, `deploy`, `ui`, `mcp`, `trace`, `console`), cluster/token ops (`daemon`, `token`), and 4 domain namespaces (`node`, `dar`, `splice`, `db`). Legacy top-level aliases remain supported through `v0.9.x`.
 - **Works Alongside Existing JVM Canton**: Use `oltenrs ui`, `oltenrs mcp`, `oltenrs deploy`, `oltenrs dar check-upgrade`, and `oltenrs test` directly against existing JVM Canton participant nodes over standard Ledger API v2—no node migration required.
 - **Unmodified DARs & Standard APIs**: Loads `.dar` packages built with official `damlc` without recompilation and serves standard Ledger API v2 (HTTP JSON, WebSocket, and gRPC).
