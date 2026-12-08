@@ -78,10 +78,17 @@ impl PayloadSchema {
             .choice(package_id, local_id, choice)
             .ok()
             .map(|c| (Arc::clone(pkg), c.argument));
-        Self::from_parts(
-            RecordSchema::choice_arg(&pkg.surfaces, local_id, choice),
-            typed,
-        )
+        // [CANTON-NOTE: WHY] Only the DAR's main package owns `pkg.surfaces`; bundled dependency
+        // packages must decode choice arguments via the id-addressed typed codec so identical
+        // `Module:Template` / `Choice` names cannot collide across packages.
+        let surface = if pkg.main_package_id == package_id {
+            RecordSchema::choice_arg(&pkg.surfaces, local_id, choice)
+        } else {
+            Err(CodecError::Typed(
+                "the surface is that of another package".to_string(),
+            ))
+        };
+        Self::from_parts(surface, typed)
     }
 
     pub fn from_json(&self, json: &Json) -> Result<Value, CodecError> {

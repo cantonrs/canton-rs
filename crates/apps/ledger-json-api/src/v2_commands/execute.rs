@@ -447,7 +447,9 @@ pub(super) fn preprocess(service: &ExecutionService, command: &Json) -> Result<C
     }
     let choice = c["choice"].as_str().unwrap_or("").to_string();
     let arg = c.get("choiceArgument").cloned().unwrap_or(json!({}));
-    let Some(params) = service.v2_choice_fields(&template, &choice) else {
+    // [CANTON-NOTE: SEMANTICS] Like `CreateCommand`, an `Optional` choice parameter may be left
+    // out of `choiceArgument` (it decodes as `None`); only non-optional parameters are required.
+    let Some(params) = service.v2_choice_required_fields(&template, &choice) else {
         return Err(canton_error(
             Kind::Request,
             400,

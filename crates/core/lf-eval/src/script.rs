@@ -670,6 +670,8 @@ impl<'a> ScriptHost<'a> {
             "Submit" => self.submit(payload),
             "QueryACS" => self.query(payload),
             "QueryContractId" => self.query_contract_id(payload),
+            "QueryInterface" => self.query_interface(payload),
+            "QueryInterfaceContractId" => self.query_interface_contract_id(payload),
             "QueryByKey" => self.query_by_key(payload),
             other => Err(ScriptError::Unsupported(other.to_string())),
         }
@@ -878,6 +880,112 @@ impl<'a> ScriptHost<'a> {
                 ],
             })
         })))
+    }
+
+    /// `QueryInterface`: `(contract id, Optional view)` of the active contracts implementing the interface that one of the
+    /// parties is a stakeholder of, in the order of `QueryACS`.
+    fn query_interface(&mut self, payload: &Value) -> Result<Value, ScriptError> {
+        let (parties, package, interface) = self.interface_query(payload, "QueryInterface")?;
+        let by_id: std::collections::HashMap<&str, _> = self
+            .ledger
+            .active_contracts()
+            .map(|c| (c.contract_id.as_str(), c))
+            .collect();
+        let mut found = Vec::new();
+        for id in self.active.order() {
+            let Some(contract) = by_id.get(id.as_str()).copied() else {
+                continue;
+            };
+            if let Some(view) = self.visible_view(contract, &parties, &package, &interface)? {
+                found.push(tuple2(
+                    Value::ContractId(contract.contract_id.clone()),
+                    Value::Optional(view.map(Box::new)),
+                ));
+            }
+        }
+        Ok(Value::List(List::from(found)))
+    }
+
+    /// `QueryInterfaceContractId`: the view of one contract; `None` when it is not visible, not active, does not implement the
+    /// interface, or its view fails.
+    fn query_interface_contract_id(&mut self, payload: &Value) -> Result<Value, ScriptError> {
+        let (parties, package, interface) =
+            self.interface_query(payload, "QueryInterfaceContractId")?;
+        let Value::ContractId(cid) = field(payload, "cid")? else {
+            return Err(ScriptError::Shape("cid".into()));
+        };
+        let view = match self.ledger.contract(cid).filter(|c| c.active) {
+            Some(contract) => self.visible_view(contract, &parties, &package, &interface)?,
+            None => None,
+        };
+        Ok(Value::Optional(view.flatten().map(Box::new)))
+    }
+
+    /// The parties and the interface (`package`, `Module:Name`) an interface query names.
+    fn interface_query(
+        &self,
+        payload: &Value,
+        command: &str,
+    ) -> Result<(Vec<String>, String, String), ScriptError> {
+        if self.remote.is_some() {
+            return Err(ScriptError::Unsupported(command.to_string()));
+        }
+        let Value::List(parties) = field(payload, "parties")? else {
+            return Err(ScriptError::Shape("parties".into()));
+        };
+        let parties = parties
+            .iter()
+            .map(|p| match p {
+                Value::Party(p) => Ok(p.to_string()),
+                other => Err(ScriptError::Shape(format!("{other:?}"))),
+            })
+            .collect::<Result<_, _>>()?;
+        let Value::TypeRep { key, .. } =
+            field(field(payload, "interfaceId")?, "getTemplateTypeRep")?
+        else {
+            return Err(ScriptError::Shape("getTemplateTypeRep".into()));
+        };
+        let (package, interface) = split_any_key(key)?;
+        Ok((parties, package.to_string(), interface.to_string()))
+    }
+
+    /// `None` when the contract is not one of the query's answers; `Some(None)` when it is but its view fails.
+    fn visible_view(
+        &self,
+        contract: &crate::Contract,
+        parties: &[String],
+        package: &str,
+        interface: &str,
+    ) -> Result<Option<Option<Value>>, ScriptError> {
+        let stakeholder = contract
+            .signatories
+            .iter()
+            .chain(&contract.observers)
+            .any(|s| parties.iter().any(|p| p == s));
+        if !stakeholder
+            || !self
+                .ledger
+                .template_implements(
+                    &contract.package_id,
+                    &contract.template_id,
+                    package,
+                    interface,
+                )
+                .map_err(|e| ScriptError::Eval(e.to_string()))?
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.ledger
+                .interface_view(
+                    &contract.package_id,
+                    &contract.template_id,
+                    package,
+                    interface,
+                    &contract.payload,
+                )
+                .ok(),
+        ))
     }
 
     /// `QueryACS`: the active contracts of the template that one of the parties is a stakeholder of, in contract id order.
@@ -1205,7 +1313,28 @@ fn run_command(
                 return Err(shape("cId"));
             };
             let (choice, arg) = any_choice(field_of(value, "argE")?)?;
-            exercise_stored(engine, act_as, contract, &choice, &arg)
+            // [CANTON-NOTE: SEMANTICS] `exerciseCmd` on an interface contract id names the interface in `tplId`: its choice
+            // lives on the interface, not on the template of the stored contract.
+            let Value::TypeRep { key: type_key, .. } =
+                field_of(field_of(value, "tplId")?, "getTemplateTypeRep")?
+            else {
+                return Err(shape("tplId"));
+            };
+            let (package, name) = split(type_key)?;
+            if engine.is_interface(&package, &name) {
+                engine.require_visible_to_command(contract, act_as)?;
+                let result = engine.exercise_interface(&crate::ExerciseInterfaceRequest {
+                    interface_package_id: &package,
+                    interface_id: &name,
+                    contract_id: contract,
+                    choice: &choice,
+                    arg: &arg,
+                    guard: None,
+                })?;
+                Ok(vec![command_result("ExerciseResult", result)])
+            } else {
+                exercise_stored(engine, act_as, contract, &choice, &arg)
+            }
         }
         // one command that creates a contract and exercises a choice on it
         "CreateAndExercise" => {

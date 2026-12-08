@@ -1,6 +1,6 @@
 [package]
 name = "ledger-json-api"
-version = "0.9.4"
+version = "0.9.5"
 edition = "2021"
 description = "Daml Ledger API and JSON API implementation for oltenrs"
 license = "Apache-2.0"

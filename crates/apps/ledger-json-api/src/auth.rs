@@ -309,7 +309,7 @@ pub fn sign_token(secret: &str, claims: &Json) -> String {
 }
 
 fn now() -> i64 {
-    crate::clock::now_secs() as i64
+    crate::clock::wall_secs() as i64
 }
 
 /// What an accepted token says about its caller.

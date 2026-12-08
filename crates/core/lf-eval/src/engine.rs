@@ -565,6 +565,41 @@ impl<'w> Engine<'w> {
         })
     }
 
+    /// Whether `package_id` declares an interface named `interface_id` (`Module:Name`).
+    pub(crate) fn is_interface(&self, package_id: &str, interface_id: &str) -> bool {
+        self.world.interface_exists(package_id, interface_id)
+    }
+
+    /// See [`World::template_implements`].
+    pub(crate) fn template_implements(
+        &self,
+        package_id: &str,
+        template_id: &str,
+        interface_package_id: &str,
+        interface_id: &str,
+    ) -> Result<bool, EvalError> {
+        self.world
+            .template_implements(package_id, template_id, interface_package_id, interface_id)
+    }
+
+    /// See [`World::eval_interface_view_in`].
+    pub(crate) fn interface_view(
+        &self,
+        package_id: &str,
+        template_id: &str,
+        interface_package_id: &str,
+        interface_id: &str,
+        payload: &Value,
+    ) -> Result<Value, EvalError> {
+        self.world.eval_interface_view_in(
+            package_id,
+            template_id,
+            interface_package_id,
+            interface_id,
+            payload,
+        )
+    }
+
     /// Top-level interface exercise on an existing contract (used when replaying views with `interface_id`).
     pub fn exercise_interface_as(
         &mut self,

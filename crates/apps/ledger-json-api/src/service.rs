@@ -54,7 +54,7 @@ pub(crate) use context::{
 };
 pub use dar_loader::PackageResolutionReason;
 pub(crate) use types::{
-    map_codec_error, map_exec_error, root_exercise_actors, BatchUndo, LedgerUndo,
+    map_codec_error, map_submission_error, root_exercise_actors, BatchUndo, LedgerUndo,
     TemplateResolution,
 };
 pub use types::{

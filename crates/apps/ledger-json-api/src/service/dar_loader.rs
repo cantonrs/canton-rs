@@ -95,6 +95,68 @@ impl Drop for DarLoadRollbackGuard<'_> {
     }
 }
 
+/// Normalized field shape of a template payload or choice argument record.
+struct RecordShape {
+    fields: Vec<(String, bool)>,
+}
+
+impl RecordShape {
+    fn all_names(self) -> Vec<String> {
+        self.fields.into_iter().map(|(name, _)| name).collect()
+    }
+
+    fn required_names(self) -> Vec<String> {
+        self.fields
+            .into_iter()
+            .filter_map(|(name, is_opt)| (!is_opt).then_some(name))
+            .collect()
+    }
+}
+
+fn find_package_in(pkgs: &[Arc<LfPackage>], package_id: &str) -> Option<(Arc<LfPackage>, bool)> {
+    pkgs.iter()
+        .find(|p| p.main_package_id == package_id)
+        .map(|p| (Arc::clone(p), true))
+        .or_else(|| {
+            pkgs.iter()
+                .find(|p| p.world.has_package(package_id))
+                .map(|p| (Arc::clone(p), false))
+        })
+}
+
+fn choice_arg_shape(
+    types: &lf_eval::typed_json::Types<'_>,
+    arg: &lf_eval::typed_json::LfType,
+) -> Vec<(String, bool)> {
+    match arg {
+        lf_eval::typed_json::LfType::Con { .. } => types
+            .record_fields(arg)
+            .map(|fs| {
+                fs.into_iter()
+                    .map(|(n, t)| (n, matches!(t, lf_eval::typed_json::LfType::Optional(_))))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn find_controllers_in_surfaces(
+    surfaces: &[lf_archive::ModuleSurface],
+    template: &TemplateId,
+    choice: &str,
+) -> Vec<String> {
+    surfaces
+        .iter()
+        .filter(|m| m.name == template.module_name)
+        .flat_map(|m| m.templates.iter())
+        .filter(|t| t.name == template.entity_name)
+        .flat_map(|t| t.choices.iter())
+        .find(|c| c.name == choice)
+        .map(|c| c.controllers.clone())
+        .unwrap_or_default()
+}
+
 impl ExecutionService {
     /// The main package id of the loaded DAR whose package name is `name` (the `#name:Module:Entity` template form).
     /// The main package ids of every loaded package of that name (all upgrade versions).
@@ -483,38 +545,151 @@ impl ExecutionService {
 
     pub(crate) fn v2_lf_package(&self, package_id: &str) -> Option<Arc<LfPackage>> {
         let pkgs = self.lf_packages.read().ok()?;
-        pkgs.iter()
-            .find(|p| p.main_package_id == package_id)
-            .cloned()
-            .or_else(|| {
-                pkgs.iter()
-                    .find(|p| {
-                        lf_eval::typed_json::Types::new(&p.world)
-                            .package_name(package_id)
-                            .is_ok()
-                    })
-                    .cloned()
-            })
+        find_package_in(&pkgs, package_id).map(|(pkg, _)| pkg)
     }
 
-    /// The field names of a template of a loaded package, for the "missing fields" check of a command.
-    pub fn v2_template_fields(&self, template: &TemplateId) -> Option<Vec<String>> {
-        let pkgs = self.lf_packages.read().ok()?;
-        for pkg in pkgs
-            .iter()
-            .filter(|p| p.main_package_id == template.package_id)
+    fn template_shape(&self, template: &TemplateId) -> Option<RecordShape> {
+        if template.package_id.is_empty()
+            || template.module_name.is_empty()
+            || template.entity_name.is_empty()
         {
+            return None;
+        }
+        let pkgs = self.lf_packages.read().ok()?;
+        let (pkg, is_main) = find_package_in(&pkgs, &template.package_id)?;
+        if is_main {
             for ms in pkg
                 .surfaces
                 .iter()
                 .filter(|m| m.name == template.module_name)
             {
                 if let Some(t) = ms.templates.iter().find(|t| t.name == template.entity_name) {
-                    return Some(t.fields.iter().map(|f| f.name.clone()).collect());
+                    return Some(RecordShape {
+                        fields: t
+                            .fields
+                            .iter()
+                            .map(|f| {
+                                (
+                                    f.name.clone(),
+                                    matches!(f.ty, lf_archive::SurfaceType::Optional(_)),
+                                )
+                            })
+                            .collect(),
+                    });
                 }
+            }
+            return None;
+        }
+        // [CANTON-NOTE: INVARIANT] Bundled dependency DALFs live in `pkg.world` without entry in
+        // `pkg.surfaces`; verify `template_exists` so non-template records still fail as `TemplateNotFound`.
+        if !pkg
+            .world
+            .template_exists(
+                &template.package_id,
+                &template.module_name,
+                &template.entity_name,
+            )
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let local = format!("{}:{}", template.module_name, template.entity_name);
+        let types = lf_eval::typed_json::Types::new(&pkg.world);
+        let ty = types.template(&template.package_id, &local).ok()?;
+        let fs = types.record_fields(&ty).ok()?;
+        Some(RecordShape {
+            fields: fs
+                .into_iter()
+                .map(|(n, t)| (n, matches!(t, lf_eval::typed_json::LfType::Optional(_))))
+                .collect(),
+        })
+    }
+
+    fn choice_shape(&self, template: &TemplateId, choice: &str) -> Option<RecordShape> {
+        let pkgs = self.lf_packages.read().ok()?;
+        let local = format!("{}:{}", template.module_name, template.entity_name);
+        if !template.package_id.is_empty() {
+            if let Some((pkg, is_main)) = find_package_in(&pkgs, &template.package_id) {
+                if is_main {
+                    if let Some(fields) = pkg
+                        .surfaces
+                        .iter()
+                        .filter(|m| m.name == template.module_name)
+                        .flat_map(|m| m.templates.iter())
+                        .filter(|t| t.name == template.entity_name)
+                        .flat_map(|t| t.choices.iter())
+                        .find(|c| c.name == choice)
+                        .map(|c| {
+                            c.params
+                                .iter()
+                                .map(|p| {
+                                    (
+                                        p.name.clone(),
+                                        matches!(p.ty, lf_archive::SurfaceType::Optional(_)),
+                                    )
+                                })
+                                .collect()
+                        })
+                    {
+                        return Some(RecordShape { fields });
+                    }
+                } else if !template.module_name.is_empty() && !template.entity_name.is_empty() {
+                    let types = lf_eval::typed_json::Types::new(&pkg.world);
+                    if let Ok(ct) = types.choice(&template.package_id, &local, choice) {
+                        return Some(RecordShape {
+                            fields: choice_arg_shape(&types, &ct.argument),
+                        });
+                    }
+                }
+            }
+        } else if let Some(fields) = pkgs
+            .iter()
+            .flat_map(|p| p.surfaces.iter())
+            .filter(|m| m.name == template.module_name)
+            .flat_map(|m| m.templates.iter())
+            .filter(|t| t.name == template.entity_name)
+            .flat_map(|t| t.choices.iter())
+            .find(|c| c.name == choice)
+            .map(|c| {
+                c.params
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.name.clone(),
+                            matches!(p.ty, lf_archive::SurfaceType::Optional(_)),
+                        )
+                    })
+                    .collect()
+            })
+        {
+            return Some(RecordShape { fields });
+        }
+
+        if template.module_name.is_empty() || template.entity_name.is_empty() {
+            return None;
+        }
+        for p in pkgs.iter() {
+            let pid = if template.package_id.is_empty() {
+                p.main_package_id.as_str()
+            } else {
+                template.package_id.as_str()
+            };
+            if !p.world.has_package(pid) {
+                continue;
+            }
+            let types = lf_eval::typed_json::Types::new(&p.world);
+            if let Ok(ct) = types.interface_choice(pid, &local, choice) {
+                return Some(RecordShape {
+                    fields: choice_arg_shape(&types, &ct.argument),
+                });
             }
         }
         None
+    }
+
+    /// The field names of a template of a loaded package, for the "missing fields" check of a command.
+    pub fn v2_template_fields(&self, template: &TemplateId) -> Option<Vec<String>> {
+        self.template_shape(template).map(RecordShape::all_names)
     }
 
     /// Whether `template` refers to an interface in any loaded package `World`.
@@ -548,72 +723,24 @@ impl ExecutionService {
 
     /// The field names of a template that a command must give: the fields that are not `Optional`.
     pub fn v2_template_required_fields(&self, template: &TemplateId) -> Option<Vec<String>> {
-        let pkgs = self.lf_packages.read().ok()?;
-        for pkg in pkgs
-            .iter()
-            .filter(|p| p.main_package_id == template.package_id)
-        {
-            for ms in pkg
-                .surfaces
-                .iter()
-                .filter(|m| m.name == template.module_name)
-            {
-                if let Some(t) = ms.templates.iter().find(|t| t.name == template.entity_name) {
-                    return Some(
-                        t.fields
-                            .iter()
-                            .filter(|f| !matches!(f.ty, lf_archive::SurfaceType::Optional(_)))
-                            .map(|f| f.name.clone())
-                            .collect(),
-                    );
-                }
-            }
-        }
-        None
+        self.template_shape(template)
+            .map(RecordShape::required_names)
     }
 
-    /// The parameter names of a choice, for the "missing fields" check of a command (S-API-003).
+    /// All parameter names of a choice.
     pub fn v2_choice_fields(&self, template: &TemplateId, choice: &str) -> Option<Vec<String>> {
-        let pkgs = self.lf_packages.read().ok()?;
-        if let Some(fields) = pkgs
-            .iter()
-            .filter(|p| template.package_id.is_empty() || p.main_package_id == template.package_id)
-            .flat_map(|p| p.surfaces.iter())
-            .filter(|m| m.name == template.module_name)
-            .flat_map(|m| m.templates.iter())
-            .filter(|t| t.name == template.entity_name)
-            .flat_map(|t| t.choices.iter())
-            .find(|c| c.name == choice)
-            .map(|c| c.params.iter().map(|p| p.name.clone()).collect())
-        {
-            return Some(fields);
-        }
-        if template.module_name.is_empty() || template.entity_name.is_empty() {
-            return None;
-        }
-        let local = format!("{}:{}", template.module_name, template.entity_name);
-        for p in pkgs.iter() {
-            let pid = if template.package_id.is_empty() {
-                p.main_package_id.as_str()
-            } else {
-                template.package_id.as_str()
-            };
-            if !p.world.has_package(pid) {
-                continue;
-            }
-            let types = lf_eval::typed_json::Types::new(&p.world);
-            if let Ok(ct) = types.interface_choice(pid, &local, choice) {
-                let fields = match &ct.argument {
-                    lf_eval::typed_json::LfType::Con { .. } => types
-                        .record_fields(&ct.argument)
-                        .map(|fs| fs.into_iter().map(|(n, _)| n).collect())
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
-                };
-                return Some(fields);
-            }
-        }
-        None
+        self.choice_shape(template, choice)
+            .map(RecordShape::all_names)
+    }
+
+    /// The parameter names of a choice that a command must give: parameters that are not `Optional` (S-API-003).
+    pub fn v2_choice_required_fields(
+        &self,
+        template: &TemplateId,
+        choice: &str,
+    ) -> Option<Vec<String>> {
+        self.choice_shape(template, choice)
+            .map(RecordShape::required_names)
     }
 
     /// The value of a choice argument given as JSON (normalized: numerics at their scale), for the exercised event.
@@ -625,13 +752,13 @@ impl ExecutionService {
     ) -> Option<lf_eval::Value> {
         let pkgs = self.lf_packages.read().ok()?;
         let local = format!("{}:{}", template.module_name, template.entity_name);
-        if let Some(pkg) = pkgs
-            .iter()
-            .find(|p| p.main_package_id == template.package_id)
-        {
-            if let Ok(schema) = PayloadSchema::choice_arg(pkg, &template.package_id, &local, choice)
-            {
-                return schema.from_json(arg).ok();
+        if !template.package_id.is_empty() {
+            if let Some((pkg, _)) = find_package_in(&pkgs, &template.package_id) {
+                if let Ok(schema) =
+                    PayloadSchema::choice_arg(&pkg, &template.package_id, &local, choice)
+                {
+                    return schema.from_json(arg).ok();
+                }
             }
         }
         if template.module_name.is_empty() || template.entity_name.is_empty() {
@@ -661,15 +788,16 @@ impl ExecutionService {
         let Ok(pkgs) = self.lf_packages.read() else {
             return Vec::new();
         };
-        pkgs.iter()
-            .filter(|p| p.main_package_id == template.package_id)
-            .flat_map(|p| p.surfaces.iter())
-            .filter(|m| m.name == template.module_name)
-            .flat_map(|m| m.templates.iter())
-            .filter(|t| t.name == template.entity_name)
-            .flat_map(|t| t.choices.iter())
-            .find(|c| c.name == choice)
-            .map(|c| c.controllers.clone())
+        let Some((pkg, is_main)) = find_package_in(&pkgs, &template.package_id) else {
+            return Vec::new();
+        };
+        if is_main {
+            return find_controllers_in_surfaces(&pkg.surfaces, template, choice);
+        }
+        pkg.world
+            .package_arc(&template.package_id)
+            .and_then(|dep_pkg| lf_archive::decode::extract_module_surfaces(dep_pkg).ok())
+            .map(|surfaces| find_controllers_in_surfaces(&surfaces, template, choice))
             .unwrap_or_default()
     }
 
@@ -1354,6 +1482,32 @@ impl ExecutionService {
                                     };
                                 }
                             }
+                        }
+                    }
+                }
+                if !effective_pkg_id.is_empty()
+                    && !template_id.module_name.is_empty()
+                    && !template_id.entity_name.is_empty()
+                {
+                    for pkg in pkgs.iter() {
+                        if pkg.world.has_package(&effective_pkg_id)
+                            && pkg
+                                .world
+                                .template_exists(
+                                    &effective_pkg_id,
+                                    &template_id.module_name,
+                                    &template_id.entity_name,
+                                )
+                                .unwrap_or(false)
+                        {
+                            return TemplateResolution::Generic {
+                                package: Arc::clone(pkg),
+                                local_id: format!(
+                                    "{}:{}",
+                                    template_id.module_name, template_id.entity_name
+                                ),
+                                package_id: effective_pkg_id,
+                            };
                         }
                     }
                 }

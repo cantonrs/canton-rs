@@ -83,7 +83,7 @@ impl JwtClaims {
 
         // Verify expiration if present
         if let Some(exp) = claims.exp {
-            let now = crate::clock::now_secs();
+            let now = crate::clock::wall_secs();
             if exp > 0 && exp < now {
                 return Err(ApiError::Unauthorized(format!(
                     "JWT token expired: exp {exp} < current {now}"

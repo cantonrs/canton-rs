@@ -3,6 +3,19 @@
 All notable changes to `oltenrs` *(formerly `canton-rs`)* are documented in this file.
 Versions follow Semantic Versioning (`vX.Y.Z` Git tags, `X.Y.Z` Cargo versions).
 
+## [v0.9.5] - 2026-12-08
+
+### Added
+- **Static Ledger Clock & gRPC `Testing.TimeService`**: Added `oltenrs node json-api --static-time` to run the in-memory ledger clock starting at `1970-01-01T00:00:00Z` and advance it only via `com.daml.ledger.api.v2.testing.TimeService` (`GetTime`, and `SetTime` restricted to participant administrators on the Ledger API port). Token expiry checks, request-log timestamps, and random ID generation continue reading wall-clock time while ledger record times follow the static clock.
+- **Interface Queries & Execution in Embedded Daml Script (`oltenrs test`)**: Added `QueryInterface` and `QueryInterfaceContractId` query support plus interface-targeted `exerciseCmd` resolution in the embedded `ScriptHost` (verified against recorded `daml script --ide-ledger` outputs).
+- **Supervisor Startup Banner & `[READY]` Summary**: Added a foreground startup banner to `oltenrs daemon up` displaying version and protocol compatibility summary, instance and synchronizer names, storage mode, state/log paths, metrics endpoints, and per-node roles and ports, followed by per-node `[READY]` timing lines.
+- **Canton-Style Command Rejection Logging**: Added `CommandSubmissionServiceImpl` `INFO` rejection log entries and formatted `ApiRequestLogger` error endings as `failed with CODE/message` (cleanly truncated at 4,096 bytes on UTF-8 boundaries).
+
+### Fixed
+- **Bundled Dependency DALF Execution & Optional Choice Arguments**: Enabled template creation, choice execution (`CreateAndExerciseCommand`, template choices, and interface choices), and JSON schema validation for templates declared inside bundled dependency DALFs (for both `--dar` startup loading and `POST /v2/packages`) while scoping choice argument schemas per package ID so identically named templates cannot collide. Also allowed omitting `Optional` fields in JSON `choiceArgument` payloads.
+- **Wrongly Typed Contract & Authorization Error Parity**: Mapped `WrongContractTemplate` runtime failures to `WRONGLY_TYPED_CONTRACT` (`FAILED_PRECONDITION`, error category `9`) naming expected and actual `Module:Entity@<pkg8>` types, and aligned command authorization failures (`DAML_AUTHORIZATION_ERROR`) with Canton `node NodeId(n) (<template>) requires authorizers ..., but only ... were given` wording (preserving `actAs` party order for sets of up to 4 submitters).
+- **Daml-LF Dependency Extraction & Deep Expression Typechecking**: Replaced 64-character hex string-table scanning in `referenced_package_ids` with AST reference and explicit LF 2.2+ `PackageImports` traversal so 64-character hexadecimal `Text` literals are never misclassified as missing dependencies. Raised the expression typechecking depth limit from `256` to `4,096` and outlined large match frames to handle deeply nested `daml-script` blocks without stack overflow.
+
 ## [v0.9.4] - 2026-12-04
 
 ### Security & Integrity

@@ -1,6 +1,6 @@
 [package]
 name = "ledger-grpc-api"
-version = "0.9.4"
+version = "0.9.5"
 edition = "2021"
 description = "Ledger API v2 over gRPC for oltenrs: a dynamic (descriptor-driven) server and the oracle client"
 license = "Apache-2.0"

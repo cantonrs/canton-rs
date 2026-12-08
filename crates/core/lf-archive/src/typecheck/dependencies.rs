@@ -1,12 +1,13 @@
 //! Dependency collection, recursion and name-collision checks of the validator.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use crate::proto::daml_lf_2;
 use crate::proto::daml_lf_2::def_data_type::DataCons;
 use crate::proto::daml_lf_2::expr::Sum as ExprSum;
+use crate::proto::daml_lf_2::package::ImportsSum;
 use crate::proto::daml_lf_2::update::Sum as UpdateSum;
-use crate::proto::daml_lf_2::{Package, Type};
+use crate::proto::daml_lf_2::{Package, TemplateChoice, Type};
 
 use super::builtins::minor_rank;
 use super::decode::{
@@ -14,45 +15,46 @@ use super::decode::{
     resolve_value_id, DecodedDataCons,
 };
 use super::types::{Ident, LType};
-use super::{topo_check, NamedEntity, NamedEntityKind, TypeError, Validator, MAX_RESOLVE_DEPTH};
+use super::{topo_check, NamedEntity, NamedEntityKind, TypeError, Validator};
 
-impl<'a> Validator<'a> {
-    fn collect_expr_deps(
-        &self,
-        pkg_id: &str,
-        pkg: &Package,
-        expr: &daml_lf_2::Expr,
-        depth: usize,
-        out_pkgs: &mut HashSet<String>,
-        self_mods: &mut BTreeSet<String>,
-    ) -> Result<(), TypeError> {
-        if depth > MAX_RESOLVE_DEPTH {
-            return Err(err(pkg_id, "ETypeMismatch", "expression depth exceeded"));
-        }
-        #[inline]
-        fn record_ident(
-            pkg_id: &str,
-            id: &Ident,
-            out_pkgs: &mut HashSet<String>,
-            self_mods: &mut BTreeSet<String>,
-        ) {
-            if id.pkg == pkg_id {
-                self_mods.insert(id.module.clone());
-            } else {
-                out_pkgs.insert(id.pkg.clone());
-            }
-        }
-        let walk_ty = |checker: &Self,
-                       t: Option<&Type>,
-                       out_pkgs: &mut HashSet<String>,
-                       self_mods: &mut BTreeSet<String>|
-         -> Result<(), TypeError> {
-            if let Some(t) = t {
-                let lt = decode_type(pkg_id, pkg, Some(t), 0)?;
-                checker.collect_ltype_deps(pkg_id, &lt, out_pkgs, self_mods);
-            }
-            Ok(())
-        };
+#[inline]
+fn record_ident(
+    pkg_id: &str,
+    id: &Ident,
+    out_pkgs: &mut BTreeSet<String>,
+    self_mods: &mut BTreeSet<String>,
+) {
+    if id.pkg == pkg_id {
+        self_mods.insert(id.module.clone());
+    } else {
+        out_pkgs.insert(id.pkg.clone());
+    }
+}
+
+fn collect_type_deps(
+    pkg_id: &str,
+    pkg: &Package,
+    ty: Option<&Type>,
+    out_pkgs: &mut BTreeSet<String>,
+    self_mods: &mut BTreeSet<String>,
+) -> Result<(), TypeError> {
+    if let Some(t) = ty {
+        let lt = decode_type(pkg_id, pkg, Some(t), 0)?;
+        collect_ltype_deps(pkg_id, &lt, out_pkgs, self_mods);
+    }
+    Ok(())
+}
+
+fn collect_expr_deps(
+    pkg_id: &str,
+    pkg: &Package,
+    root: &daml_lf_2::Expr,
+    visited_interned: &mut [bool],
+    out_pkgs: &mut BTreeSet<String>,
+    self_mods: &mut BTreeSet<String>,
+) -> Result<(), TypeError> {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
         match &expr.sum {
             None
             | Some(ExprSum::VarInternedStr(_))
@@ -60,11 +62,16 @@ impl<'a> Validator<'a> {
             | Some(ExprSum::BuiltinCon(_))
             | Some(ExprSum::BuiltinLit(_)) => {}
             Some(ExprSum::InternedExpr(idx)) => {
-                if let Some(inner) = usize::try_from(*idx)
+                if let Some(inner_idx) = usize::try_from(*idx)
                     .ok()
-                    .and_then(|i| pkg.interned_exprs.get(i))
+                    .filter(|&i| i < pkg.interned_exprs.len())
                 {
-                    self.collect_expr_deps(pkg_id, pkg, inner, depth + 1, out_pkgs, self_mods)?;
+                    if let Some(seen) = visited_interned.get_mut(inner_idx) {
+                        if !*seen {
+                            *seen = true;
+                            stack.push(&pkg.interned_exprs[inner_idx]);
+                        }
+                    }
                 }
             }
             Some(ExprSum::Val(v)) => {
@@ -84,12 +91,12 @@ impl<'a> Validator<'a> {
                         self_mods,
                     );
                     for a in &c.args {
-                        walk_ty(self, Some(a), out_pkgs, self_mods)?;
+                        collect_type_deps(pkg_id, pkg, Some(a), out_pkgs, self_mods)?;
                     }
                 }
                 for f in &rc.fields {
                     if let Some(e) = &f.expr {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                 }
             }
@@ -102,11 +109,11 @@ impl<'a> Validator<'a> {
                         self_mods,
                     );
                     for a in &c.args {
-                        walk_ty(self, Some(a), out_pkgs, self_mods)?;
+                        collect_type_deps(pkg_id, pkg, Some(a), out_pkgs, self_mods)?;
                     }
                 }
                 if let Some(e) = &rp.record {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::RecUpd(ru)) => {
@@ -118,14 +125,14 @@ impl<'a> Validator<'a> {
                         self_mods,
                     );
                     for a in &c.args {
-                        walk_ty(self, Some(a), out_pkgs, self_mods)?;
+                        collect_type_deps(pkg_id, pkg, Some(a), out_pkgs, self_mods)?;
                     }
                 }
                 if let Some(e) = &ru.record {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
                 if let Some(e) = &ru.update {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::VariantCon(vc)) => {
@@ -137,11 +144,11 @@ impl<'a> Validator<'a> {
                         self_mods,
                     );
                     for a in &c.args {
-                        walk_ty(self, Some(a), out_pkgs, self_mods)?;
+                        collect_type_deps(pkg_id, pkg, Some(a), out_pkgs, self_mods)?;
                     }
                 }
                 if let Some(e) = &vc.variant_arg {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::EnumCon(ec)) => record_ident(
@@ -153,55 +160,55 @@ impl<'a> Validator<'a> {
             Some(ExprSum::StructCon(sc)) => {
                 for f in &sc.fields {
                     if let Some(e) = &f.expr {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                 }
             }
             Some(ExprSum::StructProj(sp)) => {
                 if let Some(e) = &sp.r#struct {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::StructUpd(su)) => {
                 if let Some(e) = &su.r#struct {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
                 if let Some(e) = &su.update {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::App(app)) => {
                 if let Some(f) = &app.fun {
-                    self.collect_expr_deps(pkg_id, pkg, f, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(f);
                 }
                 for a in &app.args {
-                    self.collect_expr_deps(pkg_id, pkg, a, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(a);
                 }
             }
             Some(ExprSum::TyApp(ta)) => {
                 if let Some(e) = &ta.expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
                 for t in &ta.types {
-                    walk_ty(self, Some(t), out_pkgs, self_mods)?;
+                    collect_type_deps(pkg_id, pkg, Some(t), out_pkgs, self_mods)?;
                 }
             }
             Some(ExprSum::Abs(abs)) => {
                 for p in &abs.param {
-                    walk_ty(self, p.r#type.as_ref(), out_pkgs, self_mods)?;
+                    collect_type_deps(pkg_id, pkg, p.r#type.as_ref(), out_pkgs, self_mods)?;
                 }
                 if let Some(b) = &abs.body {
-                    self.collect_expr_deps(pkg_id, pkg, b, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(b);
                 }
             }
             Some(ExprSum::TyAbs(ta)) => {
                 if let Some(b) = &ta.body {
-                    self.collect_expr_deps(pkg_id, pkg, b, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(b);
                 }
             }
             Some(ExprSum::Case(c)) => {
                 if let Some(s) = &c.scrut {
-                    self.collect_expr_deps(pkg_id, pkg, s, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(s);
                 }
                 for alt in &c.alts {
                     match &alt.sum {
@@ -224,72 +231,82 @@ impl<'a> Validator<'a> {
                         _ => {}
                     }
                     if let Some(b) = &alt.body {
-                        self.collect_expr_deps(pkg_id, pkg, b, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(b);
                     }
                 }
             }
             Some(ExprSum::Let(blk)) => {
                 for b in &blk.bindings {
                     if let Some(binder) = &b.binder {
-                        walk_ty(self, binder.r#type.as_ref(), out_pkgs, self_mods)?;
+                        collect_type_deps(
+                            pkg_id,
+                            pkg,
+                            binder.r#type.as_ref(),
+                            out_pkgs,
+                            self_mods,
+                        )?;
                     }
                     if let Some(bound) = &b.bound {
-                        self.collect_expr_deps(pkg_id, pkg, bound, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(bound);
                     }
                 }
                 if let Some(body) = &blk.body {
-                    self.collect_expr_deps(pkg_id, pkg, body, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(body);
                 }
             }
-            Some(ExprSum::Nil(n)) => walk_ty(self, n.r#type.as_ref(), out_pkgs, self_mods)?,
+            Some(ExprSum::Nil(n)) => {
+                collect_type_deps(pkg_id, pkg, n.r#type.as_ref(), out_pkgs, self_mods)?
+            }
             Some(ExprSum::Cons(c)) => {
-                walk_ty(self, c.r#type.as_ref(), out_pkgs, self_mods)?;
+                collect_type_deps(pkg_id, pkg, c.r#type.as_ref(), out_pkgs, self_mods)?;
                 for e in &c.front {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
                 if let Some(t) = &c.tail {
-                    self.collect_expr_deps(pkg_id, pkg, t, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(t);
                 }
             }
             Some(ExprSum::OptionalNone(n)) => {
-                walk_ty(self, n.r#type.as_ref(), out_pkgs, self_mods)?
+                collect_type_deps(pkg_id, pkg, n.r#type.as_ref(), out_pkgs, self_mods)?
             }
             Some(ExprSum::OptionalSome(s)) => {
-                walk_ty(self, s.r#type.as_ref(), out_pkgs, self_mods)?;
+                collect_type_deps(pkg_id, pkg, s.r#type.as_ref(), out_pkgs, self_mods)?;
                 if let Some(v) = &s.value {
-                    self.collect_expr_deps(pkg_id, pkg, v, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(v);
                 }
             }
             Some(ExprSum::ToAny(ta)) => {
-                walk_ty(self, ta.r#type.as_ref(), out_pkgs, self_mods)?;
+                collect_type_deps(pkg_id, pkg, ta.r#type.as_ref(), out_pkgs, self_mods)?;
                 if let Some(e) = &ta.expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::FromAny(fa)) => {
-                walk_ty(self, fa.r#type.as_ref(), out_pkgs, self_mods)?;
+                collect_type_deps(pkg_id, pkg, fa.r#type.as_ref(), out_pkgs, self_mods)?;
                 if let Some(e) = &fa.expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
-            Some(ExprSum::TypeRep(tr)) => walk_ty(self, Some(tr), out_pkgs, self_mods)?,
+            Some(ExprSum::TypeRep(tr)) => {
+                collect_type_deps(pkg_id, pkg, Some(tr), out_pkgs, self_mods)?
+            }
             Some(ExprSum::ToAnyException(te)) => {
-                walk_ty(self, te.r#type.as_ref(), out_pkgs, self_mods)?;
+                collect_type_deps(pkg_id, pkg, te.r#type.as_ref(), out_pkgs, self_mods)?;
                 if let Some(e) = &te.expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::FromAnyException(fe)) => {
-                walk_ty(self, fe.r#type.as_ref(), out_pkgs, self_mods)?;
+                collect_type_deps(pkg_id, pkg, fe.r#type.as_ref(), out_pkgs, self_mods)?;
                 if let Some(e) = &fe.expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::Throw(th)) => {
-                walk_ty(self, th.return_type.as_ref(), out_pkgs, self_mods)?;
-                walk_ty(self, th.exception_type.as_ref(), out_pkgs, self_mods)?;
+                collect_type_deps(pkg_id, pkg, th.return_type.as_ref(), out_pkgs, self_mods)?;
+                collect_type_deps(pkg_id, pkg, th.exception_type.as_ref(), out_pkgs, self_mods)?;
                 if let Some(e) = &th.exception_expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::ToInterface(x)) => {
@@ -306,7 +323,7 @@ impl<'a> Validator<'a> {
                     self_mods,
                 );
                 if let Some(e) = &x.template_expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::FromInterface(x)) => {
@@ -323,7 +340,7 @@ impl<'a> Validator<'a> {
                     self_mods,
                 );
                 if let Some(e) = &x.interface_expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::UnsafeFromInterface(x)) => {
@@ -340,10 +357,10 @@ impl<'a> Validator<'a> {
                     self_mods,
                 );
                 if let Some(e) = &x.contract_id_expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
                 if let Some(e) = &x.interface_expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::CallInterface(x)) => {
@@ -354,7 +371,7 @@ impl<'a> Validator<'a> {
                     self_mods,
                 );
                 if let Some(e) = &x.interface_expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::SignatoryInterface(x)) => {
@@ -365,7 +382,7 @@ impl<'a> Validator<'a> {
                     self_mods,
                 );
                 if let Some(e) = &x.expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::ObserverInterface(x)) => {
@@ -376,7 +393,7 @@ impl<'a> Validator<'a> {
                     self_mods,
                 );
                 if let Some(e) = &x.expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::ViewInterface(x)) => {
@@ -387,7 +404,7 @@ impl<'a> Validator<'a> {
                     self_mods,
                 );
                 if let Some(e) = &x.expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::InterfaceTemplateTypeRep(x)) => {
@@ -398,7 +415,7 @@ impl<'a> Validator<'a> {
                     self_mods,
                 );
                 if let Some(e) = &x.expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::ToRequiredInterface(x)) => {
@@ -415,7 +432,7 @@ impl<'a> Validator<'a> {
                     self_mods,
                 );
                 if let Some(e) = &x.expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::FromRequiredInterface(x)) => {
@@ -432,7 +449,7 @@ impl<'a> Validator<'a> {
                     self_mods,
                 );
                 if let Some(e) = &x.expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::UnsafeFromRequiredInterface(x)) => {
@@ -449,10 +466,10 @@ impl<'a> Validator<'a> {
                     self_mods,
                 );
                 if let Some(e) = &x.contract_id_expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
                 if let Some(e) = &x.interface_expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::ChoiceController(x)) => {
@@ -463,10 +480,10 @@ impl<'a> Validator<'a> {
                     self_mods,
                 );
                 if let Some(e) = &x.contract_expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
                 if let Some(e) = &x.choice_arg_expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::ChoiceObserver(x)) => {
@@ -477,41 +494,40 @@ impl<'a> Validator<'a> {
                     self_mods,
                 );
                 if let Some(e) = &x.contract_expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
                 if let Some(e) = &x.choice_arg_expr {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
             }
             Some(ExprSum::Experimental(x)) => {
-                walk_ty(self, x.r#type.as_ref(), out_pkgs, self_mods)?
+                collect_type_deps(pkg_id, pkg, x.r#type.as_ref(), out_pkgs, self_mods)?
             }
             Some(ExprSum::Update(u)) => match &u.sum {
                 None | Some(UpdateSum::GetTime(_)) => {}
                 Some(UpdateSum::Pure(p)) => {
-                    walk_ty(self, p.r#type.as_ref(), out_pkgs, self_mods)?;
+                    collect_type_deps(pkg_id, pkg, p.r#type.as_ref(), out_pkgs, self_mods)?;
                     if let Some(e) = &p.expr {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                 }
                 Some(UpdateSum::Block(blk)) => {
                     for b in &blk.bindings {
                         if let Some(binder) = &b.binder {
-                            walk_ty(self, binder.r#type.as_ref(), out_pkgs, self_mods)?;
-                        }
-                        if let Some(bound) = &b.bound {
-                            self.collect_expr_deps(
+                            collect_type_deps(
                                 pkg_id,
                                 pkg,
-                                bound,
-                                depth + 1,
+                                binder.r#type.as_ref(),
                                 out_pkgs,
                                 self_mods,
                             )?;
                         }
+                        if let Some(bound) = &b.bound {
+                            stack.push(bound);
+                        }
                     }
                     if let Some(body) = &blk.body {
-                        self.collect_expr_deps(pkg_id, pkg, body, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(body);
                     }
                 }
                 Some(UpdateSum::Create(x)) => {
@@ -522,7 +538,7 @@ impl<'a> Validator<'a> {
                         self_mods,
                     );
                     if let Some(e) = &x.expr {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                 }
                 Some(UpdateSum::CreateInterface(x)) => {
@@ -533,7 +549,7 @@ impl<'a> Validator<'a> {
                         self_mods,
                     );
                     if let Some(e) = &x.expr {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                 }
                 Some(UpdateSum::Exercise(x)) => {
@@ -544,10 +560,10 @@ impl<'a> Validator<'a> {
                         self_mods,
                     );
                     if let Some(e) = &x.cid {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                     if let Some(e) = &x.arg {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                 }
                 Some(UpdateSum::ExerciseInterface(x)) => {
@@ -558,13 +574,13 @@ impl<'a> Validator<'a> {
                         self_mods,
                     );
                     if let Some(e) = &x.cid {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                     if let Some(e) = &x.arg {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                     if let Some(g) = &x.guard {
-                        self.collect_expr_deps(pkg_id, pkg, g, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(g);
                     }
                 }
                 Some(UpdateSum::ExerciseByKey(x)) => {
@@ -575,10 +591,10 @@ impl<'a> Validator<'a> {
                         self_mods,
                     );
                     if let Some(e) = &x.key {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                     if let Some(e) = &x.arg {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                 }
                 Some(UpdateSum::Fetch(x)) => {
@@ -589,7 +605,7 @@ impl<'a> Validator<'a> {
                         self_mods,
                     );
                     if let Some(e) = &x.cid {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                 }
                 Some(UpdateSum::FetchInterface(x)) => {
@@ -600,7 +616,7 @@ impl<'a> Validator<'a> {
                         self_mods,
                     );
                     if let Some(e) = &x.cid {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                 }
                 Some(UpdateSum::UnpackTemplate(x)) => {
@@ -611,7 +627,7 @@ impl<'a> Validator<'a> {
                         self_mods,
                     );
                     if let Some(e) = &x.cid {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                 }
                 Some(UpdateSum::UnpackInterface(x)) => {
@@ -622,13 +638,13 @@ impl<'a> Validator<'a> {
                         self_mods,
                     );
                     if let Some(e) = &x.cid {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                 }
                 Some(UpdateSum::EmbedExpr(x)) => {
-                    walk_ty(self, x.r#type.as_ref(), out_pkgs, self_mods)?;
+                    collect_type_deps(pkg_id, pkg, x.r#type.as_ref(), out_pkgs, self_mods)?;
                     if let Some(e) = &x.body {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                 }
                 Some(UpdateSum::FetchByKey(x)) => {
@@ -648,63 +664,274 @@ impl<'a> Validator<'a> {
                     );
                 }
                 Some(UpdateSum::LedgerTimeLt(e)) => {
-                    self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                    stack.push(e);
                 }
                 Some(UpdateSum::TryCatch(tc)) => {
-                    walk_ty(self, tc.return_type.as_ref(), out_pkgs, self_mods)?;
+                    collect_type_deps(pkg_id, pkg, tc.return_type.as_ref(), out_pkgs, self_mods)?;
                     if let Some(e) = &tc.try_expr {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                     if let Some(e) = &tc.catch_expr {
-                        self.collect_expr_deps(pkg_id, pkg, e, depth + 1, out_pkgs, self_mods)?;
+                        stack.push(e);
                     }
                 }
             },
         }
-        Ok(())
     }
+    Ok(())
+}
 
-    fn collect_ltype_deps(
-        &self,
-        pkg_id: &str,
-        ty: &LType,
-        out_pkgs: &mut HashSet<String>,
-        self_mods: &mut BTreeSet<String>,
-    ) {
-        match ty {
-            LType::Var(_) | LType::Nat(_) | LType::Builtin(_) => {}
-            LType::Con(id) => {
-                if id.pkg == pkg_id {
-                    self_mods.insert(id.module.clone());
-                } else {
-                    out_pkgs.insert(id.pkg.clone());
-                }
+fn collect_ltype_deps(
+    pkg_id: &str,
+    ty: &LType,
+    out_pkgs: &mut BTreeSet<String>,
+    self_mods: &mut BTreeSet<String>,
+) {
+    match ty {
+        LType::Var(_) | LType::Nat(_) | LType::Builtin(_) => {}
+        LType::Con(id) => record_ident(pkg_id, id, out_pkgs, self_mods),
+        LType::App(f, a) => {
+            collect_ltype_deps(pkg_id, f, out_pkgs, self_mods);
+            collect_ltype_deps(pkg_id, a, out_pkgs, self_mods);
+        }
+        LType::Forall { body, .. } => {
+            collect_ltype_deps(pkg_id, body, out_pkgs, self_mods);
+        }
+        LType::Struct(fields) => {
+            for t in fields.values() {
+                collect_ltype_deps(pkg_id, t, out_pkgs, self_mods);
             }
-            LType::App(f, a) => {
-                self.collect_ltype_deps(pkg_id, f, out_pkgs, self_mods);
-                self.collect_ltype_deps(pkg_id, a, out_pkgs, self_mods);
+        }
+        LType::SynApp { syn, args } => {
+            record_ident(pkg_id, syn, out_pkgs, self_mods);
+            for a in args {
+                collect_ltype_deps(pkg_id, a, out_pkgs, self_mods);
             }
-            LType::Forall { body, .. } => {
-                self.collect_ltype_deps(pkg_id, body, out_pkgs, self_mods);
-            }
-            LType::Struct(fields) => {
-                for t in fields.values() {
-                    self.collect_ltype_deps(pkg_id, t, out_pkgs, self_mods);
-                }
-            }
-            LType::SynApp { syn, args } => {
-                if syn.pkg == pkg_id {
-                    self_mods.insert(syn.module.clone());
-                } else {
-                    out_pkgs.insert(syn.pkg.clone());
-                }
-                for a in args {
-                    self.collect_ltype_deps(pkg_id, a, out_pkgs, self_mods);
-                }
+        }
+    }
+}
+
+fn collect_choice_deps(
+    pkg_id: &str,
+    pkg: &Package,
+    ch: &TemplateChoice,
+    visited_interned: &mut [bool],
+    out_pkgs: &mut BTreeSet<String>,
+    self_mods: &mut BTreeSet<String>,
+) -> Result<(), TypeError> {
+    if let Some(t) = ch.arg_binder.as_ref().and_then(|b| b.r#type.as_ref()) {
+        collect_type_deps(pkg_id, pkg, Some(t), out_pkgs, self_mods)?;
+    }
+    collect_type_deps(pkg_id, pkg, ch.ret_type.as_ref(), out_pkgs, self_mods)?;
+    for expr in [&ch.controllers, &ch.observers, &ch.authorizers, &ch.update]
+        .into_iter()
+        .flatten()
+    {
+        collect_expr_deps(pkg_id, pkg, expr, visited_interned, out_pkgs, self_mods)?;
+    }
+    Ok(())
+}
+
+/// Collects every external package ID referenced in AST identifiers or explicit LF 2.2+
+/// `PackageImports` of `pkg` (`dep != pkg_id`).
+///
+/// [CANTON-NOTE: SEMANTICS] Mirrors Canton 3.7.2 `DecodeV2.scala:81-91,887` (`directDeps` recorded
+/// via `decodeModuleRef`, excluding `metadata.upgraded_package_id` and text literals) and
+/// `Engine.scala:1095-1096` (`DeclaredImports` when `PackageImports` is present).
+pub(crate) fn collect_package_external_refs(
+    pkg_id: &str,
+    pkg: &Package,
+) -> Result<BTreeSet<String>, TypeError> {
+    let mut out_pkgs = BTreeSet::new();
+    let mut self_mods = BTreeSet::new();
+    let mut visited_interned = vec![false; pkg.interned_exprs.len()];
+
+    if let Some(ImportsSum::PackageImports(imports)) = &pkg.imports_sum {
+        for dep in &imports.imported_packages {
+            if dep != pkg_id {
+                out_pkgs.insert(dep.clone());
             }
         }
     }
 
+    for t in &pkg.interned_types {
+        collect_type_deps(pkg_id, pkg, Some(t), &mut out_pkgs, &mut self_mods)?;
+    }
+
+    for module in &pkg.modules {
+        for def in &module.data_types {
+            match &def.data_cons {
+                Some(DataCons::Record(r)) | Some(DataCons::Variant(r)) => {
+                    for f in &r.fields {
+                        collect_type_deps(
+                            pkg_id,
+                            pkg,
+                            f.r#type.as_ref(),
+                            &mut out_pkgs,
+                            &mut self_mods,
+                        )?;
+                    }
+                }
+                Some(DataCons::Enum(_)) | Some(DataCons::Interface(_)) | None => {}
+            }
+        }
+
+        for syn in &module.synonyms {
+            collect_type_deps(
+                pkg_id,
+                pkg,
+                syn.r#type.as_ref(),
+                &mut out_pkgs,
+                &mut self_mods,
+            )?;
+        }
+
+        for val in &module.values {
+            if let Some(nwt) = &val.name_with_type {
+                collect_type_deps(
+                    pkg_id,
+                    pkg,
+                    nwt.r#type.as_ref(),
+                    &mut out_pkgs,
+                    &mut self_mods,
+                )?;
+            }
+            if let Some(expr) = &val.expr {
+                collect_expr_deps(
+                    pkg_id,
+                    pkg,
+                    expr,
+                    &mut visited_interned,
+                    &mut out_pkgs,
+                    &mut self_mods,
+                )?;
+            }
+        }
+
+        for tmpl in &module.templates {
+            for expr in [&tmpl.precond, &tmpl.signatories, &tmpl.observers]
+                .into_iter()
+                .flatten()
+            {
+                collect_expr_deps(
+                    pkg_id,
+                    pkg,
+                    expr,
+                    &mut visited_interned,
+                    &mut out_pkgs,
+                    &mut self_mods,
+                )?;
+            }
+            for ch in &tmpl.choices {
+                collect_choice_deps(
+                    pkg_id,
+                    pkg,
+                    ch,
+                    &mut visited_interned,
+                    &mut out_pkgs,
+                    &mut self_mods,
+                )?;
+            }
+            if let Some(k) = &tmpl.key {
+                collect_type_deps(
+                    pkg_id,
+                    pkg,
+                    k.r#type.as_ref(),
+                    &mut out_pkgs,
+                    &mut self_mods,
+                )?;
+                for expr in [&k.key_expr, &k.maintainers].into_iter().flatten() {
+                    collect_expr_deps(
+                        pkg_id,
+                        pkg,
+                        expr,
+                        &mut visited_interned,
+                        &mut out_pkgs,
+                        &mut self_mods,
+                    )?;
+                }
+            }
+            for imp in &tmpl.implements {
+                let iface = resolve_type_con_id(pkg_id, pkg, imp.interface.as_ref())?;
+                record_ident(pkg_id, &iface, &mut out_pkgs, &mut self_mods);
+                if let Some(body) = &imp.body {
+                    if let Some(v) = &body.view {
+                        collect_expr_deps(
+                            pkg_id,
+                            pkg,
+                            v,
+                            &mut visited_interned,
+                            &mut out_pkgs,
+                            &mut self_mods,
+                        )?;
+                    }
+                    for m in &body.methods {
+                        if let Some(expr) = &m.value {
+                            collect_expr_deps(
+                                pkg_id,
+                                pkg,
+                                expr,
+                                &mut visited_interned,
+                                &mut out_pkgs,
+                                &mut self_mods,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+
+        for iface in &module.interfaces {
+            for req in &iface.requires {
+                let id = resolve_type_con_id(pkg_id, pkg, Some(req))?;
+                record_ident(pkg_id, &id, &mut out_pkgs, &mut self_mods);
+            }
+            collect_type_deps(
+                pkg_id,
+                pkg,
+                iface.view.as_ref(),
+                &mut out_pkgs,
+                &mut self_mods,
+            )?;
+            for m in &iface.methods {
+                collect_type_deps(
+                    pkg_id,
+                    pkg,
+                    m.r#type.as_ref(),
+                    &mut out_pkgs,
+                    &mut self_mods,
+                )?;
+            }
+            for ch in &iface.choices {
+                collect_choice_deps(
+                    pkg_id,
+                    pkg,
+                    ch,
+                    &mut visited_interned,
+                    &mut out_pkgs,
+                    &mut self_mods,
+                )?;
+            }
+        }
+
+        for exc in &module.exceptions {
+            if let Some(msg) = &exc.message {
+                collect_expr_deps(
+                    pkg_id,
+                    pkg,
+                    msg,
+                    &mut visited_interned,
+                    &mut out_pkgs,
+                    &mut self_mods,
+                )?;
+            }
+        }
+    }
+
+    Ok(out_pkgs)
+}
+
+impl<'a> Validator<'a> {
     fn collect_syn_refs(ty: &LType, out: &mut BTreeSet<String>, pkg_id: &str, mod_name: &str) {
         match ty {
             LType::SynApp { syn, args } => {
@@ -735,7 +962,7 @@ impl<'a> Validator<'a> {
         pkg_id: &str,
         pkg: &Package,
     ) -> Result<(), TypeError> {
-        let mut ext_pkgs = HashSet::new();
+        let mut ext_pkgs = BTreeSet::new();
         let mut mod_graph: HashMap<String, BTreeSet<String>> = HashMap::new();
         let mut mod_order = Vec::with_capacity(pkg.modules.len());
 
@@ -743,6 +970,7 @@ impl<'a> Validator<'a> {
             let mod_name = dotted_string(pkg_id, pkg, module.name_interned_dname, "Module.name")?;
             mod_order.push(mod_name.clone());
             let mut deps = BTreeSet::new();
+            let mut visited_interned = vec![false; pkg.interned_exprs.len()];
 
             for def in &module.data_types {
                 let name = dotted_string(pkg_id, pkg, def.name_interned_dname, "DefDataType")?;
@@ -754,7 +982,7 @@ impl<'a> Validator<'a> {
                     match &d.cons {
                         DecodedDataCons::Record(fs) | DecodedDataCons::Variant(fs) => {
                             for (_, t) in fs {
-                                self.collect_ltype_deps(pkg_id, t, &mut ext_pkgs, &mut deps);
+                                collect_ltype_deps(pkg_id, t, &mut ext_pkgs, &mut deps);
                             }
                         }
                         DecodedDataCons::Enum(_) | DecodedDataCons::Interface => {}
@@ -772,7 +1000,7 @@ impl<'a> Validator<'a> {
                     module: mod_name.clone(),
                     name: name.clone(),
                 }) {
-                    self.collect_ltype_deps(pkg_id, &s.replacement, &mut ext_pkgs, &mut deps);
+                    collect_ltype_deps(pkg_id, &s.replacement, &mut ext_pkgs, &mut deps);
                     let mut syn_deps = BTreeSet::new();
                     Self::collect_syn_refs(&s.replacement, &mut syn_deps, pkg_id, &mod_name);
                     syn_graph.insert(name, syn_deps);
@@ -793,11 +1021,18 @@ impl<'a> Validator<'a> {
                         module: mod_name.clone(),
                         name: vname,
                     }) {
-                        self.collect_ltype_deps(pkg_id, &v.typ, &mut ext_pkgs, &mut deps);
+                        collect_ltype_deps(pkg_id, &v.typ, &mut ext_pkgs, &mut deps);
                     }
                 }
                 if let Some(expr) = &val.expr {
-                    self.collect_expr_deps(pkg_id, pkg, expr, 0, &mut ext_pkgs, &mut deps)?;
+                    collect_expr_deps(
+                        pkg_id,
+                        pkg,
+                        expr,
+                        &mut visited_interned,
+                        &mut ext_pkgs,
+                        &mut deps,
+                    )?;
                 }
             }
 
@@ -812,22 +1047,43 @@ impl<'a> Validator<'a> {
                         .into_iter()
                         .flatten()
                     {
-                        self.collect_expr_deps(pkg_id, pkg, expr, 0, &mut ext_pkgs, &mut deps)?;
+                        collect_expr_deps(
+                            pkg_id,
+                            pkg,
+                            expr,
+                            &mut visited_interned,
+                            &mut ext_pkgs,
+                            &mut deps,
+                        )?;
                     }
                     for ch in &t.choices {
-                        self.collect_ltype_deps(pkg_id, &ch.arg_type, &mut ext_pkgs, &mut deps);
-                        self.collect_ltype_deps(pkg_id, &ch.ret_type, &mut ext_pkgs, &mut deps);
+                        collect_ltype_deps(pkg_id, &ch.arg_type, &mut ext_pkgs, &mut deps);
+                        collect_ltype_deps(pkg_id, &ch.ret_type, &mut ext_pkgs, &mut deps);
                         for expr in [ch.controllers, ch.observers, ch.authorizers, ch.update]
                             .into_iter()
                             .flatten()
                         {
-                            self.collect_expr_deps(pkg_id, pkg, expr, 0, &mut ext_pkgs, &mut deps)?;
+                            collect_expr_deps(
+                                pkg_id,
+                                pkg,
+                                expr,
+                                &mut visited_interned,
+                                &mut ext_pkgs,
+                                &mut deps,
+                            )?;
                         }
                     }
                     if let Some(k) = &t.key {
-                        self.collect_ltype_deps(pkg_id, &k.typ, &mut ext_pkgs, &mut deps);
+                        collect_ltype_deps(pkg_id, &k.typ, &mut ext_pkgs, &mut deps);
                         for expr in [k.body, k.maintainers].into_iter().flatten() {
-                            self.collect_expr_deps(pkg_id, pkg, expr, 0, &mut ext_pkgs, &mut deps)?;
+                            collect_expr_deps(
+                                pkg_id,
+                                pkg,
+                                expr,
+                                &mut visited_interned,
+                                &mut ext_pkgs,
+                                &mut deps,
+                            )?;
                         }
                     }
                     for imp in &t.implements {
@@ -837,15 +1093,22 @@ impl<'a> Validator<'a> {
                             ext_pkgs.insert(imp.iface.pkg.clone());
                         }
                         if let Some(v) = imp.view {
-                            self.collect_expr_deps(pkg_id, pkg, v, 0, &mut ext_pkgs, &mut deps)?;
+                            collect_expr_deps(
+                                pkg_id,
+                                pkg,
+                                v,
+                                &mut visited_interned,
+                                &mut ext_pkgs,
+                                &mut deps,
+                            )?;
                         }
                         for (_, e) in &imp.methods {
                             if let Some(expr) = e {
-                                self.collect_expr_deps(
+                                collect_expr_deps(
                                     pkg_id,
                                     pkg,
                                     expr,
-                                    0,
+                                    &mut visited_interned,
                                     &mut ext_pkgs,
                                     &mut deps,
                                 )?;
@@ -869,18 +1132,25 @@ impl<'a> Validator<'a> {
                             ext_pkgs.insert(req.pkg.clone());
                         }
                     }
-                    self.collect_ltype_deps(pkg_id, &i.view, &mut ext_pkgs, &mut deps);
+                    collect_ltype_deps(pkg_id, &i.view, &mut ext_pkgs, &mut deps);
                     for (_, mt) in &i.methods {
-                        self.collect_ltype_deps(pkg_id, mt, &mut ext_pkgs, &mut deps);
+                        collect_ltype_deps(pkg_id, mt, &mut ext_pkgs, &mut deps);
                     }
                     for ch in &i.choices {
-                        self.collect_ltype_deps(pkg_id, &ch.arg_type, &mut ext_pkgs, &mut deps);
-                        self.collect_ltype_deps(pkg_id, &ch.ret_type, &mut ext_pkgs, &mut deps);
+                        collect_ltype_deps(pkg_id, &ch.arg_type, &mut ext_pkgs, &mut deps);
+                        collect_ltype_deps(pkg_id, &ch.ret_type, &mut ext_pkgs, &mut deps);
                         for expr in [ch.controllers, ch.observers, ch.authorizers, ch.update]
                             .into_iter()
                             .flatten()
                         {
-                            self.collect_expr_deps(pkg_id, pkg, expr, 0, &mut ext_pkgs, &mut deps)?;
+                            collect_expr_deps(
+                                pkg_id,
+                                pkg,
+                                expr,
+                                &mut visited_interned,
+                                &mut ext_pkgs,
+                                &mut deps,
+                            )?;
                         }
                     }
                 }
@@ -888,7 +1158,14 @@ impl<'a> Validator<'a> {
 
             for exc in &module.exceptions {
                 if let Some(msg) = &exc.message {
-                    self.collect_expr_deps(pkg_id, pkg, msg, 0, &mut ext_pkgs, &mut deps)?;
+                    collect_expr_deps(
+                        pkg_id,
+                        pkg,
+                        msg,
+                        &mut visited_interned,
+                        &mut ext_pkgs,
+                        &mut deps,
+                    )?;
                 }
             }
 
@@ -904,9 +1181,7 @@ impl<'a> Validator<'a> {
         )?;
 
         if let Some(pkg_ver) = self.versions.get(pkg_id).and_then(|v| minor_rank(v)) {
-            let mut sorted_deps: Vec<&String> = ext_pkgs.iter().collect();
-            sorted_deps.sort();
-            for dep_pkg_id in sorted_deps {
+            for dep_pkg_id in &ext_pkgs {
                 if let Some(&dep_ver_str) = self.versions.get(dep_pkg_id.as_str()) {
                     if let Some(dep_ver) = minor_rank(dep_ver_str) {
                         if pkg_ver < dep_ver {

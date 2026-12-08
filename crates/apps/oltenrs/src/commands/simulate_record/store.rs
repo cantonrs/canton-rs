@@ -28,6 +28,10 @@ use crate::commands::simulate::{canonicalize_json, render_report_json, Simulatio
 /// Canonical `.simrun` bundle format version (`S-SIM-011`).
 pub const SIMRUN_FORMAT_VERSION: &str = "simrun/1";
 /// Environment variable test hook adding a fixed delay (ms) between staged file writes (`RR-07`).
+#[cfg_attr(
+    not(any(debug_assertions, test)),
+    allow(dead_code, reason = "used in debug builds and unit tests")
+)]
 pub const TEST_STAGE_DELAY_ENV: &str = "OLTENRS_SIMRUN_TEST_STAGE_DELAY_MS";
 
 pub const MANIFEST_FILE: &str = "manifest.json";

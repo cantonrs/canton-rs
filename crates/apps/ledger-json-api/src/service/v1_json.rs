@@ -5,7 +5,7 @@ use super::context::{
     decoded_disclosed_blobs, disclosed_contract_by_id, AllocatedContractMeta,
 };
 use super::{
-    map_codec_error, map_exec_error, root_exercise_actors, translate_payload_typed, visible,
+    map_codec_error, map_submission_error, root_exercise_actors, translate_payload_typed, visible,
     ApiError, Arc, ArchivedContract, ContractId, ContractView, CreateRequest, CreateResult,
     CreatedContract, CreatedEvent, Engine, EngineContract, ExecutionService, ExerciseRequest,
     ExerciseResult, ExercisedEvent, GenericContract, HashMap, HashSet, JsonApiResponse, JsonEvent,
@@ -201,8 +201,8 @@ impl ExecutionService {
                 engine.set_disclosed(disclosed_ids);
 
                 let created = engine
-                    .execute_create(&effective_act_as, &local_id, &val)
-                    .map_err(map_exec_error)?;
+                    .execute_create_in(&effective_act_as, &package_id, &local_id, &val)
+                    .map_err(|e| map_submission_error(e, &effective_act_as))?;
                 self.pad_ledger_slots();
                 let history = {
                     let mut history = crate::history::HistoryInput::new(Arc::clone(&package));
@@ -377,10 +377,12 @@ impl ExecutionService {
         match resolution {
             TemplateResolution::NotFound(id) => Err(ApiError::TemplateNotFound(id)),
             TemplateResolution::Generic { .. } | TemplateResolution::Interface { .. } => {
-                let (package, local_id, iface_exec) = match resolution {
+                let (package, local_id, resolved_pkg_id, iface_exec) = match resolution {
                     TemplateResolution::Generic {
-                        package, local_id, ..
-                    } => (package, local_id, None),
+                        package,
+                        local_id,
+                        package_id,
+                    } => (package, local_id, Some(package_id), None),
                     TemplateResolution::Interface {
                         package,
                         interface_id,
@@ -388,6 +390,7 @@ impl ExecutionService {
                     } => (
                         package,
                         interface_id.clone(),
+                        None,
                         Some((interface_package_id, interface_id)),
                     ),
                     _ => unreachable!(),
@@ -431,10 +434,13 @@ impl ExecutionService {
                     &existing.package_id,
                     iface_exec.as_ref().map(|(pid, _)| pid.as_str()),
                 );
+                let cmd_pkg_id = resolved_pkg_id
+                    .as_deref()
+                    .unwrap_or(package.main_package_id.as_str());
                 let arg_pkg_id = if iface_exec.is_some() {
                     existing.package_id.as_str()
                 } else {
-                    package.main_package_id.as_str()
+                    cmd_pkg_id
                 };
                 let arg_val = self.decode_choice_arg(
                     &package,
@@ -472,18 +478,26 @@ impl ExecutionService {
                     disclosed.iter().map(|c| c.contract_id.as_str()).collect();
                 engine.set_disclosed(disclosed_ids);
 
-                let cmd_pkg_name = self.v2_package_name(&package.main_package_id);
+                let cmd_pkg_name = self.v2_package_name(cmd_pkg_id);
                 // `M-018`: the linked world, so a contract of another DAR is seeded as itself.
                 let world_types = lf_eval::typed_json::Types::new(&exec_world);
                 let seed_for_contract = |c: &GenericContract| -> Result<EngineContract, ApiError> {
-                    let (seed_package, seed_payload) = if c.package_id == package.main_package_id
+                    let (seed_package, seed_payload) = if c.package_id == cmd_pkg_id
                         || (self.v2_package_name(&c.package_id) != cmd_pkg_name
                             && world_types.package_name(&c.package_id).is_ok())
                     {
                         (c.package_id.clone(), c.payload_value.clone())
                     } else {
-                        let fields = package
-                            .surfaces
+                        let dep_surfaces = if cmd_pkg_id == package.main_package_id {
+                            None
+                        } else {
+                            package
+                                .world
+                                .package_arc(cmd_pkg_id)
+                                .and_then(|p| lf_archive::decode::extract_module_surfaces(p).ok())
+                        };
+                        let surfaces = dep_surfaces.as_deref().unwrap_or(&package.surfaces);
+                        let fields = surfaces
                             .iter()
                             .filter(|m| m.name == c.template_id.module_name)
                             .flat_map(|m| m.templates.iter())
@@ -496,7 +510,7 @@ impl ExecutionService {
                         );
                         let translated = translate_payload_typed(
                             &world_types,
-                            &package.main_package_id,
+                            cmd_pkg_id,
                             &local_contract_tpl,
                             &c.payload_value,
                             &fields,
@@ -506,7 +520,7 @@ impl ExecutionService {
                                 "INTERPRETATION_UPGRADE_ERROR_TRANSLATION_FAILED: {e}"
                             ))
                         })?;
-                        (package.main_package_id.clone(), translated)
+                        (cmd_pkg_id.to_string(), translated)
                     };
                     Ok(EngineContract {
                         contract_id: c.contract_id.clone(),
@@ -540,7 +554,7 @@ impl ExecutionService {
                         .filter(|c| {
                             c.active
                                 && (c.contract_id == existing.contract_id
-                                    || c.package_id == package.main_package_id
+                                    || c.package_id == cmd_pkg_id
                                     || (cmd_pkg_name.is_some()
                                         && self.v2_package_name(&c.package_id) == cmd_pkg_name)
                                     // [CANTON-NOTE: SEMANTICS] `M-018`: a choice may fetch a contract of another DAR through an
@@ -586,7 +600,7 @@ impl ExecutionService {
                     }
                     let is_target = disc.contract_id == existing.contract_id;
                     if !is_target
-                        && disc.package_id != package.main_package_id
+                        && disc.package_id != cmd_pkg_id
                         && !(cmd_pkg_name.is_some()
                             && self.v2_package_name(&disc.package_id) == cmd_pkg_name)
                         && world_types.package_name(&disc.package_id).is_err()
@@ -617,7 +631,7 @@ impl ExecutionService {
                             &req.choice,
                             &arg_val,
                         )
-                        .map_err(map_exec_error)?,
+                        .map_err(|e| map_submission_error(e, &effective_act_as))?,
                     None => engine
                         .execute_exercise(
                             &effective_act_as,
@@ -625,7 +639,7 @@ impl ExecutionService {
                             &req.choice,
                             &arg_val,
                         )
-                        .map_err(map_exec_error)?,
+                        .map_err(|e| map_submission_error(e, &effective_act_as))?,
                 };
                 self.pad_ledger_slots();
 
@@ -839,9 +853,7 @@ impl ExecutionService {
                     engine_rolled_back: outcome.rolled_back.clone(),
                     engine_key_lookups: engine.recorded_key_lookups().to_vec(),
                     root_by_key: current_exercise_by_key(),
-                    root_package_id: iface_exec
-                        .is_none()
-                        .then(|| package.main_package_id.clone()),
+                    root_package_id: iface_exec.is_none().then(|| cmd_pkg_id.to_string()),
                     disclosed_contracts: decoded_disclosed_blobs(),
                     history: {
                         let mut history = crate::history::HistoryInput::new(Arc::clone(&package));

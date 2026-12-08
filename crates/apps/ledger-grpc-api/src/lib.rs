@@ -13,3 +13,4 @@ pub mod reflection;
 pub mod server;
 mod status_details;
 pub mod table;
+mod time_grpc;

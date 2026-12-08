@@ -267,6 +267,25 @@ pub(crate) fn map_error(
             let text = msg.strip_prefix("Left Authorization failure: ").unwrap_or(&msg);
             canton_error(Kind::Interpretation { failure: false }, 400, "DAML_AUTHORIZATION_ERROR", format!("Interpretation error: Error: {text}"), 8, 3, json!([]))
         }
+        // [CANTON-NOTE: SEMANTICS] Measured on Canton 3.7.2 (`RejectionGenerators.scala:147`): category 9,
+        // FAILED_PRECONDITION, the second line naming both types as `Module:Entity@<first 8 of the package id>`.
+        ApiError::WronglyTypedContract {
+            contract_id,
+            expected,
+            actual,
+        } => canton_error(
+            Kind::Interpretation { failure: false },
+            400,
+            "WRONGLY_TYPED_CONTRACT",
+            format!(
+                "Interpretation error: Error: Update failed due to wrongly typed contract id {contract_id}\nExpected contract of type {} but got {}",
+                short_type_name(&expected),
+                short_type_name(&actual)
+            ),
+            9,
+            9,
+            json!([]),
+        ),
         ApiError::PreconditionFailed(msg) => canton_error(
             Kind::Interpretation { failure: true },
             400,
@@ -378,6 +397,17 @@ pub(crate) fn map_error(
             ),
         },
         other => canton_error(Kind::Preprocessing, 400, "COMMAND_PREPROCESSING_FAILED", other.to_string(), 8, 3, json!([])),
+    }
+}
+
+/// `<package_id>:<Module>:<Entity>` as the official errors print a type: `Module:Entity@<first 8 of the package id>`.
+fn short_type_name(full: &str) -> String {
+    match full.split_once(':') {
+        Some((package, name)) => {
+            let prefix: String = package.chars().take(8).collect();
+            format!("{name}@{prefix}")
+        }
+        None => full.to_string(),
     }
 }
 

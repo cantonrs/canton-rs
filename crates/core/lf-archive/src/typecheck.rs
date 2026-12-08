@@ -44,6 +44,12 @@ const STABLE_TUPLE2_PKG: &str = "5aee9b21b8e9a4c4975b5f4c4198e6e6e8469df49e20108
 /// Maximum recursion guard for resolving interned tables and expanding type synonyms.
 const MAX_RESOLVE_DEPTH: usize = 256;
 
+/// Maximum expression nesting depth during typechecking.
+///
+/// [CANTON-NOTE: SEMANTICS] Canton 3.7.2 (`StackSafeTyping.scala`) uses stack-safe typing
+/// tested up to depth 10,000; long `daml-script` `do` blocks easily exceed 256 nested binds.
+const MAX_EXPR_TYPECHECK_DEPTH: usize = 4096;
+
 /// A validation error found in a package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeError {
@@ -423,12 +429,12 @@ fn run_check_on_large_stack(
     packages: &BTreeMap<&str, &Package>,
     versions: &BTreeMap<&str, &str>,
 ) -> Result<(), TypeError> {
-    // [CANTON-NOTE: INVARIANT] Run on a 16 MiB stack so unoptimized debug builds or 2 MiB
-    // Tokio / `cargo test` worker threads cannot stack-overflow on deep Splice expressions.
+    // [CANTON-NOTE: INVARIANT] Run on a 32 MiB stack so unoptimized debug builds or 2 MiB
+    // Tokio / `cargo test` worker threads cannot stack-overflow on deep Splice/daml-script ASTs.
     std::thread::scope(|s| {
         match std::thread::Builder::new()
             .name("lf-typecheck".to_string())
-            .stack_size(16 * 1024 * 1024)
+            .stack_size(32 * 1024 * 1024)
             .spawn_scoped(s, || check_package_refs(packages.clone(), versions.clone()))
         {
             Ok(handle) => match handle.join() {
@@ -440,6 +446,28 @@ fn run_check_on_large_stack(
                 )),
             },
             Err(_) => check_package_refs(packages.clone(), versions.clone()),
+        }
+    })
+}
+
+/// Extracts external package IDs referenced by a single Daml-LF v2 package on a 16 MiB stack.
+pub fn external_package_refs(pkg_id: &str, pkg: &Package) -> Result<BTreeSet<String>, TypeError> {
+    std::thread::scope(|s| {
+        match std::thread::Builder::new()
+            .name("lf-deps".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(s, || {
+                dependencies::collect_package_external_refs(pkg_id, pkg)
+            }) {
+            Ok(handle) => match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err(err(
+                    pkg_id,
+                    "EValidationPanic",
+                    "dependency collector worker thread panicked",
+                )),
+            },
+            Err(_) => dependencies::collect_package_external_refs(pkg_id, pkg),
         }
     })
 }

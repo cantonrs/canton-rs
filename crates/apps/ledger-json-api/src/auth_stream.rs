@@ -104,7 +104,7 @@ impl StreamAuthorization {
     /// The check before an element is sent.
     pub fn before_element(&self) -> Result<(), HttpResponse> {
         match self.expires_at {
-            Some(exp) if crate::clock::now_secs() as i64 >= exp => Err(aborted(
+            Some(exp) if crate::clock::wall_secs() as i64 >= exp => Err(aborted(
                 "ACCESS_TOKEN_EXPIRED",
                 "JWT token has expired",
                 "1 second",

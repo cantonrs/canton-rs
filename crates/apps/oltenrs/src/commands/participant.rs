@@ -190,6 +190,7 @@ pub fn execute_participant(args: ParticipantArgs) -> Result<(), String> {
             // answers the Ledger API until the process is stopped. `--dar` is optional (M-001): without it, the participant starts with an empty
             // package store and accepts later DAR uploads via `/v2/packages`.
             ledger_json_api::cli::serve(ledger_json_api::cli::ServeArgs {
+                static_time: false,
                 host: run_args.host.clone(),
                 port: run_args.port,
                 jwt_hmac_secret: run_args.jwt_hmac_secret.clone(),

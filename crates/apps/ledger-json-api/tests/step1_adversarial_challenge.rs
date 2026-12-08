@@ -300,11 +300,11 @@ fn test_challenge_unauthorized_and_unauthenticated_requests() {
         ApiError::Unauthorized(msg) => {
             // Must be from generic Daml-LF Engine, NOT legacy "Transfer choice requires controller Bank, but only ... were given"
             assert!(
-                msg.contains("requires authorization of") || msg.contains("authorized:"),
+                msg.starts_with("node NodeId(") && msg.contains(":AssetHolding:AssetHolding)"),
                 "Error message must originate from lf-eval::Engine, got: {msg}"
             );
             assert!(
-                !msg.contains("were given"),
+                !msg.contains("choice requires controller"),
                 "Error message must NOT originate from legacy string arm"
             );
         }
@@ -328,11 +328,11 @@ fn test_challenge_unauthorized_and_unauthenticated_requests() {
     match &err_bank {
         ApiError::Unauthorized(msg) => {
             assert!(
-                msg.contains("requires authorization of [\"Alice\"]"),
+                msg.contains("requires authorizers Alice, but only Bank were given"),
                 "Generic engine correctly detects Alice is required controller, got: {msg}"
             );
             assert!(
-                !msg.contains("were given"),
+                !msg.contains("choice requires controller"),
                 "Legacy arm string must not be present"
             );
         }

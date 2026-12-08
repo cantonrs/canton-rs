@@ -15,6 +15,17 @@ const COMMAND_TRACKING_TIMEOUT: std::time::Duration = std::time::Duration::from_
 pub const MAX_CA_CERT_BYTES: u64 = 1024 * 1024;
 
 /// The options of the JSON API server (the same for `ledger-json-api` and `oltenrs json-api`).
+#[cfg(feature = "protocol")]
+const STATIC_TIME_CONFLICTS: [&str; 5] = [
+    "store",
+    "pg_url",
+    "official_pg_url",
+    "canton_conf",
+    "sequencer",
+];
+#[cfg(not(feature = "protocol"))]
+const STATIC_TIME_CONFLICTS: [&str; 2] = ["store", "pg_url"];
+
 #[derive(clap::Args, Debug)]
 pub struct ServeArgs {
     /// Bind address
@@ -124,6 +135,12 @@ pub struct ServeArgs {
     /// other users of the machine)
     #[arg(long, env = "OLTENRS_PG_URL", conflicts_with = "store")]
     pub pg_url: Option<String>,
+
+    /// Run the ledger on a static clock that starts at the epoch and moves only through the gRPC `TimeService`
+    /// (`daml sandbox --static-time`). A request log replays at recorded instants, an official database carries its own
+    /// record times and a synchronizer keeps its own time, so none of them goes with it.
+    #[arg(long, conflicts_with_all = STATIC_TIME_CONFLICTS)]
+    pub static_time: bool,
 
     /// The maximum deduplication duration in seconds: an offset younger than this cannot be pruned (Canton's default: 168 hours)
     #[arg(long)]
@@ -383,6 +400,9 @@ impl std::fmt::Debug for GrpcServer {
 
 /// Serves the JSON API (and the Ledger API v2 over HTTP) until the process is stopped.
 pub fn serve(args: ServeArgs) -> Result<(), String> {
+    if args.static_time {
+        crate::clock::use_static_time();
+    }
     #[cfg(feature = "protocol")]
     let conf = match &args.canton_conf {
         Some(path) => Some(crate::canton_conf::read(

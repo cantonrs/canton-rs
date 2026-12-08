@@ -1067,7 +1067,7 @@ fn test_generic_execution_unauthorized_rejection() {
     assert_eq!(err.status_code(), 403);
     match err {
         ApiError::Unauthorized(msg) => {
-            assert!(msg.contains("requires authorization"));
+            assert!(msg.contains("requires authorizers"), "{msg}");
         }
         other => panic!("expected Unauthorized, got {other:?}"),
     }
@@ -1091,7 +1091,7 @@ fn test_generic_execution_unauthorized_rejection() {
     assert_eq!(err_trans.status_code(), 403);
     match err_trans {
         ApiError::Unauthorized(msg) => {
-            assert!(msg.contains("requires authorization"));
+            assert!(msg.contains("requires authorizers"), "{msg}");
         }
         other => panic!("expected Unauthorized, got {other:?}"),
     }
@@ -1110,7 +1110,7 @@ fn test_generic_execution_unauthorized_rejection() {
     assert_eq!(err_settle.status_code(), 403);
     match err_settle {
         ApiError::Unauthorized(msg) => {
-            assert!(msg.contains("requires authorization"));
+            assert!(msg.contains("requires authorizers"), "{msg}");
         }
         other => panic!("expected Unauthorized, got {other:?}"),
     }
@@ -1429,18 +1429,17 @@ fn test_loaded_dar_conclusively_proves_no_legacy_fallback_on_exercise() {
     );
     match bad_auth_res {
         Err(ApiError::Unauthorized(msg)) => {
-            // Must contain generic engine CEK error format:
+            // The engine words it as Canton does, naming the node and the package-qualified template:
             assert!(
-                msg.contains("requires authorization of [\"Bank\"]"),
-                "Must originate from generic Engine: {msg}"
-            );
-            assert!(
-                msg.contains("authorized:"),
+                msg.starts_with("node NodeId(0) (")
+                    && msg.ends_with(
+                        ":AssetHolding:AssetHolding) requires authorizers Bank, but only Auditor were given"
+                    ),
                 "Must originate from generic Engine: {msg}"
             );
             // Must NOT contain legacy arm format:
             assert!(
-                !msg.contains("were given"),
+                !msg.contains("choice requires controller"),
                 "LEAK DETECTED: hit legacy string arm: {msg}"
             );
         }

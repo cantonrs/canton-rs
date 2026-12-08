@@ -864,6 +864,13 @@ fn invoke(
     otel_parent: Option<String>,
 ) -> Result<Vec<DynamicMessage>, Status> {
     authorize_admin(state, method, authorization.as_deref())?;
+    // like Canton, the testing time service exists only on a static clock, and only on the Ledger API port
+    if method.parent_service().full_name() == crate::time_grpc::SERVICE
+        && state.listener == Listener::LedgerApi
+        && ledger_json_api::clock::static_micros().is_some()
+    {
+        return crate::time_grpc::handle(&state.ledger, method, request, authorization.as_deref());
+    }
     // [CANTON-NOTE: SEMANTICS] `com.digitalasset.canton.connection.v30.ApiInfoService/GetApiInfo`
     // returns `CantonGrpcUtil.ApiName` (`"ledger-api"` on Ledger API, `"admin-api"` on Admin API)
     // for official Canton 3.7.2 Console `remote-participants` preflight.
@@ -1165,9 +1172,52 @@ impl UnaryService<DynamicMessage> for Unary {
     }
 }
 
-/// How the answer of a call ends in the request log: Canton's `sending response ` for an answer, the status code of a refusal.
-/// Writes the request log's line for the end of a call and counts the call (`daml_grpc_server_handled_total`, see
-/// `ledger_json_api::metrics_compat`).
+const MAX_GRPC_LOG_MESSAGE_BYTES: usize = 4096;
+
+fn grpc_code_name(code: Code) -> &'static str {
+    match code {
+        Code::Ok => "OK",
+        Code::Cancelled => "CANCELLED",
+        Code::Unknown => "UNKNOWN",
+        Code::InvalidArgument => "INVALID_ARGUMENT",
+        Code::DeadlineExceeded => "DEADLINE_EXCEEDED",
+        Code::NotFound => "NOT_FOUND",
+        Code::AlreadyExists => "ALREADY_EXISTS",
+        Code::PermissionDenied => "PERMISSION_DENIED",
+        Code::ResourceExhausted => "RESOURCE_EXHAUSTED",
+        Code::FailedPrecondition => "FAILED_PRECONDITION",
+        Code::Aborted => "ABORTED",
+        Code::OutOfRange => "OUT_OF_RANGE",
+        Code::Unimplemented => "UNIMPLEMENTED",
+        Code::Internal => "INTERNAL",
+        Code::Unavailable => "UNAVAILABLE",
+        Code::DataLoss => "DATA_LOSS",
+        Code::Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
+fn truncate_log_message(msg: &str, max_bytes: usize) -> std::borrow::Cow<'_, str> {
+    if msg.len() <= max_bytes {
+        return std::borrow::Cow::Borrowed(msg);
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!("{}...", &msg[..end]))
+}
+
+fn is_command_rpc(name: &str) -> bool {
+    name.starts_with("com.daml.ledger.api.v2.CommandService/")
+        || name.starts_with("com.daml.ledger.api.v2.CommandSubmissionService/")
+}
+
+/// How the answer of a call ends in the request log: Canton's `sending response ` for an answer,
+/// or `failed with CODE/message` for a refusal (plus `CommandSubmissionServiceImpl` rejection line
+/// on failed command RPCs).
+///
+/// [CANTON-NOTE: SEMANTICS] Matches Canton 3.7.2 `GrpcRequestLoggingInterceptor.scala:218-234`:
+/// `failed with {CODE}/{description}` when description is non-empty, `failed with {CODE}` otherwise.
 fn finish_call<T>(
     state: &State,
     name: &str,
@@ -1177,6 +1227,12 @@ fn finish_call<T>(
     result: &Result<T, Status>,
     started: std::time::Instant,
 ) {
+    if let Err(status) = result {
+        if is_command_rpc(name) && !status.message().is_empty() {
+            let truncated = truncate_log_message(status.message(), MAX_GRPC_LOG_MESSAGE_BYTES);
+            ledger_json_api::http::log_command_rejection(trace, name, peer, &truncated);
+        }
+    }
     ledger_json_api::http::log_call(name, peer, trace, Some(&call_outcome(result)));
     let code = match result {
         Ok(_) => tonic::Code::Ok,
@@ -1196,7 +1252,18 @@ fn finish_call<T>(
 fn call_outcome<T>(result: &Result<T, Status>) -> String {
     match result {
         Ok(_) => "sending response ".to_string(),
-        Err(status) => format!("failed with {:?}", status.code()),
+        Err(status) => {
+            let code = grpc_code_name(status.code());
+            let msg = status.message();
+            if msg.is_empty() {
+                format!("failed with {code}")
+            } else {
+                format!(
+                    "failed with {code}/{}",
+                    truncate_log_message(msg, MAX_GRPC_LOG_MESSAGE_BYTES)
+                )
+            }
+        }
     }
 }
 
@@ -1717,4 +1784,73 @@ pub async fn serve_listener_tls(
         .tls_config(build_tls_config(tls))?
         .serve_with_incoming(GrpcService::new(ledger), incoming)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grpc_code_name_formats_upper_snake_case() {
+        assert_eq!(grpc_code_name(Code::Ok), "OK");
+        assert_eq!(grpc_code_name(Code::InvalidArgument), "INVALID_ARGUMENT");
+        assert_eq!(grpc_code_name(Code::NotFound), "NOT_FOUND");
+        assert_eq!(
+            grpc_code_name(Code::FailedPrecondition),
+            "FAILED_PRECONDITION"
+        );
+        assert_eq!(grpc_code_name(Code::PermissionDenied), "PERMISSION_DENIED");
+        assert_eq!(grpc_code_name(Code::Unauthenticated), "UNAUTHENTICATED");
+        assert_eq!(grpc_code_name(Code::Internal), "INTERNAL");
+    }
+
+    #[test]
+    fn truncate_log_message_preserves_short_and_truncates_utf8_cleanly() {
+        let short = "DAML_FAILURE(9,abcd): quorum not met";
+        let kept = truncate_log_message(short, 64);
+        assert!(matches!(kept, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(kept, short);
+
+        let multi = format!("prefix-{}-suffix", "€".repeat(10));
+        let cut = truncate_log_message(&multi, 15);
+        assert!(cut.len() <= 15);
+        assert!(cut.ends_with("..."));
+    }
+
+    #[test]
+    fn call_outcome_includes_code_and_message() {
+        let ok: Result<(), Status> = Ok(());
+        assert_eq!(call_outcome(&ok), "sending response ");
+
+        let err: Result<(), Status> = Err(Status::failed_precondition(
+            "DAML_FAILURE(9,f2922d88): quorum not met",
+        ));
+        assert_eq!(
+            call_outcome(&err),
+            "failed with FAILED_PRECONDITION/DAML_FAILURE(9,f2922d88): quorum not met"
+        );
+
+        let empty_msg: Result<(), Status> = Err(Status::not_found(""));
+        assert_eq!(call_outcome(&empty_msg), "failed with NOT_FOUND");
+
+        let huge = "x".repeat(MAX_GRPC_LOG_MESSAGE_BYTES + 200);
+        let huge_err: Result<(), Status> = Err(Status::invalid_argument(huge));
+        let out = call_outcome(&huge_err);
+        assert!(out.starts_with("failed with INVALID_ARGUMENT/"));
+        assert!(out.ends_with("..."));
+        assert!(out.len() <= "failed with INVALID_ARGUMENT/".len() + MAX_GRPC_LOG_MESSAGE_BYTES);
+    }
+
+    #[test]
+    fn is_command_rpc_matches_only_command_services() {
+        assert!(is_command_rpc(
+            "com.daml.ledger.api.v2.CommandService/SubmitAndWaitForTransaction"
+        ));
+        assert!(is_command_rpc(
+            "com.daml.ledger.api.v2.CommandSubmissionService/Submit"
+        ));
+        assert!(!is_command_rpc(
+            "com.daml.ledger.api.v2.StateService/GetActiveContracts"
+        ));
+    }
 }

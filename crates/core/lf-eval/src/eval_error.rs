@@ -47,10 +47,36 @@ impl AuthDetail {
     /// Formats this failure like Canton Speedy `Pretty.prettyFailedAuthorization` (the inner
     /// message carried by Daml Script `AuthorizationError msg`, without `"Authorization failure: "`).
     pub fn format_canton(&self) -> String {
+        self.format_with(self.context_parties.iter().map(String::as_str).collect())
+    }
+
+    /// [`Self::format_canton`] as a participant words a submission's refusal: where the authorizers are exactly the
+    /// submitting parties, they are written in the order the submission named them.
+    ///
+    /// [CANTON-NOTE: SEMANTICS] A Scala set of at most four elements iterates in insertion order (measured on Canton
+    /// 3.7.2: `actAs [cb, custodian, bob]` prints in that order). Larger sets iterate by hash, which is not reproduced:
+    /// they stay sorted.
+    pub fn format_canton_for(&self, act_as: &[String]) -> String {
+        let mut submitted: Vec<&str> = Vec::new();
+        for party in act_as {
+            if !submitted.contains(&party.as_str()) {
+                submitted.push(party);
+            }
+        }
+        let is_submitters = submitted.len() <= 4
+            && submitted.len() == self.context_parties.len()
+            && submitted.iter().all(|p| self.context_parties.contains(*p));
+        if is_submitters {
+            self.format_with(submitted)
+        } else {
+            self.format_canton()
+        }
+    }
+
+    fn format_with(&self, ctx: Vec<&str>) -> String {
         let mut req: Vec<&str> = self.required_parties.iter().map(String::as_str).collect();
         req.sort();
         req.dedup();
-        let ctx: Vec<&str> = self.context_parties.iter().map(String::as_str).collect();
         let id = format!("NodeId({})", self.node_id);
         match self.rule {
             AuthRule::NoControllers => format!("node {id} ({}) has no controllers", self.template_id),
@@ -238,4 +264,43 @@ pub(crate) fn exception_parts(exception: &Value) -> (String, String) {
 fn exception_summary(exception: &Value) -> String {
     let (tycon, message) = exception_parts(exception);
     format!("{tycon}: {message}")
+}
+
+#[cfg(test)]
+mod canton_wording_tests {
+    use super::*;
+
+    fn refusal(authorizers: &[&str]) -> AuthDetail {
+        AuthDetail {
+            node_id: 0,
+            rule: AuthRule::ExerciseMissingAuthorization,
+            template_id: "p:M:T".into(),
+            required_parties: vec!["z".into(), "a".into()],
+            context_parties: authorizers.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn given(detail: &AuthDetail, act_as: &[&str]) -> String {
+        let act_as: Vec<String> = act_as.iter().map(|s| s.to_string()).collect();
+        let text = detail.format_canton_for(&act_as);
+        let from = text.find("but only ").unwrap() + "but only ".len();
+        text[from..].trim_end_matches(" were given").to_string()
+    }
+
+    #[test]
+    fn submitters_keep_the_order_they_were_named_in() {
+        let detail = refusal(&["bank", "custodian", "bob"]);
+        assert_eq!(
+            given(&detail, &["custodian", "bank", "custodian", "bob"]),
+            "custodian,bank,bob"
+        );
+    }
+
+    #[test]
+    fn other_authority_and_large_sets_stay_sorted() {
+        // the authority of a nested node is not the submitting parties
+        assert_eq!(given(&refusal(&["b", "a"]), &["b", "a", "c"]), "a,b");
+        let five = ["e", "d", "c", "b", "a"];
+        assert_eq!(given(&refusal(&five), &five), "a,b,c,d,e");
+    }
 }

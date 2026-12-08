@@ -708,16 +708,21 @@ pub(crate) fn map_exec_error(err: ExecError) -> ApiError {
         // [CANTON-NOTE: SEMANTICS] In Daml authorization semantics, creating contracts requires
         // authorization of all declared signatories (authorizers), while exercising choices requires
         // authorization of the designated controllers.
-        // [CANTON-NOTE: INVARIANT] Map ExecError::Unauthorized to ApiError::Unauthorized (HTTP 403)
-        // preserving exact substrings ("requires authorizers", "requires controller", "requires authorization")
-        // expected by API clients and test verifiers.
+        // [CANTON-NOTE: INVARIANT] ExecError::Unauthorized maps to ApiError::Unauthorized (HTTP 403 on the v1 API).
         ExecError::Unauthorized {
             kind,
             what,
             missing,
             authorized,
+            detail,
             ..
         } => {
+            // [CANTON-NOTE: SEMANTICS] Canton 3.7.2 words every submission's authorization failure as
+            // `node NodeId(n) (<template>) requires authorizers ..., but only ... were given`
+            // (`RejectionGenerators`, measured on the sandbox); `detail` carries exactly those fields.
+            if let Some(detail) = detail {
+                return ApiError::Unauthorized(detail.format_canton());
+            }
             let role_desc = match kind {
                 lf_eval::AuthKind::Signatories => "authorizers",
                 lf_eval::AuthKind::Controllers => "controller",
@@ -752,7 +757,27 @@ pub(crate) fn map_exec_error(err: ExecError) -> ApiError {
                 ApiError::InvalidArgument(format!("{error_id}: {message}"))
             }
         }
+        ExecError::Eval(lf_eval::EvalError::WrongContractTemplate {
+            contract_id,
+            actual,
+            expected,
+        }) => ApiError::WronglyTypedContract {
+            contract_id,
+            expected,
+            actual,
+        },
         ExecError::Eval(e) => ApiError::Ledger(e.to_string()),
+    }
+}
+
+/// [`map_exec_error`] for a command submission, which knows the order its parties were named in.
+pub(crate) fn map_submission_error(err: ExecError, act_as: &[String]) -> ApiError {
+    match err {
+        ExecError::Unauthorized {
+            detail: Some(detail),
+            ..
+        } => ApiError::Unauthorized(detail.format_canton_for(act_as)),
+        other => map_exec_error(other),
     }
 }
 
@@ -798,6 +823,16 @@ pub enum ApiError {
     InvalidArgument(String),
     #[error("Ledger execution error: {0}")]
     Ledger(String),
+    /// A contract id used as one template names a contract of another. `expected` and `actual` are
+    /// `<package_id>:<Module>:<Entity>`.
+    #[error(
+        "Ledger execution error: contract {contract_id} has template {actual}, not {expected}"
+    )]
+    WronglyTypedContract {
+        contract_id: String,
+        expected: String,
+        actual: String,
+    },
     #[error("DAR package error: {0}")]
     Dar(String),
     #[error("Internal error: {0}")]
@@ -827,8 +862,33 @@ impl ApiError {
             Self::PreconditionFailed(_)
             | Self::InvalidArgument(_)
             | Self::Ledger(_)
+            | Self::WronglyTypedContract { .. }
             | Self::Dar(_)
             | Self::BadRequest(_) => 400,
         }
+    }
+}
+
+#[cfg(test)]
+mod canton_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_wrong_contract_type_is_not_a_generic_ledger_error() {
+        let mapped = map_exec_error(ExecError::Eval(lf_eval::EvalError::WrongContractTemplate {
+            contract_id: "00aa".into(),
+            actual: "p2:M:Forged".into(),
+            expected: "p1:M:Holding".into(),
+        }));
+        assert_eq!(
+            mapped,
+            ApiError::WronglyTypedContract {
+                contract_id: "00aa".into(),
+                expected: "p1:M:Holding".into(),
+                actual: "p2:M:Forged".into(),
+            }
+        );
+        let other = map_exec_error(ExecError::Eval(lf_eval::EvalError::NotAnUpdate));
+        assert!(matches!(other, ApiError::Ledger(_)), "{other:?}");
     }
 }

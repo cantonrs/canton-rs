@@ -1,6 +1,6 @@
 [package]
 name = "oltenrs"
-version = "0.9.4"
+version = "0.9.5"
 edition = "2021"
 description = "Unified pure-Rust runtime and CLI for Canton Network, Daml, and Splice"
 license = "Apache-2.0"

@@ -101,7 +101,7 @@ fn test_generic_path_exercise_unauthorized_controller_rejected() {
         },
     );
     assert!(
-        matches!(&res1, Err(ApiError::Unauthorized(msg)) if msg.contains("requires controller")),
+        matches!(&res1, Err(ApiError::Unauthorized(msg)) if msg.contains("requires authorizers")),
         "Bank exercising Transfer must fail with Unauthorized 403, got: {res1:?}"
     );
 
@@ -117,7 +117,7 @@ fn test_generic_path_exercise_unauthorized_controller_rejected() {
         },
     );
     assert!(
-        matches!(&res2, Err(ApiError::Unauthorized(msg)) if msg.contains("requires controller")),
+        matches!(&res2, Err(ApiError::Unauthorized(msg)) if msg.contains("requires authorizers")),
         "Alice exercising Settle must fail with Unauthorized 403, got: {res2:?}"
     );
 

@@ -746,7 +746,7 @@ fn random_hex(len: usize) -> String {
     let mut out = String::new();
     while out.len() < len {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u128(crate::clock::now_micros() as u128);
+        h.write_u128(crate::clock::real_micros() as u128);
         out.push_str(&format!("{:016x}", h.finish()));
     }
     out.truncate(len);
@@ -771,11 +771,14 @@ pub fn call_traceparent(given: Option<&str>) -> Option<String> {
     }
 }
 
-/// Logs a call and its answer in the form of a Canton node's request log (`ApiRequestLogger`): `span_name` is the call (`POST /v2/updates`,
-/// `com.daml.ledger.api.v2.UpdateService/GetUpdates`), `peer` who made it (`http:/127.0.0.1:5000`, `grpc:/172.24.0.4:59484`), the trace comes from the
-/// call's `traceparent` (`00-<trace-id>-<parent span id>-<flags>`), or is new, and `outcome` is `None` for the line that says the call was received and
-/// the end of the answer for the other.
-pub fn log_call(span_name: &str, peer: &str, traceparent: Option<&str>, outcome: Option<&str>) {
+fn emit_request_log_line(
+    level: &str,
+    logger: &str,
+    span_name: &str,
+    peer: &str,
+    traceparent: Option<&str>,
+    message: &str,
+) {
     let Some((encoder, context)) = REQUEST_LOG.get() else {
         return;
     };
@@ -798,17 +801,13 @@ pub fn log_call(span_name: &str, peer: &str, traceparent: Option<&str>, outcome:
         peer.hash(&mut h);
         format!("{:016x}", h.finish())
     };
-    let message = match outcome {
-        None => format!("Request {span_name} by {peer}: received"),
-        Some(end) => format!("Request {span_name} by {peer}: {end}"),
-    };
     crate::diag::diag_println!(
         "{}",
         crate::canton_log::Line {
-            micros: crate::clock::now_micros(),
+            micros: crate::clock::real_micros(),
             thread: "canton-env-ec",
-            level: "DEBUG",
-            logger: "c.d.c.l.a.ApiRequestLogger",
+            level,
+            logger,
             context,
             trace: Some(crate::canton_log::Trace {
                 trace_id: &trace_id,
@@ -816,9 +815,49 @@ pub fn log_call(span_name: &str, peer: &str, traceparent: Option<&str>, outcome:
                 parent_span_id: &parent_id,
                 span_name,
             }),
-            message: &message,
+            message,
         }
         .render(*encoder)
+    );
+}
+
+/// Logs a call and its answer in the form of a Canton node's request log (`ApiRequestLogger`): `span_name` is the call (`POST /v2/updates`,
+/// `com.daml.ledger.api.v2.UpdateService/GetUpdates`), `peer` who made it (`http:/127.0.0.1:5000`, `grpc:/172.24.0.4:59484`), the trace comes from the
+/// call's `traceparent` (`00-<trace-id>-<parent span id>-<flags>`), or is new, and `outcome` is `None` for the line that says the call was received and
+/// the end of the answer for the other.
+pub fn log_call(span_name: &str, peer: &str, traceparent: Option<&str>, outcome: Option<&str>) {
+    let message = match outcome {
+        None => format!("Request {span_name} by {peer}: received"),
+        Some(end) => format!("Request {span_name} by {peer}: {end}"),
+    };
+    emit_request_log_line(
+        "DEBUG",
+        "c.d.c.l.a.ApiRequestLogger",
+        span_name,
+        peer,
+        traceparent,
+        &message,
+    );
+}
+
+/// Logs a command-submission rejection in the form of Canton 3.7.2's
+/// `CommandSubmissionServiceImpl` `INFO` line right before `ApiRequestLogger` finishes the call.
+///
+/// [CANTON-NOTE: SEMANTICS] Canton 3.7.2 logs `CODE(category,corr): cause` on
+/// `c.d.c.p.a.s.c.CommandSubmissionServiceImpl` before `ApiRequestLogger` logs `failed with CODE/...`.
+pub fn log_command_rejection(
+    traceparent: Option<&str>,
+    span_name: &str,
+    peer: &str,
+    message: &str,
+) {
+    emit_request_log_line(
+        "INFO",
+        "c.d.c.p.a.s.c.CommandSubmissionServiceImpl",
+        span_name,
+        peer,
+        traceparent,
+        message,
     );
 }
 

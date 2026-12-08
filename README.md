@@ -6,7 +6,7 @@
 Participant · Sequencer · Mediator · LocalNet · Olten Studio UI · MCP · Tx Simulator · PQS
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE-APACHE)
-[![Release](https://img.shields.io/badge/release-v0.9.4-D95A2B.svg)](https://github.com/cantonrs/canton-rs/releases)
+[![Release](https://img.shields.io/badge/release-v0.9.5-D95A2B.svg)](https://github.com/cantonrs/canton-rs/releases)
 [![Docs](https://img.shields.io/badge/docs-doc.oltenrs.dev-2B6CB0.svg)](https://doc.oltenrs.dev)
 [![Book](https://img.shields.io/badge/book-Learn%20You%20Some%20Canton-2F855A.svg)](https://learnyousomecanton.com)
 
@@ -33,12 +33,12 @@ brew install cantonrs/tap/oltenrs
 ### Verify
 ```sh
 oltenrs --version
-# oltenrs 0.9.4
+# oltenrs 0.9.5
 
 oltenrs daemon audit
 ```
 
-> Pin a specific release with `OLTENRS_VERSION=v0.9.4 curl -fsSL https://oltenrs.dev/install.sh | sh`. Prebuilt binaries and `SHA256SUMS` are published on [GitHub Releases](https://github.com/cantonrs/canton-rs/releases).
+> Pin a specific release with `OLTENRS_VERSION=v0.9.5 curl -fsSL https://oltenrs.dev/install.sh | sh`. Prebuilt binaries and `SHA256SUMS` are published on [GitHub Releases](https://github.com/cantonrs/canton-rs/releases).
 > `oltenrs` is an independent Rust implementation compatible with Canton `3.7.x` (PV `36`–`37`) & Splice `0.10.x` (oracle-verified against Canton `3.7.2` & Splice `0.10.1`).
 
 ---
@@ -128,7 +128,7 @@ Correctness is verified against official Canton `3.7.2`, Daml `3.7`, Splice `0.1
 | Mixed BFT Consensus | Interoperability verified with official Scala BFT cluster |
 | Rust Safety Discipline | `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), zero production `.unwrap()` |
 
-> **Current Scope (`v0.9.4` Pre-1.0)**: `oltenrs v0.9.4` is intended for local development, CI testing, transaction simulation, and compatible runtime evaluation. It does not replace public Canton Network Global Synchronizer SV operations.
+> **Current Scope (`v0.9.5` Pre-1.0)**: `oltenrs v0.9.5` is intended for local development, CI testing, transaction simulation, and compatible runtime evaluation. It does not replace public Canton Network Global Synchronizer SV operations.
 
 ---
 

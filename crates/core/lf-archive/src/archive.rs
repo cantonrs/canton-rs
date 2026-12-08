@@ -1,6 +1,6 @@
 //! ZIP archive extraction, security limit enforcement, and DAR package resolution.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
@@ -318,31 +318,14 @@ pub fn check_dar_for_upload(dar: &LoadedDar, known: &HashSet<String>) -> Result<
     Ok(())
 }
 
-/// Package ids a decoded package refers to, other than itself, read from its interned string table.
+/// Package ids a decoded package refers to, other than itself, derived from its AST package
+/// references and explicit LF 2.2+ `PackageImports`.
 ///
-/// [CANTON-NOTE: LIMITATION] Daml-LF 2.1 stores every imported package id as an interned string (a
-/// `SelfOrImportedPackageId.imported_package_id_interned_str`). This scans the string table for 64-character
-/// lowercase hex strings instead of walking every type and expression. A text literal of exactly that shape would
-/// count as a dependency, which makes the check stricter, never more lenient. Walking the AST removes the false
-/// positive; it is not done because no corpus package has such a literal.
-pub fn referenced_package_ids(package_id: &str, package: &Package) -> HashSet<String> {
-    // [CANTON-NOTE: ORACLE] The package this one UPGRADES (`metadata.upgraded_package_id`) is a string of the table but not a
-    // dependency: the node accepted `tests/oracle/upgrade/upg-2.0.0.dar` without `upg-1.0.0` inside it (S-LF-014). Counting it
-    // made the server refuse a valid upgrade DAR.
-    let upgraded = package
-        .metadata
-        .as_ref()
-        .and_then(|m| m.upgraded_package_id.as_ref())
-        .and_then(|u| usize::try_from(u.upgraded_package_id_interned_str).ok())
-        .and_then(|i| package.interned_strings.get(i));
-    package
-        .interned_strings
-        .iter()
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-        .filter(|s| s.as_str() != package_id)
-        .filter(|s| Some(*s) != upgraded)
-        .cloned()
-        .collect()
+/// [CANTON-NOTE: SEMANTICS] Mirrors Canton 3.7.2 `DecodeV2.scala:81-91,887` (`directDeps`
+/// collected from `SelfOrImportedPackageId`, never `interned_strings` text literals and never
+/// `metadata.upgraded_package_id`) and `Engine.scala:1095-1096` (`DeclaredImports` when present).
+pub fn referenced_package_ids(package_id: &str, package: &Package) -> BTreeSet<String> {
+    crate::typecheck::external_package_refs(package_id, package).unwrap_or_default()
 }
 
 /// Package ids that the DAR's packages refer to but neither the DAR itself nor `known` provides (AT-A07).
@@ -955,6 +938,423 @@ mod rt003_tests {
                 DarError::EntryTooLarge { limit, .. } if limit == UPLOAD_MAX_ENTRY_BYTES
             ),
             "expected EntryTooLarge at UPLOAD_MAX_ENTRY_BYTES, got {err:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dependency_tests {
+    use super::*;
+    use crate::proto::daml_lf_2::{
+        builtin_lit, def_data_type, def_value, expr, package, r#type, self_or_imported_package_id,
+        Binding, Block, BuiltinLit, BuiltinType, DefDataType, DefValue, Expr, FieldWithType,
+        InternedDottedName, Module, ModuleId, PackageImports, SelfOrImportedPackageId, Type,
+        TypeConId, ValueId, VarWithType,
+    };
+
+    fn make_pkg(strings: Vec<&str>, dnames: Vec<Vec<i32>>) -> Package {
+        Package {
+            interned_strings: strings.into_iter().map(String::from).collect(),
+            interned_dotted_names: dnames
+                .into_iter()
+                .map(|segments_interned_str| InternedDottedName {
+                    segments_interned_str,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn loaded_dar_for(main_id: &str, pkg: Package, lf_version: &str) -> LoadedDar {
+        let mut packages = HashMap::new();
+        packages.insert(main_id.to_string(), pkg);
+        let mut package_versions = HashMap::new();
+        package_versions.insert(main_id.to_string(), lf_version.to_string());
+        LoadedDar {
+            archive: DarArchive {
+                main_dalf_name: "main.dalf".to_string(),
+                main_package_id: main_id.to_string(),
+                lf_version: lf_version.to_string(),
+                package_name: Some("min-test".to_string()),
+                package_version: Some("1.0.0".to_string()),
+                manifest_name: None,
+                manifest_version: None,
+                dalfs: vec![],
+                modules: vec![],
+                module_surfaces: vec![],
+            },
+            packages,
+            package_versions,
+            manifest_dalfs: vec!["main.dalf".to_string()],
+        }
+    }
+
+    #[test]
+    fn hex_literal_in_interned_strings_is_not_treated_as_dependency() {
+        let main_id = "1".repeat(64);
+        let hex_const = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut pkg = make_pkg(vec!["Min", "hash", hex_const], vec![vec![0], vec![1]]);
+        pkg.interned_types = vec![Type {
+            sum: Some(r#type::Sum::Builtin(r#type::Builtin {
+                builtin: BuiltinType::Text as i32,
+                args: vec![],
+            })),
+        }];
+        pkg.modules = vec![Module {
+            name_interned_dname: 0,
+            values: vec![DefValue {
+                name_with_type: Some(def_value::NameWithType {
+                    name_interned_dname: 1,
+                    r#type: Some(Type {
+                        sum: Some(r#type::Sum::InternedType(0)),
+                    }),
+                }),
+                expr: Some(Expr {
+                    location: None,
+                    sum: Some(expr::Sum::BuiltinLit(BuiltinLit {
+                        sum: Some(builtin_lit::Sum::TextInternedStr(2)),
+                    })),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+
+        assert!(referenced_package_ids(&main_id, &pkg).is_empty());
+        let dar = loaded_dar_for(&main_id, pkg, "2.1");
+        assert!(missing_dependencies(&dar, &HashSet::new()).is_empty());
+        assert!(check_dar_for_upload(&dar, &HashSet::new()).is_ok());
+    }
+
+    #[test]
+    fn hex_literal_alongside_real_missing_dep_reports_only_real_dep() {
+        let main_id = "1".repeat(64);
+        let missing_id = "a".repeat(64);
+        let hex_const = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut pkg = make_pkg(
+            vec![
+                "Min",
+                "Box",
+                "f",
+                "DepMod",
+                "DepType",
+                &missing_id,
+                hex_const,
+            ],
+            vec![vec![0], vec![1], vec![3], vec![4]],
+        );
+        pkg.interned_types = vec![Type {
+            sum: Some(r#type::Sum::Con(r#type::Con {
+                tycon: Some(TypeConId {
+                    module: Some(ModuleId {
+                        package_id: Some(SelfOrImportedPackageId {
+                            sum: Some(
+                                self_or_imported_package_id::Sum::ImportedPackageIdInternedStr(5),
+                            ),
+                        }),
+                        module_name_interned_dname: 2,
+                    }),
+                    name_interned_dname: 3,
+                }),
+                args: vec![],
+            })),
+        }];
+        pkg.modules = vec![Module {
+            name_interned_dname: 0,
+            data_types: vec![DefDataType {
+                name_interned_dname: 1,
+                serializable: true,
+                data_cons: Some(def_data_type::DataCons::Record(def_data_type::Fields {
+                    fields: vec![FieldWithType {
+                        field_interned_str: 2,
+                        r#type: Some(Type {
+                            sum: Some(r#type::Sum::InternedType(0)),
+                        }),
+                    }],
+                })),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+
+        let refs = referenced_package_ids(&main_id, &pkg);
+        assert_eq!(refs.len(), 1);
+        assert!(refs.contains(&missing_id));
+        assert!(!refs.contains(hex_const));
+
+        let dar = loaded_dar_for(&main_id, pkg, "2.1");
+        assert_eq!(
+            missing_dependencies(&dar, &HashSet::new()),
+            vec![missing_id.clone()]
+        );
+        assert!(matches!(
+            check_dar_for_upload(&dar, &HashSet::new()),
+            Err(DarError::MissingDependency(dep)) if dep == missing_id
+        ));
+    }
+
+    #[test]
+    fn lf22_package_imports_are_counted_as_dependencies() {
+        let main_id = "2".repeat(64);
+        let missing_id = "b".repeat(64);
+        let mut pkg = make_pkg(vec!["Min"], vec![vec![0]]);
+        pkg.imports_sum = Some(package::ImportsSum::PackageImports(PackageImports {
+            imported_packages: vec![missing_id.clone()],
+        }));
+
+        let refs = referenced_package_ids(&main_id, &pkg);
+        assert_eq!(refs.len(), 1);
+        assert!(refs.contains(&missing_id));
+
+        let dar = loaded_dar_for(&main_id, pkg, "2.2");
+        assert!(matches!(
+            check_dar_for_upload(&dar, &HashSet::new()),
+            Err(DarError::MissingDependency(dep)) if dep == missing_id
+        ));
+    }
+
+    #[test]
+    fn deep_nested_expression_exceeding_resolve_depth_is_collected_and_typechecked() {
+        let dep_id = "d".repeat(64);
+        let main_id = "e".repeat(64);
+        let t_text = Type {
+            sum: Some(r#type::Sum::Builtin(r#type::Builtin {
+                builtin: BuiltinType::Text as i32,
+                args: vec![],
+            })),
+        };
+
+        // Dependency package exporting `DepMod:v : Text`
+        let dep_pkg = Package {
+            modules: vec![Module {
+                name_interned_dname: 0,
+                values: vec![DefValue {
+                    name_with_type: Some(def_value::NameWithType {
+                        name_interned_dname: 1,
+                        r#type: Some(t_text.clone()),
+                    }),
+                    expr: Some(Expr {
+                        location: None,
+                        sum: Some(expr::Sum::BuiltinLit(BuiltinLit {
+                            sum: Some(builtin_lit::Sum::TextInternedStr(2)),
+                        })),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..make_pkg(vec!["DepMod", "v", "ok"], vec![vec![0], vec![1]])
+        };
+
+        // Main package with 400-level nested `Let` referencing `dep_id:DepMod:v` at the leaf
+        let mut main_pkg = make_pkg(
+            vec!["Min", "deep", "x", "DepMod", "v", &dep_id, "step"],
+            vec![vec![0], vec![1], vec![3], vec![4]],
+        );
+        let mut body = Expr {
+            location: None,
+            sum: Some(expr::Sum::Val(ValueId {
+                module: Some(ModuleId {
+                    package_id: Some(SelfOrImportedPackageId {
+                        sum: Some(
+                            self_or_imported_package_id::Sum::ImportedPackageIdInternedStr(5),
+                        ),
+                    }),
+                    module_name_interned_dname: 2,
+                }),
+                name_interned_dname: 3,
+            })),
+        };
+        let step_lit = Expr {
+            location: None,
+            sum: Some(expr::Sum::BuiltinLit(BuiltinLit {
+                sum: Some(builtin_lit::Sum::TextInternedStr(6)),
+            })),
+        };
+        for _ in 0..400 {
+            body = Expr {
+                location: None,
+                sum: Some(expr::Sum::Let(Box::new(Block {
+                    bindings: vec![Binding {
+                        binder: Some(VarWithType {
+                            var_interned_str: 2,
+                            r#type: Some(t_text.clone()),
+                        }),
+                        bound: Some(step_lit.clone()),
+                    }],
+                    body: Some(Box::new(body)),
+                }))),
+            };
+        }
+        main_pkg.modules = vec![Module {
+            name_interned_dname: 0,
+            values: vec![DefValue {
+                name_with_type: Some(def_value::NameWithType {
+                    name_interned_dname: 1,
+                    r#type: Some(t_text),
+                }),
+                expr: Some(body),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+
+        let refs = referenced_package_ids(&main_id, &main_pkg);
+        assert_eq!(refs.len(), 1);
+        assert!(refs.contains(&dep_id));
+
+        let mut packages = HashMap::new();
+        packages.insert(dep_id, dep_pkg);
+        packages.insert(main_id, main_pkg);
+        let check_res = crate::typecheck::check_packages(&packages);
+        assert!(
+            check_res.is_ok(),
+            "deep expression exceeding MAX_RESOLVE_DEPTH must typecheck: {check_res:?}"
+        );
+    }
+
+    #[test]
+    fn deep_app_abs_chain_exceeding_resolve_depth_is_typechecked() {
+        let dep_id = "c".repeat(64);
+        let main_id = "e".repeat(64);
+        let t_text = Type {
+            sum: Some(r#type::Sum::Builtin(r#type::Builtin {
+                builtin: BuiltinType::Text as i32,
+                args: vec![],
+            })),
+        };
+
+        let dep_pkg = Package {
+            modules: vec![Module {
+                name_interned_dname: 0,
+                values: vec![DefValue {
+                    name_with_type: Some(def_value::NameWithType {
+                        name_interned_dname: 1,
+                        r#type: Some(t_text.clone()),
+                    }),
+                    expr: Some(Expr {
+                        location: None,
+                        sum: Some(expr::Sum::BuiltinLit(BuiltinLit {
+                            sum: Some(builtin_lit::Sum::TextInternedStr(2)),
+                        })),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..make_pkg(vec!["DepMod", "v", "ok"], vec![vec![0], vec![1]])
+        };
+
+        let mut main_pkg = make_pkg(
+            vec!["Min", "deepAppAbs", "x", "DepMod", "v", &dep_id, "step"],
+            vec![vec![0], vec![1], vec![3], vec![4]],
+        );
+        let mut body = Expr {
+            location: None,
+            sum: Some(expr::Sum::Val(ValueId {
+                module: Some(ModuleId {
+                    package_id: Some(SelfOrImportedPackageId {
+                        sum: Some(
+                            self_or_imported_package_id::Sum::ImportedPackageIdInternedStr(5),
+                        ),
+                    }),
+                    module_name_interned_dname: 2,
+                }),
+                name_interned_dname: 3,
+            })),
+        };
+        let step_lit = Expr {
+            location: None,
+            sum: Some(expr::Sum::BuiltinLit(BuiltinLit {
+                sum: Some(builtin_lit::Sum::TextInternedStr(6)),
+            })),
+        };
+        for _ in 0..400 {
+            let abs = Expr {
+                location: None,
+                sum: Some(expr::Sum::Abs(Box::new(expr::Abs {
+                    param: vec![VarWithType {
+                        var_interned_str: 2,
+                        r#type: Some(t_text.clone()),
+                    }],
+                    body: Some(Box::new(body)),
+                }))),
+            };
+            body = Expr {
+                location: None,
+                sum: Some(expr::Sum::App(Box::new(expr::App {
+                    fun: Some(Box::new(abs)),
+                    args: vec![step_lit.clone()],
+                }))),
+            };
+        }
+        main_pkg.modules = vec![Module {
+            name_interned_dname: 0,
+            values: vec![DefValue {
+                name_with_type: Some(def_value::NameWithType {
+                    name_interned_dname: 1,
+                    r#type: Some(t_text),
+                }),
+                expr: Some(body),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+
+        let refs = referenced_package_ids(&main_id, &main_pkg);
+        assert_eq!(refs.len(), 1);
+        assert!(refs.contains(&dep_id));
+
+        let mut packages = HashMap::new();
+        packages.insert(dep_id, dep_pkg);
+        packages.insert(main_id, main_pkg);
+        let check_res = crate::typecheck::check_packages(&packages);
+        assert!(
+            check_res.is_ok(),
+            "deep App(Abs) chain must typecheck without stack overflow: {check_res:?}"
+        );
+    }
+
+    #[test]
+    fn cyclic_interned_expr_is_bounded_without_hang_or_stack_overflow() {
+        let main_id = "f".repeat(64);
+        let t_text = Type {
+            sum: Some(r#type::Sum::Builtin(r#type::Builtin {
+                builtin: BuiltinType::Text as i32,
+                args: vec![],
+            })),
+        };
+        let mut pkg = make_pkg(vec!["Min", "cycle"], vec![vec![0], vec![1]]);
+        pkg.interned_exprs = vec![Expr {
+            location: None,
+            sum: Some(expr::Sum::InternedExpr(0)),
+        }];
+        pkg.modules = vec![Module {
+            name_interned_dname: 0,
+            values: vec![DefValue {
+                name_with_type: Some(def_value::NameWithType {
+                    name_interned_dname: 1,
+                    r#type: Some(t_text),
+                }),
+                expr: Some(Expr {
+                    location: None,
+                    sum: Some(expr::Sum::InternedExpr(0)),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+
+        assert!(referenced_package_ids(&main_id, &pkg).is_empty());
+
+        let mut packages = HashMap::new();
+        packages.insert(main_id, pkg);
+        let err = crate::typecheck::check_packages(&packages)
+            .expect_err("cyclic interned_expr must fail validation cleanly");
+        assert_eq!(err.kind, "ETypeMismatch");
+        assert!(
+            err.detail.contains("interned expression cycle"),
+            "unexpected cyclic interned_expr detail: {err}"
         );
     }
 }

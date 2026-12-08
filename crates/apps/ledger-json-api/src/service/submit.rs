@@ -2,10 +2,11 @@
 
 use super::context::{compute_key_hash_b64, decoded_disclosed_blobs};
 use super::{
-    map_codec_error, map_exec_error, root_exercise_actors, ApiError, Arc, Command, ContractId,
-    CreatedEvent, Engine, EngineContract, ExecutionService, ExercisedEvent, GenericContract,
-    HashMap, HashSet, LfTransactionTree, Node, Ordering, PayloadSchema, SubmitAndWaitRequest,
-    TemplateId, TemplateResolution, TransactionCommit, TransactionTree, TreeEvent,
+    map_codec_error, map_submission_error, root_exercise_actors, ApiError, Arc, Command,
+    ContractId, CreatedEvent, Engine, EngineContract, ExecutionService, ExercisedEvent,
+    GenericContract, HashMap, HashSet, LfTransactionTree, Node, Ordering, PayloadSchema,
+    SubmitAndWaitRequest, TemplateId, TemplateResolution, TransactionCommit, TransactionTree,
+    TreeEvent,
 };
 
 impl ExecutionService {
@@ -164,8 +165,13 @@ impl ExecutionService {
                             engine.set_contract_id_allocator(self.contract_id_allocator());
 
                             let created = engine
-                                .execute_create(&req.commands.act_as, &local_id, &val)
-                                .map_err(map_exec_error)?;
+                                .execute_create_in(
+                                    &req.commands.act_as,
+                                    &package_id,
+                                    &local_id,
+                                    &val,
+                                )
+                                .map_err(|e| map_submission_error(e, &req.commands.act_as))?;
                             self.pad_ledger_slots();
                             {
                                 let events = [lf_eval::EngineEvent::Create {
@@ -264,10 +270,13 @@ impl ExecutionService {
                         }
                         TemplateResolution::Generic { .. }
                         | TemplateResolution::Interface { .. } => {
-                            let (package, local_id, iface_exec) = match resolution {
+                            let (package, local_id, resolved_pkg_id, iface_exec) = match resolution
+                            {
                                 TemplateResolution::Generic {
-                                    package, local_id, ..
-                                } => (package, local_id, None),
+                                    package,
+                                    local_id,
+                                    package_id,
+                                } => (package, local_id, Some(package_id), None),
                                 TemplateResolution::Interface {
                                     package,
                                     interface_id,
@@ -275,6 +284,7 @@ impl ExecutionService {
                                 } => (
                                     package,
                                     interface_id.clone(),
+                                    None,
                                     Some((interface_package_id, interface_id)),
                                 ),
                                 _ => unreachable!(),
@@ -313,9 +323,16 @@ impl ExecutionService {
                                 &existing.package_id,
                                 iface_exec.as_ref().map(|(pid, _)| pid.as_str()),
                             );
+                            let arg_pkg_id = if iface_exec.is_some() {
+                                existing.package_id.as_str()
+                            } else {
+                                resolved_pkg_id
+                                    .as_deref()
+                                    .unwrap_or(existing.package_id.as_str())
+                            };
                             let arg_val = self.decode_choice_arg(
                                 &package,
-                                &existing.package_id,
+                                arg_pkg_id,
                                 &local_id,
                                 iface_exec
                                     .as_ref()
@@ -329,7 +346,10 @@ impl ExecutionService {
 
                             staged_root_argument = Some(arg_val.clone());
                             if iface_exec.is_none() && staged_root_package_id.is_none() {
-                                staged_root_package_id = Some(package.main_package_id.clone());
+                                staged_root_package_id = Some(
+                                    resolved_pkg_id
+                                        .unwrap_or_else(|| package.main_package_id.clone()),
+                                );
                             }
                             let (ledger_time, _lt_guard) = self.enter_command_ledger_time();
                             let exec_world = self.exec_world(&package);
@@ -395,7 +415,7 @@ impl ExecutionService {
                                         &exec_cmd.choice,
                                         &arg_val,
                                     )
-                                    .map_err(map_exec_error)?,
+                                    .map_err(|e| map_submission_error(e, &req.commands.act_as))?,
                                 None => engine
                                     .execute_exercise(
                                         &req.commands.act_as,
@@ -403,7 +423,7 @@ impl ExecutionService {
                                         &exec_cmd.choice,
                                         &arg_val,
                                     )
-                                    .map_err(map_exec_error)?,
+                                    .map_err(|e| map_submission_error(e, &req.commands.act_as))?,
                             };
                             self.pad_ledger_slots();
                             let offset = staged_engine_events.len();

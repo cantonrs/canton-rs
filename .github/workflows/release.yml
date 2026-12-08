@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to package (e.g. v0.9.4); creates a Draft Release only"
+        description: "Release tag to package (e.g. v0.9.5); creates a Draft Release only"
         required: true
         type: string
 

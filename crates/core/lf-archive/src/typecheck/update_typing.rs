@@ -12,6 +12,7 @@ use super::typing_env::TypingEnv;
 use super::TypeError;
 
 impl<'a, 'b> TypingEnv<'a, 'b> {
+    #[inline(never)]
     pub(super) fn type_of_case(&self, case: &daml_lf_2::Case) -> Result<LType, TypeError> {
         use daml_lf_2::case_alt::Sum as PatSum;
         if case.alts.is_empty() {
@@ -283,6 +284,7 @@ impl<'a, 'b> TypingEnv<'a, 'b> {
         })
     }
 
+    #[inline(never)]
     pub(super) fn type_of_update(&self, upd: &daml_lf_2::Update) -> Result<LType, TypeError> {
         match &upd.sum {
             None => Err(self.err("ETypeMismatch", "empty Update sum")),
@@ -294,31 +296,7 @@ impl<'a, 'b> TypingEnv<'a, 'b> {
                 }
                 Ok(LType::t_update(ty))
             }
-            Some(UpdateSum::Block(blk)) => {
-                let mut env = self.clone();
-                for b in &blk.bindings {
-                    let binder = b.binder.as_ref().ok_or_else(|| {
-                        self.err("ETypeMismatch", "UpdateBlock binding missing binder")
-                    })?;
-                    let vname = interned_str(
-                        self.pkg_id,
-                        self.pkg,
-                        binder.var_interned_str,
-                        "UpdateBlock.var",
-                    )?;
-                    let ty = decode_type(self.pkg_id, self.pkg, binder.r#type.as_ref(), 0)?;
-                    env.check_type(&ty, &LKind::Star)?;
-                    if let Some(bound) = &b.bound {
-                        env.check_expr(bound, &LType::t_update(ty.clone()))?;
-                    }
-                    env.e_vars.insert(vname.to_string(), ty);
-                }
-                let body_ty = match &blk.body {
-                    Some(body) => env.type_of_expr(body)?,
-                    None => return Err(self.err("ETypeMismatch", "UpdateBlock missing body")),
-                };
-                self.to_update(&body_ty)
-            }
+            Some(UpdateSum::Block(blk)) => self.type_of_update_block(blk),
             Some(UpdateSum::Create(c)) => {
                 let tpl = resolve_type_con_id(self.pkg_id, self.pkg, c.template.as_ref())?;
                 let _ = self.v.lookup_template(self.pkg_id, &tpl)?;
@@ -582,6 +560,44 @@ impl<'a, 'b> TypingEnv<'a, 'b> {
                 }
                 Ok(upd_ret)
             }
+        }
+    }
+
+    #[inline(never)]
+    fn type_of_update_block(&self, blk: &daml_lf_2::Block) -> Result<LType, TypeError> {
+        let mut env = self.clone();
+        let mut cur_blk = blk;
+        loop {
+            for b in &cur_blk.bindings {
+                let binder = b.binder.as_ref().ok_or_else(|| {
+                    env.err("ETypeMismatch", "UpdateBlock binding missing binder")
+                })?;
+                let vname = interned_str(
+                    env.pkg_id,
+                    env.pkg,
+                    binder.var_interned_str,
+                    "UpdateBlock.var",
+                )?;
+                let ty = decode_type(env.pkg_id, env.pkg, binder.r#type.as_ref(), 0)?;
+                env.check_type(&ty, &LKind::Star)?;
+                if let Some(bound) = &b.bound {
+                    env.check_expr(bound, &LType::t_update(ty.clone()))?;
+                }
+                env.e_vars.insert(vname.to_string(), ty);
+            }
+            let body = cur_blk
+                .body
+                .as_deref()
+                .ok_or_else(|| env.err("ETypeMismatch", "UpdateBlock missing body"))?;
+            let next = env.resolve_interned_expr(body)?;
+            if let Some(daml_lf_2::expr::Sum::Update(u)) = &next.sum {
+                if let Some(UpdateSum::Block(next_blk)) = &u.sum {
+                    cur_blk = next_blk;
+                    continue;
+                }
+            }
+            let body_ty = env.type_of_expr(next)?;
+            return env.to_update(&body_ty);
         }
     }
 }

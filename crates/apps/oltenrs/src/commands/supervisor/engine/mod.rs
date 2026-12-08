@@ -9,6 +9,7 @@ mod ops;
 mod tests;
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -525,6 +526,7 @@ pub fn run_supervisor(mut spec: DaemonSpec, ready_ack_mode: bool) -> Result<(), 
             .map_err(|e| e.to_string())?;
 
         if !ready_ack_mode {
+            eprintln!("{}", format_supervisor_startup_banner(&spec));
             eprintln!(
                 "oltenrs v{} supervisor starting (instance={}, synchronizer={}, {} process(es))",
                 env!("CARGO_PKG_VERSION"),
@@ -664,6 +666,10 @@ pub fn run_supervisor(mut spec: DaemonSpec, ready_ack_mode: bool) -> Result<(), 
                 },
             );
         } else {
+            let ready_summary = format_supervisor_ready_summary(&ready_nodes);
+            if !ready_summary.is_empty() {
+                eprintln!("{ready_summary}");
+            }
             let count = spec.services.len();
             eprintln!(
                 "oltenrs v{} supervisor ready (instance={}, synchronizer={}, {} process(es))",
@@ -783,6 +789,110 @@ fn classify_storage_mode(services: &[DaemonServiceSpec]) -> String {
         (true, false) => "postgres".to_string(),
         (false, _) => "files".to_string(),
     }
+}
+
+/// Formats the foreground supervisor startup ASCII banner, version info, and node inventory.
+pub(super) fn format_supervisor_startup_banner(spec: &DaemonSpec) -> String {
+    const DIVIDER: &str = "  ──────────────────────────────────────────────────────────────────";
+
+    let mut role_counts: BTreeMap<NodeRole, (usize, bool)> = BTreeMap::new();
+    for svc in &spec.services {
+        let entry = role_counts.entry(svc.role).or_insert((0, false));
+        entry.0 += 1;
+        if svc.role == NodeRole::Sequencer && svc.bft_peer_count.is_some() {
+            entry.1 = true;
+        }
+    }
+    let role_summary: Vec<String> = role_counts
+        .into_iter()
+        .map(|(role, (count, bft))| {
+            let bft_tag = if bft { " (BFT)" } else { "" };
+            format!("{count} {}{bft_tag}", role.as_str())
+        })
+        .collect();
+    let roles_text = if role_summary.is_empty() {
+        "none".to_string()
+    } else {
+        role_summary.join(" · ")
+    };
+
+    let logs_glob = spec.state_dir.join("logs");
+    let metrics_text = match spec.metrics_port {
+        Some(p) => format!(
+            "http://{}:{p} (/metrics, /snapshot, /logs, /healthz)",
+            spec.metrics_bind
+        ),
+        None => "disabled".to_string(),
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out);
+    let _ = writeln!(out, r"    ___  _ _");
+    let _ = writeln!(out, r"   / _ \| | |_ ___ _ __  _ __ ___");
+    let _ = writeln!(out, r"  | | | | | __/ _ \ '_ \| '__/ __|");
+    let _ = writeln!(out, r"  | |_| | | ||  __/ | | | |  \__ \");
+    let _ = writeln!(out, r"   \___/|_|\__\___|_| |_|_|  |___/");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "  oltenrs v{} · Canton 3.7.2 protocol · Daml-LF 2.1-2.3",
+        env!("CARGO_PKG_VERSION")
+    );
+    let _ = writeln!(out, "{DIVIDER}");
+    let _ = writeln!(out, "  Instance      {}", spec.name);
+    let _ = writeln!(out, "  Synchronizer  {}", spec.synchronizer);
+    let _ = writeln!(
+        out,
+        "  Storage       {}",
+        classify_storage_mode(&spec.services)
+    );
+    let _ = writeln!(
+        out,
+        "  State / Logs  {} (logs: {}/*.log)",
+        spec.state_dir.display(),
+        logs_glob.display()
+    );
+    let _ = writeln!(out, "  Metrics       {metrics_text}");
+    let _ = writeln!(
+        out,
+        "  Processes     {} ({roles_text})",
+        spec.services.len()
+    );
+
+    for svc in &spec.services {
+        let mut line = format!(
+            "    - [{:<11}]  {:<14}  ports: {}",
+            svc.role.as_str(),
+            svc.name,
+            svc.ports.summary()
+        );
+        if let Some(peers) = svc.bft_peer_count {
+            let _ = write!(line, "  bft_peers: {peers}");
+        }
+        if svc.role == NodeRole::Participant && !svc.auth_mode.is_empty() {
+            let _ = write!(line, "  auth: {}", svc.auth_mode);
+        }
+        let _ = writeln!(out, "{line}");
+    }
+    let _ = write!(out, "{DIVIDER}");
+    out
+}
+
+/// Formats per-node readiness lines emitted once all supervisor slots become healthy.
+pub(super) fn format_supervisor_ready_summary(nodes: &[WorkerReadyNode]) -> String {
+    let lines: Vec<String> = nodes
+        .iter()
+        .map(|node| {
+            format!(
+                "  [READY] {:<11}  {:<14}  ({} ms)  {}",
+                node.role.as_str(),
+                node.name,
+                node.elapsed_ms,
+                node.summary
+            )
+        })
+        .collect();
+    lines.join("\n")
 }
 
 pub(super) fn arg_value(argv: &[String], flag: &str) -> Option<String> {

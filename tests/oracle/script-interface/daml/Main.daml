@@ -1,0 +1,56 @@
+module Main where
+
+import DA.List (sort)
+import Daml.Script
+
+data TokenView = TokenView with
+    owner : Party
+    total : Int
+  deriving (Eq, Show)
+
+interface Token where
+  viewtype TokenView
+
+  nonconsuming choice Peek : Int
+    controller (view this).owner
+    do pure (view this).total
+
+template Coin
+  with
+    owner : Party
+    total : Int
+  where
+    signatory owner
+
+    interface instance Token for Coin where
+      view = TokenView with owner; total
+
+data Seen = Seen with
+    peeked : Int
+    one : Optional Int
+    all : [Int]
+    notStakeholder : Optional Int
+    archived : Optional Int
+  deriving (Eq, Show)
+
+-- | An interface choice and both interface queries, including the two cases that answer `None`.
+interfaceCommands : Script Seen
+interfaceCommands = do
+  alice <- allocateParty "Alice"
+  bob <- allocateParty "Bob"
+  coin <- submit alice do createCmd Coin with owner = alice; total = 5
+  _ <- submit alice do createCmd Coin with owner = alice; total = 7
+  _ <- submit bob do createCmd Coin with owner = bob; total = 9
+  let token = toInterfaceContractId @Token coin
+  peeked <- submit alice do exerciseCmd token Peek
+  one <- queryInterfaceContractId @Token alice token
+  everything <- queryInterface @Token alice
+  other <- queryInterfaceContractId @Token bob token
+  submit alice do archiveCmd coin
+  gone <- queryInterfaceContractId @Token alice token
+  pure Seen with
+    peeked
+    one = fmap (.total) one
+    all = sort [v.total | (_, Some v) <- everything]
+    notStakeholder = fmap (.total) other
+    archived = fmap (.total) gone

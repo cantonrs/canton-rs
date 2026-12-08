@@ -758,3 +758,110 @@ async fn rt026_ipc_snapshot_log_and_xray_subscriptions_exit_on_client_drop() {
         .expect("SubscribeXray task must exit promptly on client EOF")
         .expect("join SubscribeXray");
 }
+
+#[test]
+fn supervisor_startup_banner_includes_logo_version_and_all_service_roles() {
+    let yaml = r#"
+name: da-hub
+synchronizer: hub-sync
+state_dir: /data/oltenrs-state
+metrics_port: 9465
+metrics_bind: 0.0.0.0
+services:
+  sequencer1:
+    role: sequencer
+    ports: ["6501:public", "6502:admin"]
+  mediator1:
+    role: mediator
+    depends_on: [sequencer1]
+    ports: ["6503:admin"]
+  participant1:
+    role: participant
+    depends_on: [sequencer1, mediator1]
+    ports: ["6575:json-api", "6511:grpc", "6512:admin"]
+"#;
+    let parsed = super::super::manifest::parse_yaml_manifest_str(
+        yaml,
+        Path::new("."),
+        &BTreeMap::new(),
+        None,
+    )
+    .expect("parse yaml");
+    let super::super::manifest::ParsedYamlManifest::ModeA(mut spec) = parsed else {
+        panic!("expected ModeA");
+    };
+    spec.services[0].bft_peer_count = Some(4);
+    spec.services[2].auth_mode = "jwt-rs-256-crt (/hub/auth/jwt.crt)".to_string();
+
+    let banner = format_supervisor_startup_banner(&spec);
+    assert!(banner.contains(r"/ _ \| | |_"), "{banner}");
+    assert!(banner.contains(r"|___/"), "{banner}");
+    assert!(
+        banner.contains(&format!(
+            "oltenrs v{} · Canton 3.7.2",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{banner}"
+    );
+    assert!(banner.contains("Instance      da-hub"), "{banner}");
+    assert!(banner.contains("Synchronizer  hub-sync"), "{banner}");
+    assert!(
+        banner.contains("Metrics       http://0.0.0.0:9465"),
+        "{banner}"
+    );
+    assert!(
+        banner.contains("3 (1 sequencer (BFT) · 1 mediator · 1 participant)"),
+        "{banner}"
+    );
+    assert!(banner.contains("[sequencer  ]  sequencer1"), "{banner}");
+    assert!(banner.contains("bft_peers: 4"), "{banner}");
+    assert!(banner.contains("[mediator   ]  mediator1"), "{banner}");
+    assert!(banner.contains("[participant]  participant1"), "{banner}");
+    assert!(
+        banner.contains("auth: jwt-rs-256-crt (/hub/auth/jwt.crt)"),
+        "{banner}"
+    );
+}
+
+#[test]
+fn supervisor_ready_summary_formats_each_node_and_elapsed_time() {
+    let nodes = vec![
+        WorkerReadyNode {
+            slot_id: 0,
+            name: "sequencer1".to_string(),
+            role: NodeRole::Sequencer,
+            summary: "6501->public, 6502->admin".to_string(),
+            elapsed_ms: 12,
+        },
+        WorkerReadyNode {
+            slot_id: 1,
+            name: "mediator1".to_string(),
+            role: NodeRole::Mediator,
+            summary: "6503->admin".to_string(),
+            elapsed_ms: 34,
+        },
+        WorkerReadyNode {
+            slot_id: 2,
+            name: "participant1".to_string(),
+            role: NodeRole::Participant,
+            summary: "6575->json, 6511->grpc, 6512->admin".to_string(),
+            elapsed_ms: 56,
+        },
+    ];
+
+    let summary = format_supervisor_ready_summary(&nodes);
+    assert!(
+        summary.contains("[READY] sequencer    sequencer1      (12 ms)  6501->public, 6502->admin"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("[READY] mediator     mediator1       (34 ms)  6503->admin"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains(
+            "[READY] participant  participant1    (56 ms)  6575->json, 6511->grpc, 6512->admin"
+        ),
+        "{summary}"
+    );
+}

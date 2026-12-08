@@ -139,3 +139,17 @@ fn what_the_official_runner_refuses_the_host_refuses_with_its_message() {
     }
     assert!(checked >= 5);
 }
+
+/// An interface choice and both interface queries, against the output `daml script --ide-ledger` wrote for the same DAR
+/// (`tests/oracle/script-interface/official.json`).
+#[test]
+fn interface_commands_end_with_what_the_official_runner_printed() {
+    let fixture = root().join("../script-interface");
+    let world = World::open(&fixture.join("script-interface.dar")).unwrap();
+    let official = std::fs::read_to_string(fixture.join("official.json")).unwrap();
+    let ours = ScriptHost::new(&world)
+        .run("Main", "interfaceCommands")
+        .unwrap();
+    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    assert_eq!(parse(&json(&ours)), parse(&official));
+}
