@@ -148,7 +148,7 @@ fn submit_exercise(
 
 fn run_nanobot_step(service: &ExecutionService, attempts: &mut HashMap<String, (u32, Instant)>) {
     let now = Instant::now();
-    let active = service.v2_active_contracts();
+    let active = service.v2_active_contracts_of_package(ADMIN_PING_PACKAGE_ID);
     let active_ids: HashSet<&str> = active.iter().map(|c| c.contract_id.as_str()).collect();
     attempts.retain(|cid, _| active_ids.contains(cid.as_str()));
 
@@ -161,8 +161,7 @@ fn run_nanobot_step(service: &ExecutionService, attempts: &mut HashMap<String, (
     // Pre-index active Collapse contracts by `(id, path)` so Merge matches pairs in O(1).
     let mut collapses: HashMap<(String, String), Vec<String>> = HashMap::new();
     for c in &active {
-        if c.package_id == ADMIN_PING_PACKAGE_ID
-            && c.template_id.module_name == "Canton.Internal.Bong"
+        if c.template_id.module_name == "Canton.Internal.Bong"
             && c.template_id.entity_name == "Collapse"
         {
             if let (Some(id), Some(path)) = (str_field(c, "id"), str_field(c, "path")) {
@@ -175,9 +174,6 @@ fn run_nanobot_step(service: &ExecutionService, attempts: &mut HashMap<String, (
     }
 
     for c in &active {
-        if c.package_id != ADMIN_PING_PACKAGE_ID {
-            continue;
-        }
         match (
             c.template_id.module_name.as_str(),
             c.template_id.entity_name.as_str(),

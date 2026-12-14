@@ -3,6 +3,12 @@
 All notable changes to `oltenrs` *(formerly `canton-rs`)* are documented in this file.
 Versions follow Semantic Versioning (`vX.Y.Z` Git tags, `X.Y.Z` Cargo versions).
 
+## [v0.9.6] - 2026-12-14
+
+### Fixed
+- **Package-Scoped Admin Ping Polling (Lower Idle CPU)**: Replaced full active-contract-set cloning (`v2_active_contracts`) in the 20 ms Admin Ping responder loop (`run_nanobot_step`) with package-filtered querying (`v2_active_contracts_of_package`), preventing idle participants from copying unrelated contracts every poll interval (measured post-load idle CPU reduction from `25.4%` to `5.0%`–`5.6%` in isolated 4-core aarch64 Linux runs).
+- **Linux `glibc` Allocator Threshold Pinning (Lower Retained RSS)**: Added startup `mallopt` initialization (`pin_malloc_thresholds` in `oltenrs`) on Linux GNU (`glibc`) targets to pin `M_TRIM_THRESHOLD` and `M_MMAP_THRESHOLD` at `128 KiB` before spawning worker threads, reducing retained post-burst memory (`507 MiB` -> `375`–`380 MiB` container memory / `~40`–`150 MiB` reduction across 3-boot threshold sweeps, at an ~`8%` increase in 3,000-read batch latency from `11.3`–`11.7s` to `12.3`–`12.8s`). Explicit operator settings via `MALLOC_TRIM_THRESHOLD_`, `MALLOC_MMAP_THRESHOLD_`, or `GLIBC_TUNABLES` are preserved unchanged.
+
 ## [v0.9.5] - 2026-12-08
 
 ### Added

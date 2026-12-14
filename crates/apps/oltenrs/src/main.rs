@@ -2,6 +2,7 @@
 
 use clap::{Parser, Subcommand};
 
+mod allocator;
 mod commands;
 mod runtime_audit;
 
@@ -165,6 +166,7 @@ fn emit_deprecation_warning(legacy_cmd: &str, canonical_cmd: &str) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    allocator::pin_malloc_thresholds();
     let cli = Cli::parse();
 
     let result = match cli.command {

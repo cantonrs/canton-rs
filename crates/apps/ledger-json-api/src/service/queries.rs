@@ -14,10 +14,30 @@ impl ExecutionService {
 
     /// The active contracts of the generic ledger, ordered by creation sequence then contract id (S-API-002 / S-API-023).
     pub fn v2_active_contracts(&self) -> Vec<GenericContract> {
+        self.sorted_active_contracts(|_| true)
+    }
+
+    /// The active contracts of one package, in the order of [`Self::v2_active_contracts`].
+    ///
+    /// [CANTON-NOTE: WHY] Filters before cloning, for callers that poll: the Admin Ping responder asks every few
+    /// milliseconds, and copying the whole ACS for it kept a core busy on an idle participant.
+    pub fn v2_active_contracts_of_package(&self, package_id: &str) -> Vec<GenericContract> {
+        self.sorted_active_contracts(|c| c.package_id == package_id)
+    }
+
+    fn sorted_active_contracts(
+        &self,
+        keep: impl Fn(&GenericContract) -> bool,
+    ) -> Vec<GenericContract> {
         let mut all: Vec<GenericContract> = self
             .generic_contracts
             .read()
-            .map(|m| m.values().filter(|c| c.active).cloned().collect())
+            .map(|m| {
+                m.values()
+                    .filter(|c| c.active && keep(c))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         all.sort_by(|a, b| {
             a.creation_seq
